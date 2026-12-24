@@ -279,6 +279,14 @@ runidbg-cli debug samples/libstatic-webp.so WebPGetDecoderVersion --listen 127.0
 # .rtape 磁带时间旅行反向调试（支持 rs / rc / watch / rwatch / awatch / monitor seek / monitor rw）
 runidbg-cli debug --tape ./sign_tt.rtape --listen 127.0.0.1:1234
 ```
+在脚本运行过程中调试（真实参数与 `JNIEnv`，JNI 调用照常由 Hook / `onUnhandled` 应答，可直接 `next` 越过）：
+
+```js
+const emu = Emu.create({ searchPaths: ["./libs"] });
+emu.gdb.listen("127.0.0.1:1234", { breakAt: "libfoo.so!0x4e30" }); // 或 "libfoo.so!symbol"；省略则停在首个构造器
+emu.load("./libs/libfoo.so"); // 到达断点后打印可直接粘贴的 gdb 连接命令
+```
+
 支持标准 ARM64 GDB Remote Serial Protocol，可直接用 `gdb-multiarch` / `pwndbg` / IDA Pro / Binary Ninja 连接：`target remote 127.0.0.1:1234`。
 
 ---

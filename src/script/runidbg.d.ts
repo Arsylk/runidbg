@@ -727,6 +727,21 @@ interface CallLogOptions extends CallLogFilter {
   prefix?: string;
 }
 
+/** gdb on the code this emulator is running. Only on the `unicorn` backend. */
+interface GdbNamespace {
+  /**
+   * Stops where `breakAt` says, prints the gdb command to connect with, and waits for it. From then
+   * on gdb debugs everything the emulator runs: arguments and `JNIEnv` are the real ones, and JNI
+   * calls hooks or `onUnhandled` answer are stepped over like any function.
+   *
+   * `breakAt` takes `"libfoo.so!0x1234"`, `"libfoo.so!symbol"` or an address, also for a library
+   * that loads later. Without it the first guest code stops, which is the first constructor.
+   *
+   * Returns the address it listens on (port 0 picks a free one).
+   */
+  listen(addr?: string, options?: { breakAt?: string | number | Array<string | number>; prefix?: string }): string;
+}
+
 /** Log of every libc, JNI and raw system call the guest makes, with arguments, result and caller. */
 interface CallLogNamespace {
   /**
@@ -986,6 +1001,7 @@ interface EmuHandle {
   readonly net: NetNamespace;
   readonly trace: TraceNamespace;
   readonly calls: CallLogNamespace;
+  readonly gdb: GdbNamespace;
   snapshot(): number;
   restore(snapshotId: number): void;
   /** 将当前完整状态保存为 `.rtape` 磁盘磁带（首个全量稀疏基线检查点） */

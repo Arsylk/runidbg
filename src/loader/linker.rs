@@ -189,6 +189,11 @@ impl DynamicLinker {
         &self.load_order
     }
 
+    /// Host directories libraries are looked up in.
+    pub fn search_paths(&self) -> &[PathBuf] {
+        &self.search_paths
+    }
+
     /// 返回按加载顺序排列的全部已加载模块副本
     pub fn all_modules(&self) -> Vec<LoadedModule> {
         self.load_order

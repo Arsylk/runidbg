@@ -10,7 +10,7 @@ fn host_owns_its_objects_and_answers_first() {
     JsRunner::run_source(
         r#"
 const emu = Emu.create({ packageName: "com.example.host" });
-if (Emu.bridgeApi !== 1) throw new Error("bridgeApi: " + Emu.bridgeApi);
+if (Emu.bridgeApi !== 2) throw new Error("bridgeApi: " + Emu.bridgeApi);
 const env = emu.jni.envPtr;
 const slot = (i) => Number(emu.mem.readU64(Number(emu.mem.readU64(env)) + i * 8));
 const cstr = (s) => { const p = emu.mem.alloc(128); emu.mem.writeCString(p, s); return p; };

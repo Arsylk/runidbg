@@ -71,6 +71,8 @@ pub struct EmuState {
     pub(crate) jni_defer_handler_slots: bool,
     /// 最近一次因延迟 JNI 分发而暂停的跳板地址
     pub(crate) pending_jni_slot: Option<u64>,
+    /// Breakpoints of a live gdb session.
+    pub(crate) gdb: crate::debug::live::BreakState,
 }
 
 /// 单步推进 `AndroidEmulator::step_call_until_stop` 的返回状态
@@ -366,6 +368,7 @@ impl AndroidEmulatorBuilder {
             tt_stopped_at_pc: false,
             jni_defer_handler_slots: false,
             pending_jni_slot: None,
+            gdb: Default::default(),
         };
         let mut engine: CpuEngine<EmuState> = match self.backend {
             BackendKind::Unicorn => CpuEngine::Unicorn(Unicorn::new_with_data(
@@ -514,6 +517,7 @@ impl AndroidEmulatorBuilder {
                     .unwrap_or_else(|| default_thread_mode_for(self.backend)),
                 self.thread_budget,
             ),
+            gdb: None,
         };
         let mode = emu.threads.mode;
         emu.set_thread_mode(mode);
@@ -544,6 +548,8 @@ pub struct AndroidEmulator {
     last_crash: Option<CrashReport>,
     /// Safe-point guest thread execution state (see [`crate::os::threads`]).
     threads: thread_run::ThreadRunState,
+    /// gdb on the running emulator (`emu.gdb.listen`).
+    pub(crate) gdb: Option<Box<crate::debug::live::LiveGdb>>,
 }
 
 impl AndroidEmulator {
@@ -975,7 +981,12 @@ impl AndroidEmulator {
         }
 
         let exec_res = loop {
-            let res = {
+            let res = if let Some(mut gdb) = self.gdb.take() {
+                let (timeout, max) = (self.exec_timeout_us, self.max_instructions);
+                let res = gdb.run(self, start_pc, timeout, max);
+                self.gdb = Some(gdb);
+                res
+            } else {
                 let uc = self.engine.as_unicorn_mut().expect("Unicorn backend");
                 uc.emu_start(
                     start_pc,

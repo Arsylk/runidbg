@@ -10,7 +10,7 @@ use crate::cpu::RET_MAGIC_ADDR;
 use crate::emulator::AndroidEmulator;
 use crate::timetravel::{TimeTravelPlayer, TimeTravelStop, WatchKind, Watchpoint};
 
-const AARCH64_TARGET_XML: &str = r#"<?xml version="1.0"?>
+pub(super) const AARCH64_TARGET_XML: &str = r#"<?xml version="1.0"?>
 <!DOCTYPE target SYSTEM "gdb-target.dtd">
 <target version="1.0">
   <architecture>aarch64</architecture>
@@ -508,7 +508,7 @@ fn read_rsp_packet(reader: &mut BufReader<TcpStream>) -> Result<Option<String>> 
     Ok(Some(String::from_utf8_lossy(&payload).into_owned()))
 }
 
-fn send_rsp_packet(stream: &mut TcpStream, payload: &str) -> Result<()> {
+pub(super) fn send_rsp_packet(stream: &mut TcpStream, payload: &str) -> Result<()> {
     let checksum: u8 = payload
         .as_bytes()
         .iter()
@@ -520,25 +520,22 @@ fn send_rsp_packet(stream: &mut TcpStream, payload: &str) -> Result<()> {
 }
 
 fn handle_xfer_xml(spec: &str) -> String {
-    let mut parts = spec.split(',');
-    let offset = parts
-        .next()
-        .and_then(|s| usize::from_str_radix(s, 16).ok())
-        .unwrap_or(0);
-    let length = parts
-        .next()
-        .and_then(|s| usize::from_str_radix(s, 16).ok())
-        .unwrap_or(1024);
-    let bytes = AARCH64_TARGET_XML.as_bytes();
-    if offset >= bytes.len() {
-        return "l".to_string();
-    }
-    let end = offset.saturating_add(length).min(bytes.len());
-    let prefix = if end >= bytes.len() { 'l' } else { 'm' };
-    format!("{prefix}{}", &AARCH64_TARGET_XML[offset..end])
+    xfer_part(AARCH64_TARGET_XML, spec)
 }
 
-fn read_all_regs_hex(emu: &AndroidEmulator) -> Result<String> {
+/// The `offset,length` part of an ASCII `text`, as a `qXfer` reply.
+pub(super) fn xfer_part(text: &str, spec: &str) -> String {
+    let mut parts = spec
+        .split(',')
+        .map(|s| usize::from_str_radix(s, 16).unwrap_or(0));
+    let offset = parts.next().unwrap_or(0).min(text.len());
+    let length = parts.next().filter(|&n| n > 0).unwrap_or(1024);
+    let end = offset.saturating_add(length).min(text.len());
+    let more = if end == text.len() { 'l' } else { 'm' };
+    format!("{more}{}", &text[offset..end])
+}
+
+pub(super) fn read_all_regs_hex(emu: &AndroidEmulator) -> Result<String> {
     let mut out = String::with_capacity(33 * 16 + 8);
     for (idx, &reg) in CORE_REGS.iter().enumerate() {
         let val = emu.uc().reg_read(reg)?;
@@ -556,7 +553,7 @@ fn read_all_regs_hex(emu: &AndroidEmulator) -> Result<String> {
     Ok(out)
 }
 
-fn write_all_regs_hex(emu: &mut AndroidEmulator, hex: &str) -> Result<()> {
+pub(super) fn write_all_regs_hex(emu: &mut AndroidEmulator, hex: &str) -> Result<()> {
     let bytes = decode_hex(hex)?;
     let mut off = 0usize;
     for (idx, &reg) in CORE_REGS.iter().enumerate() {
@@ -591,7 +588,7 @@ fn write_all_regs_hex(emu: &mut AndroidEmulator, hex: &str) -> Result<()> {
     Ok(())
 }
 
-fn read_single_reg_hex(emu: &AndroidEmulator, idx_hex: &str) -> String {
+pub(super) fn read_single_reg_hex(emu: &AndroidEmulator, idx_hex: &str) -> String {
     let Ok(idx) = usize::from_str_radix(idx_hex, 16) else {
         return "E01".to_string();
     };
@@ -608,7 +605,7 @@ fn read_single_reg_hex(emu: &AndroidEmulator, idx_hex: &str) -> String {
     }
 }
 
-fn write_single_reg_hex(emu: &mut AndroidEmulator, body: &str) -> String {
+pub(super) fn write_single_reg_hex(emu: &mut AndroidEmulator, body: &str) -> String {
     let Some((idx_hex, val_hex)) = body.split_once('=') else {
         return "E01".to_string();
     };
@@ -637,7 +634,7 @@ fn write_single_reg_hex(emu: &mut AndroidEmulator, body: &str) -> String {
     }
 }
 
-fn read_mem_hex(emu: &AndroidEmulator, spec: &str) -> String {
+pub(super) fn read_mem_hex(emu: &AndroidEmulator, spec: &str) -> String {
     let Some((addr_hex, len_hex)) = spec.split_once(',') else {
         return "E01".to_string();
     };
@@ -654,7 +651,7 @@ fn read_mem_hex(emu: &AndroidEmulator, spec: &str) -> String {
     }
 }
 
-fn write_mem_hex(emu: &mut AndroidEmulator, spec: &str) -> String {
+pub(super) fn write_mem_hex(emu: &mut AndroidEmulator, spec: &str) -> String {
     let Some((header, data_hex)) = spec.split_once(':') else {
         return "E01".to_string();
     };
@@ -674,7 +671,7 @@ fn write_mem_hex(emu: &mut AndroidEmulator, spec: &str) -> String {
     }
 }
 
-fn parse_bp_addr(spec: &str) -> Option<u64> {
+pub(super) fn parse_bp_addr(spec: &str) -> Option<u64> {
     let addr_hex = spec.split(',').next()?;
     u64::from_str_radix(addr_hex, 16).ok()
 }

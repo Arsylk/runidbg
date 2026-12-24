@@ -34,6 +34,9 @@ emu.jni.onUnhandled((info) => {
   return 0;
 });
 
+// Debug the run itself with gdb: real arguments and JNIEnv, JNI calls answered as usual.
+// emu.gdb.listen("127.0.0.1:1234", { breakAt: "libtarget.so!0x4e30" }); // before emu.load
+
 // With a Java VM of your own behind the callback: onUnhandled(fn, { first: true }) also asks it
 // before the built-in models (constructors, statics), and setHostObject(ref) keeps the models
 // away from an object that lives there. Returning undefined means "no answer".

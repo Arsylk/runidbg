@@ -898,7 +898,9 @@ fn debug_gdb_command(args: &[String]) -> Result<()> {
         "[runidbg-gdb] 已加载 {} (base=0x{:016x}, size=0x{:x})",
         module.name, module.base_addr, module.image_size
     );
-    runidbg_arm64_emu_tracer::debug::GdbServer::serve(&mut emu, &listen_addr, start_pc, &[])
+    let java_vm = [emu.jni().java_vm_ptr(), 0];
+    let args: &[u64] = if target == "JNI_OnLoad" { &java_vm } else { &[] };
+    runidbg_arm64_emu_tracer::debug::GdbServer::serve(&mut emu, &listen_addr, start_pc, args)
 }
 
 fn pack_command(args: &[String]) -> Result<()> {

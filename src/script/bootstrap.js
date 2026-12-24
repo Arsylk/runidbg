@@ -1446,6 +1446,17 @@
             return __native.callLogStop(emuId);
           },
         },
+        gdb: {
+          listen(addr = "127.0.0.1:1234", opts = {}) {
+            for (const key of Object.keys(opts)) {
+              if (key !== "breakAt" && key !== "prefix") throw new TypeError(`gdb.listen: unknown option ${key}`);
+            }
+            const breakAt = opts.breakAt === undefined ? [] : [].concat(opts.breakAt);
+            // A number from the script (`mod.symbol(...)`) is an address.
+            const places = breakAt.map((p) => (typeof p === "string" ? p : "0x" + toAddr(p).toString(16)));
+            return __native.gdbListen(emuId, String(addr), places, String(opts.prefix ?? "[gdb] "));
+          },
+        },
         snapshot() {
           return __native.emuSnapshot(emuId);
         },
@@ -1947,7 +1958,7 @@
   global.Emu = {
     // The contract with programs that drive runidbg through a script of their own, such as dexrs.
     // Raise it when something such a bridge uses is added, removed or behaves differently.
-    bridgeApi: 1,
+    bridgeApi: 2,
     backends() {
       return __native.emuCompiledBackends();
     },

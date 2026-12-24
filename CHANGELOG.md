@@ -17,6 +17,10 @@ All notable changes to `runidbg` and `runidbg-zygisk` are documented in this fil
   - `runidbg-cli calls lib.so` loads a library, runs its constructors and `JNI_OnLoad`, and prints what it does; no script needed.
   - Filter by calling library (`--include`, `--exclude`, `*` allowed, `[anon]` for unpacked code), function and category. The configuration keys are the ones of libclog, so its `clog.json` works as it is.
   - By default it leaves out the C++ runtime and functions such as `malloc`, `memcpy` and `pthread_mutex_lock`, and counts the calls of one place after 200. Naming a function always shows it.
+- **gdb on a running emulator (`src/debug/live.rs`, `emu.gdb.listen(addr, { breakAt })`)**:
+  - gdb sits in the normal call loop, so arguments, `JNIEnv` and memory are those of the run, and JNI calls that hooks or a host's Java VM answer are stepped over like any function. Breakpoints also stop native code called back from there.
+  - Prints the gdb command to connect with. Libraries and their symbols appear by themselves, also those loaded later. Ctrl-C, crashes, `finish` out of a JNI method and `detach` work.
+  - `runidbg-cli debug lib.so JNI_OnLoad` now passes a `JavaVM`.
 - **A host with its own Java VM (`src/jni/`, `src/script/jni_bridge.rs`)**:
   - `emu.jni.setHostObject(ref)`: the object belongs to the host. No built-in model answers for it and no field value is cached.
   - `emu.jni.onUnhandled(fn, { first: true })`: the callback also comes before the built-in models for constructors, static methods and static object fields. `undefined` leaves the call to the model. Pure functions, clocks and `Build` stay local.

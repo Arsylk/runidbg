@@ -5308,6 +5308,37 @@ pub(super) fn register_native_bridge<'js>(
         )?;
     }
 
+    // gdbListen(emuId, addr, breakAt, prefix) -> "host:port"
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "gdbListen",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>,
+                      emu_id: usize,
+                      addr: String,
+                      break_at: Vec<String>,
+                      prefix: String|
+                      -> rquickjs::Result<String> {
+                    let mut h = host.try_borrow_mut().map_err(|_| {
+                        throw_err(&ctx, "emu.gdb.listen cannot be called from inside a native hook")
+                    })?;
+                    let entry = h
+                        .emus
+                        .get_mut(emu_id)
+                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                    let options = crate::debug::GdbOptions { break_at, prefix };
+                    entry
+                        .emu
+                        .listen_for_gdb(&addr, options)
+                        .map(|a| a.to_string())
+                        .map_err(|e| throw_err(&ctx, format!("{e:#}")))
+                },
+            )?,
+        )?;
+    }
+
     // traceSetActive(emuId, active) -> bool（无锁，支持在任意原生/JNI Hook 回调内安全重入）
     {
         let trace_switches = Rc::clone(&trace_switches);
