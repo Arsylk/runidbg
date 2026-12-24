@@ -257,6 +257,9 @@ pub enum JObject {
         items: Vec<JObjectRef>,
         pos: usize,
     },
+    /// An object the embedding host owns (`emu.jni.setHostObject`). No built-in model answers for
+    /// it and no field value is kept here: every access goes to the host.
+    Host { class_name: String },
     /// 用户自定义对象模型，支持按字段名挂载任意 `JValue`
     Custom {
         class_name: String,
@@ -265,6 +268,21 @@ pub enum JObject {
 }
 
 impl JObject {
+    /// Whether this is state of a built-in Java model, which a host VM knows nothing about.
+    pub fn is_modelled(&self) -> bool {
+        matches!(
+            self,
+            Self::StringBuilder { .. }
+                | Self::List { .. }
+                | Self::Map { .. }
+                | Self::Iterator { .. }
+                | Self::Context { .. }
+                | Self::PackageManager
+                | Self::PackageInfo { .. }
+                | Self::Signature(_)
+        )
+    }
+
     /// 返回对象对应的 JNI 内部类名（如 `java/lang/String`）
     pub fn class_name(&self) -> &str {
         match self {
@@ -290,7 +308,7 @@ impl JObject {
             | Self::List { class_name, .. }
             | Self::Map { class_name, .. } => class_name.as_str(),
             Self::Iterator { .. } => "java/util/Iterator",
-            Self::Custom { class_name, .. } => class_name.as_str(),
+            Self::Host { class_name } | Self::Custom { class_name, .. } => class_name.as_str(),
         }
     }
 
@@ -825,6 +843,25 @@ impl ObjectTable {
         } else {
             self.objects.get(&r.0)
         }
+    }
+
+    /// Hands `r` to the embedding host: from now on it is [`JObject::Host`]. False for an unknown
+    /// handle and for values that cross by copy (strings, arrays, classes, buffers).
+    pub fn set_host_object(&mut self, r: JObjectRef) -> bool {
+        let Some(obj) = self.get(r) else {
+            return false;
+        };
+        if !obj.is_modelled() && !matches!(obj, JObject::Custom { .. } | JObject::Host { .. }) {
+            return false;
+        }
+        let class_name = obj.class_name().to_string();
+        let mut held = Vec::new();
+        Self::collect_child_refs(obj, &mut held);
+        self.objects.insert(r.0, JObject::Host { class_name });
+        for child in held {
+            self.reclaim_if_unreachable(JObjectRef(child));
+        }
+        true
     }
 
     pub fn get_mut(&mut self, r: JObjectRef) -> Option<&mut JObject> {

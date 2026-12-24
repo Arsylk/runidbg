@@ -34,6 +34,10 @@ emu.jni.onUnhandled((info) => {
   return 0;
 });
 
+// With a Java VM of your own behind the callback: onUnhandled(fn, { first: true }) also asks it
+// before the built-in models (constructors, statics), and setHostObject(ref) keeps the models
+// away from an object that lives there. Returning undefined means "no answer".
+
 const mod = emu.load("./libs/libtarget.so");
 try {
   const ver = emu.jniOnLoad(mod);

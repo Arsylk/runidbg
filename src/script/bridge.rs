@@ -26,7 +26,7 @@ use super::hooks::{
 };
 use super::jni_bridge::{
     convert_deferred_js_result, current_js_ctx, execute_deferred_js_call, with_active_objects,
-    with_defer_js_capture, DeferredJniReturn, DeferredJsTarget, JsCtxGuard, JsHookTable,
+    with_defer_js_capture, with_host_declined, DeferredJniReturn, DeferredJsTarget, JsCtxGuard, JsHookTable,
     JsJniHandler, CURRENT_JS_CTX,
 };
 use super::{EmuEntry, SharedHost, SharedLogSink};
@@ -299,6 +299,9 @@ fn drive_emu_call_loop<'js>(
                     let ret_kind = DeferredJniReturn::from_slot(slot_addr, cls_name, sig);
                     // Host borrow is completely released here: JS may freely call `emu.call` / `emu.load` / `emu.jniOnLoad`.
                     let js_ret = execute_deferred_js_call(ctx, &call);
+                    // The host was asked first and has no answer: the built-in model gives it.
+                    let declined = js_ret.is_none()
+                        && matches!(call.target, DeferredJsTarget::Unhandled { first: true, .. });
 
                     let manual_stop = {
                         let mut h = host
@@ -308,21 +311,34 @@ fn drive_emu_call_loop<'js>(
                             .emus
                             .get_mut(emu_id)
                             .ok_or_else(|| CallLoopError::Js(throw_err(ctx, "无效的 emuId")))?;
-                        let (x0, fp_opt) = convert_deferred_js_result(
-                            js_ret,
-                            &ret_kind,
-                            &mut entry.emu.jni_mut().objects,
-                            call.pre_next_handle,
-                        );
-                        let cpu = entry.emu.cpu_mut();
-                        let _ = cpu.reg_write(unicorn_engine::RegisterARM64::X0, x0);
-                        if let Some((is_double, bits)) = fp_opt {
-                            if is_double {
-                                let _ = cpu.reg_write(unicorn_engine::RegisterARM64::D0, bits);
-                            } else {
-                                let _ = cpu.reg_write(unicorn_engine::RegisterARM64::S0, bits);
+                        let cpu = if declined {
+                            with_host_declined(|| {
+                                crate::jni::env::dispatch_jni_slot_with_clock(
+                                    entry.emu.cpu_mut(),
+                                    slot_addr,
+                                    &mut |s| (&mut s.jni, &mut s.mem, &mut s.vfs),
+                                )
+                            });
+                            entry.emu.cpu_mut()
+                        } else {
+                            let (x0, fp_opt) = convert_deferred_js_result(
+                                js_ret,
+                                &ret_kind,
+                                &mut entry.emu.jni_mut().objects,
+                                call.pre_next_handle,
+                            );
+                            let cpu = entry.emu.cpu_mut();
+                            let _ = cpu.reg_write(unicorn_engine::RegisterARM64::X0, x0);
+                            if let Some((is_double, bits)) = fp_opt {
+                                let reg = if is_double {
+                                    unicorn_engine::RegisterARM64::D0
+                                } else {
+                                    unicorn_engine::RegisterARM64::S0
+                                };
+                                let _ = cpu.reg_write(reg, bits);
                             }
-                        }
+                            cpu
+                        };
                         crate::calllog::finish_jni(cpu, logged);
                         cpu.get_data().manual_stop
                     };
@@ -1010,6 +1026,7 @@ fn object_kind_str(obj: &JObject) -> &'static str {
         JObject::DoubleArray(_) => "double[]",
         JObject::ObjectArray(_) => "object[]",
         JObject::DirectBuffer { .. } => "directBuffer",
+        JObject::Host { .. } => "host",
         JObject::Custom { .. } => "custom",
         _ => "builtin",
     }
@@ -1655,18 +1672,42 @@ pub(super) fn register_native_bridge<'js>(
         )?;
     }
 
-    // jniOnUnhandled(emuId, fn)
+    // jniOnUnhandled(emuId, fn, first)
     {
         let handles_table = Rc::clone(&handles_table);
         native.set(
             "jniOnUnhandled",
             Function::new(
                 ctx.clone(),
-                move |ctx: Ctx<'js>, emu_id: usize, func: Function<'js>| -> rquickjs::Result<()> {
+                move |ctx: Ctx<'js>,
+                      emu_id: usize,
+                      func: Function<'js>,
+                      first: bool|
+                      -> rquickjs::Result<()> {
                     let handles = get_emu_handles(&ctx, &handles_table, emu_id)?;
                     let pfn = Persistent::save(&ctx, func);
-                    handles.jni_hooks.borrow_mut().set_unhandled(pfn);
+                    handles.jni_hooks.borrow_mut().set_unhandled(pfn, first);
                     Ok(())
+                },
+            )?,
+        )?;
+    }
+
+    // jniSetHostObject(emuId, ref) -> bool
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "jniSetHostObject",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, emu_id: usize, r: f64| -> rquickjs::Result<bool> {
+                    let jref = JObjectRef(r as u64);
+                    if let Some(done) = with_active_objects(|objs| objs.set_host_object(jref)) {
+                        return Ok(done);
+                    }
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        Ok(uc.get_data_mut().jni.objects.set_host_object(jref))
+                    })
                 },
             )?,
         )?;

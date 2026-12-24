@@ -2478,6 +2478,10 @@ fn encode_jobject(w: &mut BinWriter<'_>, obj: &JObject) -> EmuResult<()> {
             }
             w.u64(*pos as u64);
         }
+        JObject::Host { class_name } => {
+            w.u8(23);
+            w.str(class_name)?;
+        }
         JObject::Custom { class_name, fields } => {
             w.u8(22);
             w.str(class_name)?;
@@ -2623,6 +2627,9 @@ fn decode_jobject(r: &mut BinReader<'_>) -> EmuResult<JObject> {
             }
             Ok(JObject::Custom { class_name, fields })
         }
+        23 => Ok(JObject::Host {
+            class_name: r.str()?,
+        }),
         other => Err(EmuError::Backend(format!("未知的 JObject tag: {other}"))),
     }
 }

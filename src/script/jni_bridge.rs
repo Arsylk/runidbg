@@ -10,7 +10,7 @@ use rquickjs::{Ctx, Function, Object, Persistent, TypedArray, Value};
 use crate::crash::BreadcrumbRing;
 use crate::diag::EnvDiag;
 use crate::jni::handler::{
-    default_call_object_method, default_call_static_object_method,
+    default_call_object_method, default_call_static_object_method, is_local_static,
     try_default_call_boolean_method, try_default_call_char_method, try_default_call_int_method,
     try_default_call_long_method, try_default_call_static_boolean_method,
     try_default_call_static_long_method, try_default_call_static_void_method,
@@ -28,6 +28,9 @@ thread_local! {
     /// 开启后，`JsJniHandler` 不在 `ScriptHost` 借用期内直接执行 JS，而是捕获为 `DeferredJsCall` 交由外层可重入循环执行
     static DEFER_JS_MODE: Cell<bool> = const { Cell::new(false) };
     static DEFERRED_JS_CALL: RefCell<Option<DeferredJsCall>> = const { RefCell::new(None) };
+    /// The host was asked first and declined, so it is not asked again while the built-in model
+    /// answers.
+    static HOST_DECLINED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// 延迟 JNI JS 回调的归属返回类型（根据 `JNIEnv` 跳板槽位精确映射）
@@ -151,12 +154,26 @@ pub(crate) enum DeferredJsTarget {
         sig: String,
         is_static: bool,
         args: Vec<DeferredJsArg>,
+        /// Asked before the built-in model, which answers when the callback does not.
+        first: bool,
     },
 }
 
 pub(crate) struct DeferredJsCall {
     pub target: DeferredJsTarget,
     pub pre_next_handle: u64,
+}
+
+/// Runs `f` with the host left out: see [`HOST_DECLINED`].
+pub(crate) fn with_host_declined<R>(f: impl FnOnce() -> R) -> R {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            HOST_DECLINED.with(|c| c.set(self.0));
+        }
+    }
+    let _reset = Reset(HOST_DECLINED.with(|c| c.replace(true)));
+    f()
 }
 
 /// 在延迟捕获模式下执行一段 JNI 槽位分发（仅捕获待调 JS，不立即调用 QuickJS），返回捕获到的延迟调用
@@ -243,6 +260,7 @@ pub(crate) fn execute_deferred_js_call<'js>(
             sig,
             is_static,
             args,
+            first: _,
         } => {
             if let Ok(func) = pfn.clone().restore(js_ctx) {
                 if let Ok(info) = Object::new(js_ctx.clone()) {
@@ -430,6 +448,8 @@ pub(crate) struct JsHookTable {
     pub method_hooks: HashMap<(String, String, Option<String>), HookEntry>,
     next_hook_id: u64,
     pub unhandled: Option<Persistent<Function<'static>>>,
+    /// `unhandled` also comes before the built-in models of state: `onUnhandled(fn, { first })`.
+    pub host_first: bool,
     pub diag: EnvDiag,
     pub breadcrumbs: BreadcrumbRing,
 }
@@ -592,10 +612,12 @@ impl JsHookTable {
         self.field_hooks.clear();
         self.method_hooks.clear();
         self.unhandled = None;
+        self.host_first = false;
     }
 
-    pub fn set_unhandled(&mut self, func: Persistent<Function<'static>>) {
+    pub fn set_unhandled(&mut self, func: Persistent<Function<'static>>, host_first: bool) {
         self.unhandled = Some(func);
+        self.host_first = host_first;
     }
 }
 
@@ -732,7 +754,58 @@ impl JsJniHandler {
             tbl.diag.record_missing_jni(&sig_desc);
             tbl.breadcrumbs.push(format!("[JNI {kind}] {sig_desc}"));
         }
+        if HOST_DECLINED.with(Cell::get) {
+            return false;
+        }
+        self.call_unhandled(ctx_jni, kind, norm_cls, obj, method, args, false, f)
+    }
 
+    /// Asks the host for a constructor or static member before the built-in model does, when the
+    /// script wants that (`onUnhandled(fn, { first: true })`). `None`: not asked. `Some(false)`:
+    /// asked, and the callback returned `undefined`.
+    #[allow(clippy::too_many_arguments)]
+    fn ask_host_first<'js>(
+        &self,
+        ctx_jni: &mut JniContext<'_>,
+        kind: &str,
+        class_name: &str,
+        obj: Option<JObjectRef>,
+        method: &MethodDesc,
+        args: &[JValue],
+        f: impl FnOnce(&Ctx<'js>, Value<'js>, &mut ObjectTable),
+    ) -> Option<bool> {
+        if !self.table.borrow().host_first
+            || HOST_DECLINED.with(Cell::get)
+            || is_local_static(class_name, &method.name)
+        {
+            return None;
+        }
+        // A built-in object among the arguments means nothing to the host.
+        let holds_modelled = args.iter().filter_map(JValue::as_object).any(|r| {
+            ctx_jni
+                .objects
+                .get(r)
+                .is_some_and(crate::jni::JObject::is_modelled)
+        });
+        if holds_modelled {
+            return None;
+        }
+        let norm_cls = class_name.replace('.', "/");
+        Some(self.call_unhandled(ctx_jni, kind, norm_cls, obj, method, args, true, f))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_unhandled<'js>(
+        &self,
+        ctx_jni: &mut JniContext<'_>,
+        kind: &str,
+        norm_cls: String,
+        obj: Option<JObjectRef>,
+        method: &MethodDesc,
+        args: &[JValue],
+        first: bool,
+        f: impl FnOnce(&Ctx<'js>, Value<'js>, &mut ObjectTable),
+    ) -> bool {
         let Some(raw_ctx) = CURRENT_JS_CTX.with(Cell::get) else {
             return false;
         };
@@ -758,6 +831,7 @@ impl JsJniHandler {
                     sig: method.sig.clone(),
                     is_static: method.is_static,
                     args: snap_args,
+                    first,
                 },
                 pre_next_handle: ctx_jni.objects.next_handle(),
             };
@@ -804,7 +878,7 @@ impl JsJniHandler {
                             "JS JNI onUnhandled 回调异常"
                         );
                         eprintln!(
-                            "[JS JNI onUnhandled ERROR] {kind} {class_name}.{}{}: {detail}",
+                            "[JS JNI onUnhandled ERROR] {kind} {norm_cls}.{}{}: {detail}",
                             method.name, method.sig
                         );
                     }
@@ -812,6 +886,28 @@ impl JsJniHandler {
             }
         }
         false
+    }
+
+    /// [`Self::invoke_unhandled`] after the built-in model had nothing, without asking a host a
+    /// second time that declined in [`Self::ask_host_first`].
+    #[allow(clippy::too_many_arguments)]
+    fn unhandled_unless<'js>(
+        &self,
+        asked: Option<bool>,
+        ctx_jni: &mut JniContext<'_>,
+        kind: &str,
+        class_name: &str,
+        obj: Option<JObjectRef>,
+        method: &MethodDesc,
+        args: &[JValue],
+        f: impl FnOnce(&Ctx<'js>, Value<'js>, &mut ObjectTable),
+    ) -> bool {
+        let ask = || self.invoke_unhandled(ctx_jni, kind, class_name, obj, method, args, f);
+        if asked.is_some() {
+            with_host_declined(ask)
+        } else {
+            ask()
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -876,6 +972,20 @@ fn js_to_jobject<'js>(val: Value<'js>, objects: &mut ObjectTable) -> JObjectRef 
         return objects.retain_local(r);
     }
     r
+}
+
+/// [`js_to_jobject`], with a JS string as `char[]` where the member is declared so.
+fn js_to_jobject_or_chars<'js>(
+    val: Value<'js>,
+    objects: &mut ObjectTable,
+    chars: bool,
+) -> JObjectRef {
+    if chars {
+        if let Some(Ok(s)) = val.as_string().map(|s| s.to_string()) {
+            return objects.add_char_array(s.encode_utf16().collect::<Vec<u16>>());
+        }
+    }
+    js_to_jobject(val, objects)
 }
 
 fn js_to_jobject_inner<'js>(val: Value<'js>, objects: &mut ObjectTable) -> JObjectRef {
@@ -1067,47 +1177,27 @@ impl JniHandler for JsJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) -> JObjectRef {
+        let kind = "CallStaticObjectMethod";
+        let chars = method.sig.starts_with('(') && method.sig.ends_with(")[C");
         let mut out = JObjectRef::NULL;
-        let ret_char_array = method.sig.starts_with('(') && method.sig.ends_with(")[C");
         if self.invoke_hook(ctx, class_name, None, method, args, |_, v, objs| {
-            if ret_char_array {
-                if let Some(s) = v.as_string() {
-                    if let Ok(rust_s) = s.to_string() {
-                        out = objs.add_char_array(rust_s.encode_utf16().collect::<Vec<u16>>());
-                        return;
-                    }
-                }
-            }
-            out = js_to_jobject(v, objs);
+            out = js_to_jobject_or_chars(v, objs, chars);
         }) {
             return out;
         }
-        if let Some(default_ret) = default_call_static_object_method(ctx, class_name, method, args)
-        {
-            return default_ret;
-        }
-        if self.invoke_unhandled(
-            ctx,
-            "CallStaticObjectMethod",
-            class_name,
-            None,
-            method,
-            args,
-            |_, v, objs| {
-                if ret_char_array {
-                    if let Some(s) = v.as_string() {
-                        if let Ok(rust_s) = s.to_string() {
-                            out = objs.add_char_array(rust_s.encode_utf16().collect::<Vec<u16>>());
-                            return;
-                        }
-                    }
-                }
-                out = js_to_jobject(v, objs);
-            },
-        ) {
+        let asked = self.ask_host_first(ctx, kind, class_name, None, method, args, |_, v, objs| {
+            out = js_to_jobject_or_chars(v, objs, chars);
+        });
+        if asked == Some(true) {
             return out;
         }
-        JObjectRef::NULL
+        if let Some(r) = default_call_static_object_method(ctx, class_name, method, args) {
+            return r;
+        }
+        self.unhandled_unless(asked, ctx, kind, class_name, None, method, args, |_, v, objs| {
+            out = js_to_jobject_or_chars(v, objs, chars);
+        });
+        out
     }
 
     fn call_boolean_method(
@@ -1144,24 +1234,23 @@ impl JniHandler for JsJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) -> bool {
+        let kind = "CallStaticBooleanMethod";
         let mut out = false;
-        if self.invoke_hook(ctx, class_name, None, method, args, |_, v, _| {
+        if self.invoke_hook(ctx, class_name, None, method, args, |_, v, _| out = js_to_bool(&v)) {
+            return out;
+        }
+        let asked = self.ask_host_first(ctx, kind, class_name, None, method, args, |_, v, _| {
             out = js_to_bool(&v);
-        }) {
+        });
+        if asked == Some(true) {
             return out;
         }
         if let Some(v) = try_default_call_static_boolean_method(ctx, class_name, method, args) {
             return v;
         }
-        self.invoke_unhandled(
-            ctx,
-            "CallStaticBooleanMethod",
-            class_name,
-            None,
-            method,
-            args,
-            |_, v, _| out = js_to_bool(&v),
-        );
+        self.unhandled_unless(asked, ctx, kind, class_name, None, method, args, |_, v, _| {
+            out = js_to_bool(&v);
+        });
         out
     }
 
@@ -1313,6 +1402,7 @@ impl JniHandler for JsJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) {
+        let kind = "CallVoidMethod";
         let cls = ctx
             .objects
             .object_class_name(obj)
@@ -1321,10 +1411,16 @@ impl JniHandler for JsJniHandler {
         if self.invoke_hook(ctx, &cls, Some(obj), method, args, |_, _, _| {}) {
             return;
         }
-        if try_default_call_void_method(ctx, obj, method, args) {
+        // `AllocObject` made the object; its constructor decides who owns it.
+        let asked = if method.name == "<init>" {
+            self.ask_host_first(ctx, kind, &cls, Some(obj), method, args, |_, _, _| {})
+        } else {
+            None
+        };
+        if asked == Some(true) || try_default_call_void_method(ctx, obj, method, args) {
             return;
         }
-        self.invoke_unhandled(ctx, "CallVoidMethod", &cls, Some(obj), method, args, |_, _, _| {});
+        self.unhandled_unless(asked, ctx, kind, &cls, Some(obj), method, args, |_, _, _| {});
     }
 
     fn call_static_byte_method(
@@ -1390,24 +1486,23 @@ impl JniHandler for JsJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) -> i64 {
+        let kind = "CallStaticLongMethod";
         let mut out = 0i64;
-        if self.invoke_hook(ctx, class_name, None, method, args, |_, v, _| {
+        if self.invoke_hook(ctx, class_name, None, method, args, |_, v, _| out = js_to_i64(&v)) {
+            return out;
+        }
+        let asked = self.ask_host_first(ctx, kind, class_name, None, method, args, |_, v, _| {
             out = js_to_i64(&v);
-        }) {
+        });
+        if asked == Some(true) {
             return out;
         }
         if let Some(v) = try_default_call_static_long_method(ctx, class_name, method, args) {
             return v;
         }
-        self.invoke_unhandled(
-            ctx,
-            "CallStaticLongMethod",
-            class_name,
-            None,
-            method,
-            args,
-            |_, v, _| out = js_to_i64(&v),
-        );
+        self.unhandled_unless(asked, ctx, kind, class_name, None, method, args, |_, v, _| {
+            out = js_to_i64(&v);
+        });
         out
     }
 
@@ -1446,21 +1541,16 @@ impl JniHandler for JsJniHandler {
         method: &MethodDesc,
         args: &[JValue],
     ) {
+        let kind = "CallStaticVoidMethod";
         if self.invoke_hook(ctx, class_name, None, method, args, |_, _, _| {}) {
             return;
         }
-        if try_default_call_static_void_method(ctx, class_name, method, args) {
+        let asked = self.ask_host_first(ctx, kind, class_name, None, method, args, |_, _, _| {});
+        if asked == Some(true) || try_default_call_static_void_method(ctx, class_name, method, args)
+        {
             return;
         }
-        self.invoke_unhandled(
-            ctx,
-            "CallStaticVoidMethod",
-            class_name,
-            None,
-            method,
-            args,
-            |_, _, _| {},
-        );
+        self.unhandled_unless(asked, ctx, kind, class_name, None, method, args, |_, _, _| {});
     }
 
     fn new_object(
@@ -1476,14 +1566,28 @@ impl JniHandler for JsJniHandler {
         }) {
             return out;
         }
+        let asked =
+            self.ask_host_first(ctx, "NewObject", class_name, None, method, args, |_, v, objs| {
+                out = js_to_jobject(v, objs);
+            });
+        if asked == Some(true) {
+            return out;
+        }
         if let Some(builtin) =
             crate::jni::handler::try_default_new_object(ctx, class_name, method, args)
         {
             return builtin;
         }
-        if self.invoke_unhandled(ctx, "NewObject", class_name, None, method, args, |_, v, objs| {
-            out = js_to_jobject(v, objs);
-        }) {
+        if self.unhandled_unless(
+            asked,
+            ctx,
+            "NewObject",
+            class_name,
+            None,
+            method,
+            args,
+            |_, v, objs| out = js_to_jobject(v, objs),
+        ) {
             return out;
         }
         ctx.objects.add_local(crate::jni::JObject::Custom {
@@ -1763,7 +1867,18 @@ impl JniHandler for JsJniHandler {
         }) {
             return out;
         }
-        JObjectRef::NULL
+        // `Build.*` comes from the emulated device and `Integer.TYPE` is a constant.
+        if class_name.starts_with("android/os/Build") || field.name == "TYPE" {
+            return JObjectRef::NULL;
+        }
+        let kind = "GetStaticObjectField";
+        if self.ask_host_first(ctx, kind, class_name, None, &pseudo, &[], |_, v, objs| {
+            out = js_to_jobject_or_chars(v, objs, is_char_array);
+        }) == Some(true)
+        {
+            crate::jni::env::set_last_jni_hook_id(Some(0));
+        }
+        out
     }
 
     fn get_static_boolean_field(

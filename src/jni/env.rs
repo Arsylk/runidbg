@@ -463,6 +463,7 @@ impl JniVm {
             JObject::DoubleArray(_) => "double[]",
             JObject::ObjectArray(_) => "object[]",
             JObject::DirectBuffer { .. } => "directBuffer",
+            JObject::Host { .. } => "host",
             JObject::Custom { .. } => "custom",
             _ => "builtin",
         };
@@ -837,6 +838,9 @@ impl JniVm {
                 } else {
                     Some(("java/lang/RuntimeException".to_string(), s.clone()))
                 }
+            }
+            Some(JObject::Host { class_name }) => {
+                Some((class_name.replace('.', "/"), String::new()))
             }
             Some(JObject::Custom { class_name, fields }) => {
                 let msg = fields

@@ -405,7 +405,21 @@ interface JniNamespace {
   hookMethod(className: string, methods: Record<string, (...args: any[]) => any>): void;
   /** 列出全部已注册的 JNI Hook（含类别 `field`/`method`/`any` 与签名，便于排查命中问题） */
   listHooks(): JniRegisteredHookInfo[];
-  onUnhandled(callback: (info: UnhandledJniInfo) => any): void;
+  /**
+   * Answers a JNI call no hook and no built-in model answers. Return `undefined` for "no answer".
+   *
+   * With `first`, for a host with a Java VM of its own, the callback also comes before the
+   * built-in models for constructors, static methods and static object fields; `undefined` then
+   * leaves the call to the model. Not asked: pure functions (`String`, `Arrays`, `Base64`,
+   * `System.arraycopy`), clocks, and `Build`, which is `vfs.setDevice`.
+   */
+  onUnhandled(callback: (info: UnhandledJniInfo) => any, options?: { first?: boolean }): void;
+  /**
+   * Marks an object as owned by the host: no built-in model answers for it and no field value is
+   * kept, so every call and field access reaches `onUnhandled`. False for strings, arrays,
+   * classes and buffers, which cross by value.
+   */
+  setHostObject(ref: number | bigint): boolean;
   registeredNatives(): RegisteredNativeInfo[];
   /**
    * 调用通过 `RegisterNatives` 动态注册的 JNI 方法。
@@ -1642,6 +1656,11 @@ declare namespace Trace {
 }
 
 declare namespace Emu {
+  /**
+   * Version of the contract with programs that drive runidbg through a script of their own.
+   * It changes whenever something such a bridge uses is added, removed or behaves differently.
+   */
+  const bridgeApi: number;
   /** 返回当前构建在当前操作系统上默认编译启用的执行后端列表 */
   function backends(): Array<"unicorn" | "dynarmic" | "kvm" | "hypervisor">;
   /** 使用内置轻量 ARM64 汇编器 `good64` 将汇编文本编译为小端字节码（不依赖仿真实例） */

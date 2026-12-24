@@ -1002,11 +1002,14 @@
           listHooks() {
             return __native.jniListHooks(emuId);
           },
-          onUnhandled(fn) {
+          onUnhandled(fn, opts) {
             if (typeof fn !== "function") {
               throw new TypeError("jni.onUnhandled expects a function");
             }
-            __native.jniOnUnhandled(emuId, fn);
+            __native.jniOnUnhandled(emuId, fn, Boolean(opts && opts.first));
+          },
+          setHostObject(ref) {
+            return __native.jniSetHostObject(emuId, toAddr(ref));
           },
           registeredNatives() {
             return __native.jniRegisteredNatives(emuId);
@@ -1942,6 +1945,9 @@
   }
 
   global.Emu = {
+    // The contract with programs that drive runidbg through a script of their own, such as dexrs.
+    // Raise it when something such a bridge uses is added, removed or behaves differently.
+    bridgeApi: 1,
     backends() {
       return __native.emuCompiledBackends();
     },

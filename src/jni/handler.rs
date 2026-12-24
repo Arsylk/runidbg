@@ -727,6 +727,21 @@ fn is_string_builder_class(cls: &str) -> bool {
 }
 
 /// 若对象当前为 `Custom { class_name: "java/lang/StringBuilder" | "java/lang/StringBuffer" }`，原地提升为 `JObject::StringBuilder`（保留原类名）
+/// Static methods and constructors that only compute a value from their arguments, or read the
+/// emulated clock. A host VM would give the same answer, so it is not asked for them.
+pub(crate) fn is_local_static(class_name: &str, name: &str) -> bool {
+    match class_name {
+        "java/lang/String"
+        | "java/util/Arrays"
+        | "android/util/Base64"
+        | "kotlin/text/StringsKt"
+        | "android/os/Process"
+        | "android/os/SystemClock" => true,
+        "java/lang/System" => matches!(name, "arraycopy" | "currentTimeMillis" | "nanoTime"),
+        _ => false,
+    }
+}
+
 fn promote_string_builder_if_custom(ctx: &mut JniContext<'_>, obj: JObjectRef) {
     let promoted_cls = match ctx.objects.get(obj) {
         Some(JObject::Custom { class_name, .. }) if is_string_builder_class(class_name) => {
@@ -1142,7 +1157,7 @@ pub fn default_call_object_method(
             })
         }
         (Some(JObject::Signature(cert)), "toByteArray") => ctx.objects.add_byte_array(cert),
-        (_, "loadClass") => {
+        (Some(target), "loadClass") if !matches!(target, JObject::Host { .. }) => {
             let cls_name = args
                 .first()
                 .and_then(|v| v.as_object())
