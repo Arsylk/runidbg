@@ -594,6 +594,7 @@ impl JsNativeHookTable {
         addr: u64,
         callback: Persistent<Function<'static>>,
     ) -> Result<usize> {
+        let addr = crate::loader::sys_stubs::slot_of_function(addr).unwrap_or(addr);
         let mut orig_insn = [0u8; 4];
         uc.mem_read(addr, &mut orig_insn)
             .map_err(|e| anyhow::anyhow!("replace 读取原指令失败 @0x{addr:x}: {e:?}"))?;
@@ -659,6 +660,7 @@ impl JsNativeHookTable {
         on_enter: Option<Persistent<Function<'static>>>,
         on_leave: Option<Persistent<Function<'static>>>,
     ) -> Result<usize> {
+        let addr = crate::loader::sys_stubs::slot_of_function(addr).unwrap_or(addr);
         let mut probe = [0u8; 4];
         uc.mem_read(addr, &mut probe).map_err(|e| {
             anyhow::anyhow!(

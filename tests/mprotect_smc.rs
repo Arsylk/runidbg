@@ -97,9 +97,7 @@ fn mprotect_smc_guest_strb_in_place_no_stale_tb_loop() {
     // Note: helper overwrites `stub_addr` and branches directly back to `stub_addr` (tail jump),
     // mimicking a self-decrypting wrapper re-entering the newly decrypted function body!
     let stub_asm = format!(
-        "mov x10, #0x{:x}\nmovk x10, #0x{:x}, lsl #16\nbr x10",
-        helper_base & 0xFFFF,
-        (helper_base >> 16) & 0xFFFF,
+        "mov x10, #0x{helper_base:x}\nbr x10",
     );
     let stub_code = assemble(&stub_asm, stub_addr).expect("assemble stub");
     emu.cpu_mut()
@@ -114,18 +112,14 @@ fn mprotect_smc_guest_strb_in_place_no_stale_tb_loop() {
     // - Restore LR from x19 and `br stub_addr`
     let helper_asm = format!(
         "mov x19, x30
-         mov x20, #0x{mp_lo:x}
-         movk x20, #0x{mp_hi:x}, lsl #16
-         mov x0, #0x{cb_lo:x}
-         movk x0, #0x{cb_hi:x}, lsl #16
+         mov x20, #0x{mp:x}
+         mov x0, #0x{cb:x}
          mov x1, #0x2000
          mov x2, #7
          blr x20
          cbnz x0, fail
-         mov x21, #0x{pl_lo:x}
-         movk x21, #0x{pl_hi:x}, lsl #16
-         mov x22, #0x{st_lo:x}
-         movk x22, #0x{st_hi:x}, lsl #16
+         mov x21, #0x{pl:x}
+         mov x22, #0x{st:x}
          mov x23, #0
         loop:
          ldrb w24, [x21, x23]
@@ -133,8 +127,7 @@ fn mprotect_smc_guest_strb_in_place_no_stale_tb_loop() {
          add x23, x23, #1
          cmp x23, #8
          b.lt loop
-         mov x0, #0x{cb_lo:x}
-         movk x0, #0x{cb_hi:x}, lsl #16
+         mov x0, #0x{cb:x}
          mov x1, #0x2000
          mov x2, #5
          blr x20
@@ -145,14 +138,10 @@ fn mprotect_smc_guest_strb_in_place_no_stale_tb_loop() {
          mov x0, #0xDEAD
          mov x30, x19
          ret",
-        mp_lo = mprotect_addr & 0xFFFF,
-        mp_hi = (mprotect_addr >> 16) & 0xFFFF,
-        cb_lo = code_base & 0xFFFF,
-        cb_hi = (code_base >> 16) & 0xFFFF,
-        pl_lo = payload_base & 0xFFFF,
-        pl_hi = (payload_base >> 16) & 0xFFFF,
-        st_lo = stub_addr & 0xFFFF,
-        st_hi = (stub_addr >> 16) & 0xFFFF,
+        mp = mprotect_addr,
+        cb = code_base,
+        pl = payload_base,
+        st = stub_addr,
     );
     let helper_code = assemble(&helper_asm, helper_base).expect("assemble helper");
     emu.cpu_mut()
@@ -208,36 +197,25 @@ fn mprotect_rwx_then_hle_memcpy_over_cached_tb_flushes_cache() {
     // (No second mprotect! Relies on HLE memcpy flushing exec overlap!)
     let driver_asm = format!(
         "mov x19, x30
-         mov x20, #0x{mp_lo:x}
-         movk x20, #0x{mp_hi:x}, lsl #16
-         mov x0, #0x{cb_lo:x}
-         movk x0, #0x{cb_hi:x}, lsl #16
+         mov x20, #0x{mp:x}
+         mov x0, #0x{cb:x}
          mov x1, #0x1000
          mov x2, #7
          blr x20
-         mov x20, #0x{mc_lo:x}
-         movk x20, #0x{mc_hi:x}, lsl #16
-         mov x0, #0x{tf_lo:x}
-         movk x0, #0x{tf_hi:x}, lsl #16
-         mov x1, #0x{pl_lo:x}
-         movk x1, #0x{pl_hi:x}, lsl #16
+         mov x20, #0x{mc:x}
+         mov x0, #0x{tf:x}
+         mov x1, #0x{pl:x}
          mov x2, #8
          blr x20
-         mov x20, #0x{tf_lo:x}
-         movk x20, #0x{tf_hi:x}, lsl #16
+         mov x20, #0x{tf:x}
          blr x20
          mov x30, x19
          ret",
-        mp_lo = mprotect_addr & 0xFFFF,
-        mp_hi = (mprotect_addr >> 16) & 0xFFFF,
-        mc_lo = memcpy_addr & 0xFFFF,
-        mc_hi = (memcpy_addr >> 16) & 0xFFFF,
-        cb_lo = code_base & 0xFFFF,
-        cb_hi = (code_base >> 16) & 0xFFFF,
-        tf_lo = target_fn & 0xFFFF,
-        tf_hi = (target_fn >> 16) & 0xFFFF,
-        pl_lo = payload_base & 0xFFFF,
-        pl_hi = (payload_base >> 16) & 0xFFFF,
+        mp = mprotect_addr,
+        mc = memcpy_addr,
+        cb = code_base,
+        tf = target_fn,
+        pl = payload_base,
     );
     let driver_code = assemble(&driver_asm, driver_base).unwrap();
     emu.cpu_mut().mem_write(driver_base, &driver_code).unwrap();
@@ -276,11 +254,9 @@ fn svc_mmap_rw_then_mprotect_rwx_flushes_tlb_and_updates_proc_maps() {
          mov x8, #{sys_mmap}
          svc #0
          mov x19, x0
-         mov w9, #0x{i0_lo:x}
-         movk w9, #0x{i0_hi:x}, lsl #16
+         mov w9, #0x{i0:x}
          str w9, [x19]
-         mov w10, #0x{i1_lo:x}
-         movk w10, #0x{i1_hi:x}, lsl #16
+         mov w10, #0x{i1:x}
          str w10, [x19, #4]
          mov x0, x19
          mov x1, #0x1000
@@ -297,10 +273,8 @@ fn svc_mmap_rw_then_mprotect_rwx_flushes_tlb_and_updates_proc_maps() {
          ret",
         sys_mmap = SYS_MMAP,
         sys_mprotect = SYS_MPROTECT,
-        i0_lo = insn0 & 0xFFFF,
-        i0_hi = (insn0 >> 16) & 0xFFFF,
-        i1_lo = insn1 & 0xFFFF,
-        i1_hi = (insn1 >> 16) & 0xFFFF,
+        i0 = insn0,
+        i1 = insn1,
     );
     let driver_code = assemble(&driver_asm, driver_base).unwrap();
     emu.cpu_mut().mem_write(driver_base, &driver_code).unwrap();
@@ -312,7 +286,7 @@ fn svc_mmap_rw_then_mprotect_rwx_flushes_tlb_and_updates_proc_maps() {
 
     let maps = emu.cpu().get_data().mem.format_proc_maps();
     assert!(
-        maps.contains("rwxp") && maps.contains("[anon:svc_mmap]"),
+        maps.lines().any(|l| l.contains(" rwxp ") && l.ends_with(" 00:00 0 ")),
         "/proc/self/maps should reflect SVC mmap + mprotect(RWX):\n{maps}"
     );
 }
@@ -524,7 +498,7 @@ fn js_mem_protect_and_write_u32_exec_cache_flush() {
     let script = r#"
         const emu = Emu.create();
         const page = emu.mem.alloc(0x4000);
-        const aligned = (page + 0xfff) & ~0xfff;
+        const aligned = Math.ceil(page / 0x1000) * 0x1000;
         // Write `mov x0, #0x1234; ret` then make RX and run
         const v1 = emu.mem.asm("mov x0, #0x1234\nret", aligned);
         emu.mem.writeBytes(aligned, v1);

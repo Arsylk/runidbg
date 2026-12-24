@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use runidbg_arm64_emu_tracer::cpu::RET_MAGIC_ADDR;
 use runidbg_arm64_emu_tracer::loader::trampoline::DlModuleEntry;
 use runidbg_arm64_emu_tracer::loader::HleBuiltin;
 use runidbg_arm64_emu_tracer::memory::MemoryManager;
@@ -101,7 +102,7 @@ fn dlopen_dlsym_dladdr_and_dl_iterate_phdr() {
 
     // 4. dl_iterate_phdr(cb, cookie): cb 读取 info->dlpi_addr ([x0]) 存进 [x2]，返回 7 提前终止
     // 4. dl_iterate_phdr 回调：保存 dlpi_addr (+0), dlpi_phdr (+16), dlpi_phnum (+24) 并返回 7 提前终止
-    let cb_addr = 0xdead_1300u64;
+    let cb_addr = RET_MAGIC_ADDR + 0x300; // in a page of code
     let cb_insns: [u32; 8] = [
         0xF940_0003, // ldr x3, [x0]          (dlpi_addr)
         0xF900_0043, // str x3, [x2]
@@ -123,18 +124,19 @@ fn dlopen_dlsym_dladdr_and_dl_iterate_phdr() {
     let seen_base = u64::from_le_bytes(cookie_bytes[0..8].try_into().unwrap());
     let seen_phdr = u64::from_le_bytes(cookie_bytes[8..16].try_into().unwrap());
     let seen_phnum = u16::from_le_bytes(cookie_bytes[16..18].try_into().unwrap());
-    assert_eq!(seen_base, 0x4000_0000);
-    assert_eq!(seen_phdr, 0x4000_0040);
-    assert_eq!(seen_phnum, 6);
+    // The linker comes first in its own list.
+    assert_eq!(seen_base, runidbg_arm64_emu_tracer::loader::layout::LINKER_BASE);
+    assert_eq!(seen_phdr, seen_base + 64);
+    assert_eq!(seen_phnum, 8);
 }
 
 #[test]
 fn opendir_readdir_and_system_property_find_read_callback() {
     let mut emu = AndroidEmulator::builder().build().expect("build emu");
     emu.vfs_mut()
-        .add_overlay_file("/data/local/tmp/alpha.txt", b"111".to_vec());
+        .add_overlay_file("/data/user/0/com.example.app/files/alpha.txt", b"111".to_vec());
     emu.vfs_mut()
-        .add_overlay_file("/data/local/tmp/beta.txt", b"222".to_vec());
+        .add_overlay_file("/data/user/0/com.example.app/files/beta.txt", b"222".to_vec());
     emu.vfs_mut()
         .set_property("ro.product.model", "Pixel 9 Pro");
 
@@ -149,7 +151,7 @@ fn opendir_readdir_and_system_property_find_read_callback() {
     let p_val_out = scratch + 0x300;
     let p_cookie = scratch + 0x400;
     emu.uc_mut()
-        .mem_write(p_dir, b"/data/local/tmp\0")
+        .mem_write(p_dir, b"/data/user/0/com.example.app/files\0")
         .unwrap();
     emu.uc_mut()
         .mem_write(p_prop_key, b"ro.product.model\0")
@@ -195,7 +197,7 @@ fn opendir_readdir_and_system_property_find_read_callback() {
     assert_eq!(read_cstr(&emu, p_val_out), "Pixel 9 Pro");
 
     // cb(cookie=x0, name=x1, value=x2, serial=x3): 将 x2 (value_ptr) 存进 [x0]
-    let cb_addr = 0xdead_1340u64;
+    let cb_addr = RET_MAGIC_ADDR + 0x340;
     let cb_insns: [u32; 2] = [
         0xF900_0002, // str x2, [x0]
         0xD65F_03C0, // ret
@@ -398,7 +400,7 @@ fn proc_status_seccomp_task_dir_popen_egl_and_auxv_hle() {
     assert_eq!(dir_mode & 0o170000, 0o040000, "dir fstat must return S_IFDIR");
     assert_eq!(
         emu.vfs().readlink(&format!("/proc/self/fd/{task_fd}")).unwrap(),
-        "/proc/self/task"
+        format!("/proc/{pid}/task")
     );
     assert_eq!(
         emu.vfs()
@@ -475,12 +477,10 @@ fn proc_status_seccomp_task_dir_popen_egl_and_auxv_hle() {
     let gl_renderer_pixel = emu.call_address(fn_gl_str, &[0x1F01]).unwrap();
     assert_eq!(read_cstr(&emu, gl_renderer_pixel), "Mali-G715");
 
-    // 4. getauxval 默认返回 0，AT_UID 返回 uid，set_auxv 可按需覆写
-    assert_eq!(emu.call_address(fn_getauxval, &[16]).unwrap(), 0);
-    assert_eq!(
-        emu.call_address(fn_getauxval, &[11]).unwrap(),
-        u64::from(emu.vfs().uid)
-    );
+    // 4. getauxval 返回辅助向量（AT_HWCAP；AT_UID 为 Zygote 启动时的 root），set_auxv 可按需覆写
+    let hwcap = emu.vfs().device_profile().cpu_spec().hwcap;
+    assert_eq!(emu.call_address(fn_getauxval, &[16]).unwrap(), hwcap);
+    assert_eq!(emu.call_address(fn_getauxval, &[11]).unwrap(), 0);
     emu.vfs_mut().set_auxv(16, 0x00FF_1234);
     assert_eq!(emu.call_address(fn_getauxval, &[16]).unwrap(), 0x00FF_1234);
 
@@ -533,13 +533,14 @@ fn js_mem_u8_u16_vfs_auxv_popen_and_hook_error() {
         emu.vfs.setPopenOutput("raw", new Uint8Array([1, 2, 3]));
 
         // replace hook 抛 Error 与非 Error 对象时都不应崩溃，且应安全提取异常信息
-        const code = 0xdead1300;
+        const code = emu.mem.alloc(0x1000);
+        emu.mem.protect(code, 0x1000, "rwx");
         emu.mem.patchAsm(code, "mov x0, #42; ret");
         emu.hook.replace(code, () => {
             throw new Error("intentional_p2_hook_error");
         });
         emu.call(code);
-        const code2 = 0xdead1340;
+        const code2 = code + 0x40;
         emu.mem.patchAsm(code2, "mov x0, #7; ret");
         emu.hook.replace(code2, () => {
             throw { code: 403, msg: "plain_obj_throw" };

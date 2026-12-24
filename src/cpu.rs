@@ -3,14 +3,13 @@ use unicorn_engine::RegisterARM64;
 
 use crate::backend::{CpuBackend, CpuContextBlob, ARM64_SVC_RET_INSN};
 use crate::error::EmuResult;
-use crate::memory::{MemoryManager, PAGE_SIZE};
+use crate::memory::{align_down, MemoryManager, PAGE_SIZE};
 
-/// 默认栈空间配置（8MB，处于低 4GB 虚拟地址空间，兼容 Unicorn 2.1.x 默认软 MMU）
-pub const STACK_BASE: u64 = 0x7000_0000;
-pub const STACK_SIZE: u64 = 0x0080_0000;
+/// 默认栈空间配置（8MB）
+pub use crate::loader::layout::{STACK_BASE, STACK_SIZE};
 
 /// 主线程 TLS 空间配置（64KB，兼容 Android 10–12 Bionic `TPIDR_EL0` 槽位布局）
-pub const TLS_BASE: u64 = 0x6000_0000;
+pub use crate::loader::layout::MAIN_TLS_BASE as TLS_BASE;
 pub const TLS_SIZE: u64 = 0x0001_0000;
 
 /// Android Bionic AArch64 TLS 关键槽位偏移（每个槽位 8 字节）
@@ -24,10 +23,7 @@ pub const TLS_SLOT_STACK_GUARD: u64 = 5; // offset 0x28: Stack Canary (__stack_c
 pub const DEFAULT_STACK_GUARD: u64 = 0xDEAD_BEEF_CAFE_BABE;
 
 /// 函数返回停止魔数地址（LR 初始值，emu_start 的 until 地址）
-pub const RET_MAGIC_ADDR: u64 = 0xDEAD_0000;
-
-/// 临时初始化代码页地址（用于执行开启 NEON/FP 与配置 TPIDR_EL0 的系统寄存器指令）
-const CPU_INIT_STUB_ADDR: u64 = 0xDEAD_1000;
+pub use crate::loader::layout::RET_MAGIC_ADDR;
 
 /// CPU 寄存器上下文快照包装器（用于 Snapshot/Restore 与协作调度切换）
 pub struct CpuSnapshot {
@@ -61,7 +57,7 @@ pub struct CpuContext {
 impl CpuContext {
     /// 初始化 ARM64 CPU 执行环境：
     /// 1. 映射栈空间并设置 16 字节对齐的 SP
-    /// 2. 映射返回停止魔数页 (0xDEAD0000) 并设置 LR
+    /// 2. 映射返回停止魔数页并设置 LR
     /// 3. 写入并执行开启 NEON/FP 浮点运算的机器码（配置 CPACR_EL1）
     /// 4. 映射并初始化 Android Bionic TLS 块并写入 `TPIDR_EL0`
     pub fn init<B: CpuBackend + ?Sized>(uc: &mut B, mem: &mut MemoryManager) -> EmuResult<Self> {
@@ -79,7 +75,7 @@ impl CpuContext {
         // 2. 映射 RET_MAGIC_ADDR 所在页 (RX)，非 Unicorn 后端写入 SVC #0x1003 返回哨兵
         mem.map_labeled(
             uc,
-            RET_MAGIC_ADDR,
+            align_down(RET_MAGIC_ADDR, PAGE_SIZE),
             PAGE_SIZE,
             Prot::READ | Prot::EXEC,
             "[emu:ret_magic]",
@@ -128,25 +124,19 @@ impl CpuContext {
             code[i * 4..(i + 1) * 4].copy_from_slice(&insn.to_le_bytes());
         }
 
-        mem.map_labeled(
-            uc,
-            CPU_INIT_STUB_ADDR,
-            PAGE_SIZE,
-            Prot::READ | Prot::EXEC,
-            "[emu:cpu_init]",
-            0,
-        )?;
-        mem.write(uc, CPU_INIT_STUB_ADDR, &code)?;
+        // 借用返回魔数页执行，随后清零，不留下额外映射
+        let stub = align_down(RET_MAGIC_ADDR, PAGE_SIZE);
+        mem.write(uc, stub, &code)?;
 
         // 执行上述 4 条指令（不挂载任何 Trace Hook，零污染）
         uc.run_simple(
-            CPU_INIT_STUB_ADDR,
-            CPU_INIT_STUB_ADDR + code.len() as u64,
+            stub,
+            stub + code.len() as u64,
             0,
             ENABLE_NEON_INSNS.len(),
         )?;
-
-        Ok(())
+        mem.write(uc, stub, &[0; 16])?;
+        uc.flush_cache(stub, stub + PAGE_SIZE)
     }
 
     /// 映射并填充 Android 10–12 Bionic TLS 块，并写入 `TPIDR_EL0` 系统寄存器
@@ -161,7 +151,7 @@ impl CpuContext {
             tls_base,
             TLS_SIZE,
             Prot::READ | Prot::WRITE,
-            "[tls]",
+            "[anon:stack_and_tls:main]",
             0,
         )?;
 
@@ -282,4 +272,60 @@ impl CpuContext {
     ) -> EmuResult<()> {
         snapshot.restore(uc)
     }
+}
+
+/// Answers the clock and identity registers of a Unicorn CPU from the state of the emulated process
+/// ([`crate::os::VirtualFs::read_sysreg`]), instead of the host's clock and QEMU's CPU model.
+pub(crate) fn hook_system_registers<D>(
+    uc: &mut unicorn_engine::Unicorn<'_, D>,
+    vfs: fn(&mut D) -> &mut crate::os::VirtualFs,
+) -> EmuResult<()> {
+    use std::ffi::c_void;
+    use unicorn_engine::{RegisterARM64CP, uc_engine, uc_hook_add, uc_reg_write, Arm64Insn, HookType};
+
+    struct Context<D> {
+        data: *mut D,
+        vfs: fn(&mut D) -> &mut crate::os::VirtualFs,
+    }
+    extern "C" fn on_mrs<D>(
+        uc: *mut uc_engine,
+        target: i32,
+        reg: *const RegisterARM64CP,
+        ctx: *mut c_void,
+    ) -> u32 {
+        // SAFETY: `ctx` is the leaked `Context` below, `reg` Unicorn's description of the register.
+        let (ctx, reg) = unsafe { (&*ctx.cast::<Context<D>>(), &*reg) };
+        // Thread pointer, FPCR and FPSR are what code reads all the time.
+        if reg.op1 == 3 && reg.crn != 14 {
+            return 0;
+        }
+        let id = crate::os::cpu_spec::sysreg(reg.op0, reg.op1, reg.crn, reg.crm, reg.op2);
+        // SAFETY: the data lives as long as the engine, and no Rust code runs while the guest does.
+        let Some(value) = (ctx.vfs)(unsafe { &mut *ctx.data }).read_sysreg(id) else {
+            return 0;
+        };
+        // SAFETY: called by this engine; the register is a general purpose one.
+        unsafe { uc_reg_write(uc, target, (&raw const value).cast()) };
+        1
+    }
+
+    let ctx = Box::into_raw(Box::new(Context { data: uc.get_data_mut() as *mut D, vfs }));
+    let callback: extern "C" fn(*mut uc_engine, i32, *const RegisterARM64CP, *mut c_void) -> u32 =
+        on_mrs::<D>;
+    let mut hook = Default::default();
+    // SAFETY: the callback has the signature of `uc_cb_insn_sys_t`; begin > end means everywhere.
+    unsafe {
+        uc_hook_add(
+            uc.get_handle(),
+            &raw mut hook,
+            HookType::INSN.0 as i32,
+            callback as *mut c_void,
+            ctx.cast(),
+            1,
+            0,
+            Arm64Insn::UC_ARM64_INS_MRS as i32,
+        )
+    }
+    .and_then(|| Ok(()))?;
+    Ok(())
 }

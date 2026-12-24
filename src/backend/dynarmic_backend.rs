@@ -21,6 +21,7 @@ use unicorn_engine::unicorn_const::Prot;
 use unicorn_engine::RegisterARM64;
 
 use crate::backend::{BackendKind, CpuBackend, CpuContextBlob, GenericCpuContext, RunStopReason};
+use crate::os::cpu_spec::CNTPCT_EL0;
 use crate::error::{EmuError, EmuResult};
 use crate::memory::{align_down, align_up, PAGE_SIZE};
 
@@ -43,7 +44,10 @@ const HOST_PAGE_SIZE: u64 = 0x4000;
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 const HOST_PAGE_SIZE: u64 = PAGE_SIZE;
 
-/// 4GB 连续地址空间（2^32 = 1,048,576 个 4KB 页）
+/// 连续地址空间：Android 进程的 39 位用户地址全部落入其中（仅保留虚拟地址，按需提交）
+#[cfg(unix)]
+const ARENA_BITS: usize = 39;
+#[cfg(not(unix))]
 const ARENA_BITS: usize = 32;
 const ARENA_SIZE: usize = 1usize << ARENA_BITS;
 const ARENA_PAGES: usize = ARENA_SIZE / (PAGE_SIZE as usize);
@@ -94,7 +98,7 @@ mod unix_mmap {
     }
 }
 
-/// 连续 4GB 虚拟保留区 + 128KB 位图 + >4GB 溢出页表
+/// 连续虚拟保留区 + 位图（按需提交）+ 超出保留区的溢出页表
 struct MemoryArena {
     #[cfg(unix)]
     base: *mut u8,
@@ -118,7 +122,7 @@ impl MemoryArena {
             );
             if ptr == unix_mmap::MAP_FAILED || ptr.is_null() {
                 return Err(EmuError::Backend(
-                    "Dynarmic 4GB 虚拟地址保留区 mmap(PROT_NONE) 失败".to_string(),
+                    "Dynarmic 虚拟地址保留区 mmap(PROT_NONE) 失败".to_string(),
                 ));
             }
             ptr as *mut u8
@@ -460,8 +464,11 @@ struct SharedState {
     deadline: Option<Instant>,
     timed_out: bool,
     stop_requested: bool,
-    cntpct_base: Instant,
+    sysreg_reader: Option<SysregReader>,
 }
+
+/// Answers `MRS` of a register (packed as in the instruction).
+type SysregReader = Box<dyn FnMut(u32) -> Option<u64>>;
 
 struct DynarmicCb {
     shared: *const UnsafeCell<SharedState>,
@@ -656,7 +663,7 @@ impl Callbacks for DynarmicCb {
 
     extern "C" fn get_cntpct(cb: &CallbackImpl<Self>) -> u64 {
         let st = unsafe { cb.state() };
-        st.cntpct_base.elapsed().as_nanos() as u64 / 16
+        st.sysreg_reader.as_mut().and_then(|read| read(CNTPCT_EL0)).unwrap_or(0)
     }
 }
 
@@ -736,6 +743,11 @@ pub struct DynarmicCpu {
 
 impl DynarmicCpu {
     pub fn new() -> EmuResult<Self> {
+        Self::with_counter_hz(19_200_000)
+    }
+
+    /// `counter_hz` is `CNTFRQ_EL0`. The JIT compiles it into the code: it stays as it is.
+    pub fn with_counter_hz(counter_hz: u32) -> EmuResult<Self> {
         let mut arena = Box::new(MemoryArena::new()?);
         let mut page_table = vec![ptr::null_mut::<c_void>(); ARENA_PAGES].into_boxed_slice();
         let mut exclusive_monitor = Box::new(ExclusiveMonitor::new(1));
@@ -750,7 +762,7 @@ impl DynarmicCpu {
             deadline: None,
             timed_out: false,
             stop_requested: false,
-            cntpct_base: Instant::now(),
+            sysreg_reader: None,
         }));
 
         let mut cfg = Dynarmic::<DynarmicCb>::new_config();
@@ -761,6 +773,8 @@ impl DynarmicCpu {
 
         // 坑 3 修复：注入 ExclusiveMonitor
         inject_global_monitor(&mut cfg, exclusive_monitor.as_mut() as *mut ExclusiveMonitor)?;
+
+        cfg.cntfrq_el0(counter_hz);
 
         // 坑 4 修复：只设 tpidr_el0，绝不调用存在上游笔误的 tpidrro_el0
         unsafe {
@@ -785,6 +799,23 @@ impl DynarmicCpu {
             tpidr_el0,
             shared,
         })
+    }
+
+    /// Where the registers the JIT does not know get their values from.
+    pub fn set_sysreg_reader(&mut self, reader: SysregReader) {
+        unsafe { &mut *self.shared.get() }.sysreg_reader = Some(reader);
+    }
+
+    /// Runs the `MRS` at `pc`, if it is one of a register the reader knows.
+    fn emulate_mrs(&mut self, pc: u64) -> Option<()> {
+        let mut insn = [0u8; 4];
+        self.arena.read_bytes(pc, &mut insn).ok()?;
+        let (reg, target) = crate::os::cpu_spec::decode_mrs(u32::from_le_bytes(insn))?;
+        let value = unsafe { &mut *self.shared.get() }.sysreg_reader.as_mut()?(reg)?;
+        if target != 31 {
+            self.jit.set_reg(target as usize, value);
+        }
+        Some(())
     }
 
     /// 运行一段 Guest 代码直到触发 SVC / 异常 / 故障 / 超时
@@ -838,6 +869,10 @@ impl DynarmicCpu {
                 return RunStopReason::Svc { imm, next_pc };
             }
             if let Some((exc_pc, detail)) = st.pending_exception.take() {
+                if self.emulate_mrs(exc_pc).is_some() {
+                    self.jit.set_pc(exc_pc + 4);
+                    continue;
+                }
                 self.jit.set_pc(exc_pc);
                 return RunStopReason::IllegalInstruction { pc: exc_pc, detail };
             }

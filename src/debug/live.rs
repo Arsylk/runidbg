@@ -22,8 +22,6 @@ use super::gdbstub::{
 };
 use crate::cpu::RET_MAGIC_ADDR;
 use crate::emulator::AndroidEmulator;
-use crate::jni::env::{JNI_TRAMPOLINE_BASE, JNI_TRAMPOLINE_SIZE};
-use crate::loader::trampoline::{TRAMPOLINE_BASE, TRAMPOLINE_SIZE};
 
 const TRAP: &str = "S05";
 const INTERRUPTED: &str = "S02";
@@ -163,6 +161,12 @@ impl LiveGdb {
                 self.stop(emu, now, TRAP);
                 return Ok(());
             } else if stepping && !stopped {
+                // A step from a libc or `JNIEnv` function goes over the whole of it.
+                let emulated = crate::loader::sys_stubs::is_emulated_code;
+                if emulated(pc) && emulated(now) {
+                    pc = now;
+                    continue;
+                }
                 pc = self.stop(emu, now, TRAP);
             } else {
                 return Ok(());
@@ -439,10 +443,7 @@ fn resolve(emu: &AndroidEmulator, spec: &str) -> Option<u64> {
 /// They have no code of their own to show, and gdb finds the caller of code it cannot read by the
 /// link register, which is what makes `next` and `finish` work there.
 fn in_trampoline(read: &str) -> bool {
-    parse_bp_addr(read).is_some_and(|at| {
-        (TRAMPOLINE_BASE..TRAMPOLINE_BASE + TRAMPOLINE_SIZE).contains(&at)
-            || (JNI_TRAMPOLINE_BASE..JNI_TRAMPOLINE_BASE + JNI_TRAMPOLINE_SIZE).contains(&at)
-    })
+    parse_bp_addr(read).is_some_and(crate::loader::sys_stubs::is_emulated_code)
 }
 
 fn locate(emu: &AndroidEmulator, pc: u64) -> String {

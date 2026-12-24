@@ -13,6 +13,8 @@ fn log(backend: BackendKind, include: CallFilter, exclude: CallFilter) -> String
     let mut emu = AndroidEmulatorBuilder::new().backend(backend).build().unwrap();
     let options =
         CallLogOptions { include, exclude, output: Some(path.clone()), ..Default::default() };
+    // The backends run different instruction sets, and the library asks.
+    emu.vfs_mut().set_auxv(16, 0xff);
     emu.cpu_mut().get_data_mut().calls.start(options).unwrap();
     let module = emu.load_library(LIB).unwrap();
     emu.call_jni_onload(&module).unwrap();
@@ -30,11 +32,11 @@ fn names(list: &[&str]) -> Vec<String> {
 fn lines_give_arguments_result_and_caller_on_every_backend() {
     let text = log(BackendKind::Unicorn, CallFilter::default(), CallFilter::default());
     for line in [
-        r#"[__system_property_get] (name="ro.arch", value="arm64") → 5 @ libmmkv.so!0x85b80"#,
+        r#"[__system_property_get] (name="ro.arch", value="") → 0 @ libmmkv.so!0x85b80"#,
         r#"[FindClass] (name="com/tencent/mmkv/MMKV") → com.tencent.mmkv.MMKV @ libmmkv.so!0x36e18"#,
         r#"[GetFieldID] com.tencent.mmkv.MMKV.nativeHandle: long → 0x30000001 @ libmmkv.so!0x36f7c"#,
         r#"com.tencent.mmkv.MMKV::mmkvLogImp(1, "native-bridge.cpp", 115, "JNI_OnLoad", "#,
-        "    onExit(): void = 0x40037940 (libmmkv.so!0x37940)",
+        "    onExit(): void = 0x7396437940 (libmmkv.so!0x37940)",
     ] {
         assert!(text.contains(line), "missing {line}\n{text}");
     }

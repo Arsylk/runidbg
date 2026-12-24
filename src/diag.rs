@@ -12,6 +12,8 @@ pub struct EnvDiagSnapshot {
     pub missing_hle: BTreeMap<String, u64>,
     pub missing_jni_fields: BTreeMap<String, u64>,
     pub missing_auxv: BTreeMap<u64, u64>,
+    /// Mappings that were accessed although their real content is not modelled, by name in maps.
+    pub unmodelled_memory: BTreeMap<String, u64>,
 }
 
 impl EnvDiagSnapshot {
@@ -23,6 +25,7 @@ impl EnvDiagSnapshot {
             && self.missing_hle.is_empty()
             && self.missing_jni_fields.is_empty()
             && self.missing_auxv.is_empty()
+            && self.unmodelled_memory.is_empty()
     }
 
     /// 自动生成可直接粘贴运行的 QuickJS 补环境骨架代码
@@ -97,6 +100,14 @@ impl EnvDiagSnapshot {
                 out.push_str(&format!(
                     "// getauxval({at_type}) 命中 {count} 次 -> 可用 emu.hook.import(\"getauxval\", ...) 注入\n"
                 ));
+            }
+            out.push('\n');
+        }
+
+        if !self.unmodelled_memory.is_empty() {
+            out.push_str("// 8. 访问了内容未建模的内存映射（返回零）\n");
+            for (name, count) in &self.unmodelled_memory {
+                out.push_str(&format!("// {name} 命中 {count} 次\n"));
             }
             out.push('\n');
         }
@@ -200,6 +211,16 @@ impl EnvDiag {
         }
         if let Ok(mut g) = self.data.lock() {
             *g.missing_auxv.entry(at_type).or_insert(0) += 1;
+        }
+    }
+
+    /// An access to a mapping whose real content is not modelled.
+    pub fn record_unmodelled_memory(&self, name: &str) {
+        if !self.is_enabled() {
+            return;
+        }
+        if let Ok(mut g) = self.data.lock() {
+            *g.unmodelled_memory.entry(name.to_string()).or_insert(0) += 1;
         }
     }
 

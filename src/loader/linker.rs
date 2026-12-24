@@ -17,8 +17,9 @@ use crate::cpu::{CpuContext, RET_MAGIC_ADDR, TLS_BASE, TLS_SIZE};
 use crate::error::{EmuError, EmuResult};
 use crate::loader::elf::{
     apply_relr_relocations, compute_phdr_vaddr, extract_android_packed_relocs, extract_dynsyms,
-    extract_init_array, map_pt_load_segments, prepare_elf_bytes, DecodedReloc, LoadedModule,
+    extract_init_array, map_pt_load_segments, prepare_elf_bytes, protect_relro, DecodedReloc, LoadedModule,
 };
+use crate::loader::layout::{APP_MODULE_BASE, SYS_MODULE_BASE};
 use crate::loader::trampoline::{HleBuiltin, TrampolineTable, TLSDESC_RESOLVER_STUB_ADDR};
 use crate::memory::{align_up, MemoryManager, PAGE_SIZE};
 
@@ -26,12 +27,9 @@ const R_AARCH64_ABS32_TYPE: u32 = 258;
 const R_AARCH64_PREL32_TYPE: u32 = 261;
 const R_AARCH64_TLSDESC_TYPE: u32 = 1031;
 
-/// 默认系统库与业务库加载起始基址
-const SYS_MODULE_BASE: u64 = 0x2000_0000;
-const APP_MODULE_BASE: u64 = 0x4000_0000;
 const MODULE_ALIGN: u64 = 0x0010_0000; // 1MB 模块间隔对齐
-/// Guest directory whose numbered subdirectories hold further libraries of one file name.
-const EXTRA_COPY_DIR: &str = "/data/local/tmp";
+/// Prefix of the names further libraries of one file name are registered under.
+const EXTRA_COPY_DIR: &str = "/copy";
 
 /// What tells a loaded library apart from another one, beyond the name it is registered under.
 ///
@@ -45,6 +43,8 @@ pub struct ModuleIdentity {
     pub guest_path: Option<String>,
     /// Length and hash of the file.
     pub content: (usize, u64),
+    /// Where the process sees it: `guest_path`, else its name in the app's library directory.
+    pub shown_path: String,
 }
 
 impl ModuleIdentity {
@@ -69,6 +69,32 @@ impl ModuleIdentity {
                 .any(|p| dir.starts_with(p))
             || (dir.starts_with("/data/app/") && dir.contains("/lib/"))
     }
+}
+
+/// The file that is mapped for the library at `path`: the APK for one that lies in it uncompressed.
+pub(crate) fn mapped_file(path: &str) -> &str {
+    path.split_once("!/").map_or(path, |(apk, _)| apk)
+}
+
+/// Where the data of the uncompressed entry `name` starts in a ZIP file.
+pub(crate) fn stored_entry_offset(zip: &[u8], name: &str) -> Option<u64> {
+    let half = |at: usize| zip.get(at..at + 2).map(|b| usize::from(u16::from_le_bytes([b[0], b[1]])));
+    let word = |at: usize| zip.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let end = (0..=zip.len().checked_sub(22)?).rev().take(0x1_0016).find(|&at| word(at) == Some(0x0605_4b50))?;
+    let mut at = word(end + 16)?;
+    for _ in 0..half(end + 10)? {
+        if word(at)? != 0x0201_4b50 {
+            return None;
+        }
+        let name_len = half(at + 28)?;
+        if zip.get(at + 46..at + 46 + name_len)? == name.as_bytes() {
+            let local = word(at + 42)?;
+            let data = local + 30 + half(local + 26)? + half(local + 28)?;
+            return (half(at + 10)? == 0).then_some(data as u64);
+        }
+        at += 46 + name_len + half(at + 30)? + half(at + 32)?;
+    }
+    None
 }
 
 struct StagedModule {
@@ -115,6 +141,11 @@ pub struct DynamicLinker {
     hle_overrides: HashSet<String>,
     /// 静态 TLS 偏移分配游标（相对于 `TPIDR_EL0`）
     next_tls_offset: u64,
+    /// The app's library directory on the device (`ApplicationInfo.nativeLibraryDir`).
+    app_library_dir: String,
+    /// Path on the device of the library that is loaded next, and where it starts in the APK that
+    /// holds it (`base.apk!/lib/arm64-v8a/libfoo.so`).
+    next_guest_path: Option<(String, u64)>,
 }
 
 impl Default for DynamicLinker {
@@ -157,6 +188,8 @@ impl DynamicLinker {
             next_app_base: APP_MODULE_BASE,
             hle_overrides,
             next_tls_offset: 0x3000, // 避开前部 Bionic 固定槽位与 pthread/errno 区
+            app_library_dir: String::new(),
+            next_guest_path: None,
         }
     }
 
@@ -225,10 +258,21 @@ impl DynamicLinker {
     }
 
     /// Records where the module registered under `name` lies on the device; the first path wins.
-    pub(crate) fn set_module_guest_path(&mut self, name: &str, guest_path: &str) {
-        if let Some(id) = self.identities.get_mut(name) {
-            id.guest_path.get_or_insert_with(|| guest_path.to_string());
-        }
+    /// Returns the path the process saw until now if that changes.
+    pub(crate) fn set_module_guest_path(&mut self, name: &str, guest_path: &str) -> Option<String> {
+        let id = self.identities.get_mut(name).filter(|id| id.guest_path.is_none())?;
+        id.guest_path = Some(guest_path.to_string());
+        Some(std::mem::replace(&mut id.shown_path, guest_path.to_string()))
+    }
+
+    /// Where the app's libraries lie on the device.
+    pub(crate) fn set_app_library_dir(&mut self, dir: String) {
+        self.app_library_dir = dir;
+    }
+
+    /// Where the library that is loaded next lies on the device.
+    pub(crate) fn expect_library(&mut self, guest_path: String, file_start: u64) {
+        self.next_guest_path = Some((guest_path, file_start));
     }
 
     /// The loaded module a load of `bytes` as `name` gives back, or the name to register the file
@@ -365,7 +409,10 @@ impl DynamicLinker {
         run_init: bool,
     ) -> EmuResult<LoadedModule> {
         let name = match self.resident_or_new_name(name, bytes) {
-            Ok(existing) => return Ok(existing),
+            Ok(existing) => {
+                self.next_guest_path = None;
+                return Ok(existing);
+            }
             Err(name) => name,
         };
         let norm_name = Path::new(&name)
@@ -408,6 +455,7 @@ impl DynamicLinker {
             &mut inserted_aliases,
         );
         self.loading.clear();
+        self.next_guest_path = None;
         if let Err(err) = stage_res {
             rollback(self, &inserted_keys, &inserted_aliases);
             return Err(err);
@@ -509,6 +557,7 @@ impl DynamicLinker {
                                     uc,
                                     mem,
                                     trampolines,
+                                    &elf.libraries,
                                     sym_name,
                                     if sym.st_value != 0 {
                                         Some(base_addr + sym.st_value)
@@ -532,6 +581,7 @@ impl DynamicLinker {
                                     uc,
                                     mem,
                                     trampolines,
+                                    &elf.libraries,
                                     sym_name,
                                     if sym.st_value != 0 {
                                         Some(base_addr + sym.st_value)
@@ -613,6 +663,7 @@ impl DynamicLinker {
                 }
                 let elf = Elf::parse(&item.bytes)?;
                 let init_array = extract_init_array(uc, mem, &elf, item.base_addr)?;
+                protect_relro(uc, mem, &elf, item.base_addr)?;
                 if let Some(m) = self.modules.get_mut(&item.name) {
                     m.init_array = init_array;
                 }
@@ -697,14 +748,16 @@ impl DynamicLinker {
         } else {
             self.next_app_base
         };
-        let vma_label = if is_system_lib {
-            format!("/system/lib64/{norm_name}")
-        } else if name.starts_with(EXTRA_COPY_DIR) {
-            name.clone()
-        } else {
-            format!("/data/local/tmp/{norm_name}")
+        let (guest_path, file_start) = self.next_guest_path.take().unzip();
+        let vma_label = match &guest_path {
+            Some(path) => path.clone(),
+            None if is_system_lib => format!("/system/lib64/{norm_name}"),
+            None => format!("{}/{norm_name}", self.app_library_dir),
         };
-        let max_vaddr = map_pt_load_segments(uc, mem, &elf, &bytes, base_addr, &vma_label)?;
+        let max_vaddr = {
+            let file = mapped_file(&vma_label);
+            map_pt_load_segments(uc, mem, &elf, &bytes, base_addr, file, file_start.unwrap_or(0))?
+        };
         let image_size = align_up(max_vaddr.max(PAGE_SIZE), PAGE_SIZE);
         if is_system_lib {
             self.next_sys_base = align_up(base_addr + image_size + PAGE_SIZE, MODULE_ALIGN);
@@ -731,8 +784,9 @@ impl DynamicLinker {
             name.clone(),
             ModuleIdentity {
                 soname: elf.soname.map(str::to_string),
-                guest_path: None,
+                guest_path,
                 content: ModuleIdentity::content_of(&bytes),
+                shown_path: vma_label,
             },
         );
         inserted_keys.push(name.clone());
@@ -818,6 +872,7 @@ impl DynamicLinker {
         uc: &mut B,
         mem: &mut MemoryManager,
         trampolines: &mut TrampolineTable,
+        needed: &[&str],
         sym_name: &str,
         local_addr: Option<u64>,
         is_weak: bool,
@@ -830,10 +885,15 @@ impl DynamicLinker {
             goblin::elf::sym::STT_OBJECT | goblin::elf::sym::STT_COMMON
         );
         let is_func_sym = sym_type == goblin::elf::sym::STT_FUNC;
+        // An emulated function, at the address the library that exports it has it.
+        let function = |table: &mut TrampolineTable, uc: &mut B, mem: &mut MemoryManager, action| {
+            let slot = table.register(uc, mem, sym_name, action)?;
+            Ok(table.guest_address(sym_name, slot, needed.iter().copied()))
+        };
 
         if !is_data_sym && self.hle_overrides.contains(sym_name) {
             if let Some(builtin) = HleBuiltin::from_symbol(sym_name) {
-                return trampolines.register(uc, mem, sym_name, builtin);
+                return function(trampolines, uc, mem, builtin);
             }
         }
 
@@ -867,7 +927,7 @@ impl DynamicLinker {
 
         if !is_data_sym {
             if let Some(builtin) = HleBuiltin::from_symbol(sym_name) {
-                return trampolines.register(uc, mem, sym_name, builtin);
+                return function(trampolines, uc, mem, builtin);
             }
         }
 
@@ -879,12 +939,7 @@ impl DynamicLinker {
             return trampolines.alloc_unimplemented_data_symbol(uc, mem, sym_name, sym_size);
         }
 
-        trampolines.register(
-            uc,
-            mem,
-            sym_name,
-            HleBuiltin::UnimplementedStub(sym_name.to_string()),
-        )
+        function(trampolines, uc, mem, HleBuiltin::UnimplementedStub(sym_name.to_string()))
     }
 
     /// 依次执行模块的 `DT_INIT` 与 `.init_array` 构造器

@@ -8,6 +8,7 @@
 
 use std::path::PathBuf;
 
+use runidbg_arm64_emu_tracer::emulator::DEFAULT_HEAP_BASE;
 use runidbg_arm64_emu_tracer::loader::HleBuiltin;
 use runidbg_arm64_emu_tracer::{AndroidEmulator, CpuBackend};
 use unicorn_engine::unicorn_const::Prot;
@@ -215,12 +216,12 @@ fn test_determinism_and_golden_hle_heap_and_prng() {
     assert_eq!(
         run1.heap_ptrs,
         [
-            0x5000_0010, // p0 = malloc(48)
-            0x5000_0050, // p1 = realloc(p0, 96) -> frees p0
-            0x5000_0010, // p2 = calloc(1, 32)   -> reuses p0!
-            0x5000_00c0, // p3 = posix_memalign(64, 40)
-            0x5000_0100, // p4 = asprintf("golden!")
-            0x5000_0120, // p5 = realloc(p4, 64)
+            DEFAULT_HEAP_BASE + 0x0010, // p0 = malloc(48)
+            DEFAULT_HEAP_BASE + 0x0050, // p1 = realloc(p0, 96) -> frees p0
+            DEFAULT_HEAP_BASE + 0x0010, // p2 = calloc(1, 32)   -> reuses p0!
+            DEFAULT_HEAP_BASE + 0x00c0, // p3 = posix_memalign(64, 40)
+            DEFAULT_HEAP_BASE + 0x0100, // p4 = asprintf("golden!")
+            DEFAULT_HEAP_BASE + 0x0120, // p5 = realloc(p4, 64)
         ],
         "HLE heap layout golden changed! Actual: {:x?}",
         run1.heap_ptrs

@@ -125,8 +125,8 @@ fn native_hook_can_read_jni_objects_and_build_fields_match_device_profile() {
         mod.call("WebPGetDecoderVersion");
 
         // 2. 验证 android/os/Build 与 Build$VERSION 静态字段自动同步 DeviceProfile
-        const JNI_TRAMP = 0x18010000;
-        const slot = (n) => JNI_TRAMP + (16 + n) * 4;
+        const table = Number(emu.mem.readU64(emu.jni.envPtr));
+        const slot = (n) => Number(emu.mem.readU64(table + n * 8));
         const cstr = (s) => {
             const p = emu.mem.alloc(s.length + 1);
             emu.mem.writeCString(p, s);

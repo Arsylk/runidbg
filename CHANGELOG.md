@@ -29,6 +29,15 @@ All notable changes to `runidbg` and `runidbg-zygisk` are documented in this fil
 - Added `emu.vfs.stat(path, follow)`. `readFile`, `listDir` and `exists` answer for `/proc`, `/sys`, `/dev` and `/system` too, with the rights of the app. A file the host writes over a system path replaces it.
 - `CLOCK_MONOTONIC` and `System.nanoTime()` count from boot; they gave Unix time. The CPU time clocks count from the start of the process.
 
+### Calls and registers answer like the kernel (`src/os/{cpu_spec,process,process_calls,signal,seccomp,usermem,sysconf,tz}.rs`, `src/loader/pthread.rs`)
+- **libc and `svc #0` are one implementation** for limits, scheduling, ids, groups, `prctl`, signals, `mmap` and its relatives, `read`/`write`, `times`, `getrusage`, `uname`. `/proc` reads the same state (`vfs.process`): `RLIMIT_NOFILE` is 32768, `sched_getaffinity` names all cores, `kill(1, 0)` is `EPERM`. Before, many of them returned 0 and left the result untouched.
+- **Bad pointers give `EFAULT`, `ENOMEM` or `EINVAL`.** `write` of unmapped memory succeeded before. `write` to a pipe, `mincore`, `msync`, `madvise`, `process_vm_readv` and `mprotect` all tell the truth about a mapping, `PROT_NONE` included; `MADV_DONTNEED` gives zero pages, `mremap` works.
+- **Clock and identity registers**: `CNTVCT_EL0` and `CNTPCT_EL0` follow the emulated clock at the frequency of the SoC. They showed the host's uptime, so that two runs differed. `CNTFRQ_EL0`, `MIDR_EL1`, `MPIDR_EL1`, `REVIDR_EL1` and `ID_AA64*` read as Linux shows them to an app, `MIDR_EL1` for the core `sched_getcpu` names. On `kvm` and `hypervisor` these registers are still the host's.
+- **Unicorn runs its `max` CPU model** instead of a Cortex-A72: atomics, half precision, dot product, SHA-3/512, SM3/4, `FJCVTZS`, `FCMLA`, `FRINT32Z` and flag manipulation work, at the same speed. `AT_HWCAP(2)`, `Features` and the `ID_AA64*` registers name exactly the extensions of the device that the backend executes; SVE, pointer authentication, BTI, i8mm, bf16, DIT and unaligned atomics are left out.
+- **The seccomp filter of an app**: a system call outside bionic's list raises `SIGSYS`. A handler gets `siginfo_t` and `ucontext_t` and can answer the call through `uc_mcontext`; without one the run ends with a crash report. `raise`, `kill` and `tgkill` run handlers too. `sigaction` reads bionic's structure (flags first).
+- **Threads as in bionic**: each has its own mapping with guard, stack and TLS, also when `pthread_join` runs it; `pthread_t` points to its `pthread_internal_t`; `gettid`, `pthread_getattr_np`, `pthread_attr_*`, names and `/proc/self/task` agree. `ThreadReport.tid` is the kernel's thread id now.
+- **Local time** follows the device's zone or `TZ` in `localtime`, `mktime`, `tzset`, `tzname`; it was UTC. Today's rule of a zone is applied to all times. `sysconf` knows bionic's constants and gives `EINVAL` for others.
+
 ## [v0.7.1] - 2026-12-17
 
 ### Unified RW `mountRoot` VFS & Two-Process Co-Emulation Support (`src/os/vfs.rs`, `src/os/syscalls.rs`, `src/script/*`)

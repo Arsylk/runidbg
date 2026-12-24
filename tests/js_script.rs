@@ -450,8 +450,9 @@ fn js_v2_syscall_hook_fs_and_require() {
 fn js_reentrant_hook_attach_and_detach_inside_callback() {
     let script = r#"
         const emu = Emu.create({ packageName: "com.test.reentrant", hleAccel: true });
-        // 使用已映射的 r-xp cpu_init 页尾部放置两段测试用 ARM64 代码
-        const codeBase = 0xdead1100;
+        // 在一页可执行内存中放置两段测试用 ARM64 代码
+        const codeBase = emu.mem.alloc(0x1000);
+        emu.mem.protect(codeBase, 0x1000, "rwx");
 
         // outer(cb_addr, val): stp x29,x30,[sp,#-16]!; mov x2,x0; mov x0,x1; blr x2; ldp x29,x30,[sp],#16; ret
         const outer = codeBase;
@@ -718,7 +719,8 @@ fn js_v015_feedback_fixes() {
 
         // 4. callNative(..., { this: instObj }) 与 callNativeOn(instObj, ...) 传递真实 this
         // 在 r-xp cpu_init 页尾部写一个简单 native 函数：mov x0, x1; ret（直接返回收到的 X1/this）
-        const fnEchoThis = 0xdead1200;
+        const fnEchoThis = emu.mem.alloc(0x1000);
+        emu.mem.protect(fnEchoThis, 0x1000, "rwx");
         emu.mem.writeU32(fnEchoThis, 0xAA0103E0); // mov x0, x1
         emu.mem.writeU32(fnEchoThis + 4, 0xD65F03C0); // ret
         const regStruct = emu.mem.alloc(24);

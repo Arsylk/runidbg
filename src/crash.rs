@@ -356,5 +356,5 @@ pub fn resolve_location(linker: &DynamicLinker, addr: u64) -> String {
             }
         }
     }
-    "<unknown>".to_string()
+    crate::loader::sys_stubs::describe(addr).unwrap_or_else(|| "<unknown>".to_string())
 }

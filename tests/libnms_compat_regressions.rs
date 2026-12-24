@@ -228,11 +228,11 @@ fn test_p0_builtin_libc_data_symbols_and_stt_object_fallback() {
         );
     }
 
-    // 校验 environ -> char** -> "ANDROID_ROOT=/system" ... NULL
+    // 校验 environ -> char** -> "PATH=..." ... NULL
     let envp = read_u64(&emu, got_environ);
     let first_env_ptr = read_u64(&emu, envp);
-    let first_env_bytes = read_bytes(&emu, first_env_ptr, 20);
-    assert_eq!(&first_env_bytes, b"ANDROID_ROOT=/system");
+    let first_env_bytes = read_bytes(&emu, first_env_ptr, 18);
+    assert_eq!(&first_env_bytes, b"PATH=/product/bin:");
 
     // 校验 *stderr == __sF + 2 * 152 且 fd == 2
     let stderr_fp = read_u64(&emu, got_stderr);
@@ -577,7 +577,7 @@ fn test_p1_faccessat_sysinfo_and_getppid_syscalls_and_hle() {
     // 依次执行:
     // 1. SYS_faccessat(48): /proc/self/maps -> 0
     // 2. SYS_faccessat(48): /sbin/su -> -2 (-ENOENT, 非 -38 -ENOSYS)
-    // 3. SYS_faccessat2(439): /sbin/su -> -2
+    // 3. syscall(SYS_faccessat2 = 439) 被应用 seccomp 过滤器拒绝，此处只测 faccessat(48) 重复调用
     // 4. SYS_sysinfo(179): sysinfo_buf -> 0
     let asm = r#"
         mov x19, x0          // data_addr
@@ -602,7 +602,7 @@ fn test_p1_faccessat_sysinfo_and_getppid_syscalls_and_hle() {
         add x1, x19, #0x40
         mov x2, #0
         mov x3, #0
-        mov x8, #439         // SYS_faccessat2
+        mov x8, #48          // SYS_faccessat
         svc #0
         str x0, [x21, #16]
 
@@ -692,7 +692,7 @@ fn test_p1_faccessat_sysinfo_and_getppid_syscalls_and_hle() {
     assert_eq!(&read_bytes(&emu, val_ptr, 7), b"/system");
 
     let sysinfo_hle = emu
-        .register_hle_builtin("sysinfo", HleBuiltin::Sysinfo)
+        .register_hle_builtin("sysinfo", HleBuiltin::Sys(runidbg_arm64_emu_tracer::os::syscall::SYS_SYSINFO))
         .unwrap();
     let si_hle_buf = data_addr + 0x300;
     assert_eq!(emu.call_address(sysinfo_hle, &[si_hle_buf]).unwrap(), 0);

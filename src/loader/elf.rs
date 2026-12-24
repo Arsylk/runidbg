@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 
 use goblin::elf::header::EM_AARCH64;
-use goblin::elf::program_header::{PF_R, PF_W, PF_X, PT_LOAD, PT_PHDR};
+use goblin::elf::program_header::{PF_R, PF_W, PF_X, PT_GNU_RELRO, PT_LOAD, PT_PHDR};
 use goblin::elf::reloc::{
     R_AARCH64_ABS64, R_AARCH64_GLOB_DAT, R_AARCH64_JUMP_SLOT, R_AARCH64_RELATIVE,
 };
@@ -665,7 +665,7 @@ impl ElfLoader {
 
         // 2. 遍历并映射所有 PT_LOAD 段（始终写入原始未修补 bytes，保持 Guest 内存中的 ELF Header / PHDR 原样）
         let vma_label = format!("/data/local/tmp/{name}");
-        let max_vaddr = map_pt_load_segments(uc, mem, &elf, bytes, base_addr, &vma_label)?;
+        let max_vaddr = map_pt_load_segments(uc, mem, &elf, bytes, base_addr, &vma_label, 0)?;
 
         // 3. 解析 .dynsym 导出符号表
         let symbols = extract_dynsyms(&elf, base_addr);
@@ -788,7 +788,7 @@ pub(crate) fn compute_phdr_vaddr(elf: &Elf<'_>, base_addr: u64) -> (u64, u16) {
     (0, 0)
 }
 
-/// 映射 ELF 中所有 `PT_LOAD` 段并返回最高虚拟地址偏移
+/// 映射 ELF 中所有 `PT_LOAD` 段并返回最高虚拟地址偏移（`file_start`：ELF 在 `vma_label` 文件中的起始偏移，如未解压的 APK 条目）
 pub(crate) fn map_pt_load_segments<B: CpuBackend + ?Sized>(
     uc: &mut B,
     mem: &mut MemoryManager,
@@ -796,6 +796,7 @@ pub(crate) fn map_pt_load_segments<B: CpuBackend + ?Sized>(
     bytes: &[u8],
     base_addr: u64,
     vma_label: &str,
+    file_start: u64,
 ) -> EmuResult<u64> {
     // 预先全量校验所有 PT_LOAD 段的文件范围与虚拟地址算术，避免中途报错留下脏页
     for ph in &elf.program_headers {
@@ -845,8 +846,13 @@ pub(crate) fn map_pt_load_segments<B: CpuBackend + ?Sized>(
         let seg_vaddr = base_addr + ph.p_vaddr;
         let perms = elf_flags_to_prot(ph.p_flags);
 
-        let (mapped_start, _) =
-            mem.map_labeled(uc, seg_vaddr, ph.p_memsz, perms, vma_label, ph.p_offset)?;
+        // As bionic's `ElfReader::LoadSegments`: the pages behind the file's part are named memory.
+        let file_end = crate::memory::align_up(seg_vaddr + ph.p_filesz, PAGE_SIZE);
+        let from_file = if ph.p_filesz == 0 { 0 } else { ph.p_memsz.min(file_end - seg_vaddr) };
+        let mapped_start = crate::memory::align_down(seg_vaddr, PAGE_SIZE);
+        mem.map_labeled(uc, seg_vaddr, from_file, perms, vma_label, file_start + ph.p_offset)?;
+        let rest = ph.p_memsz - from_file;
+        mem.map_labeled(uc, seg_vaddr + from_file, rest, perms, "[anon:.bss]", 0)?;
         min_start = Some(min_start.map_or(mapped_start, |prev| prev.min(mapped_start)));
 
         let file_off = ph.p_offset as usize;
@@ -883,7 +889,7 @@ pub(crate) fn map_pt_load_segments<B: CpuBackend + ?Sized>(
                             gap_start,
                             cur - gap_start,
                             Prot::NONE,
-                            "[anon:elf_reserve]",
+                            "[anon]",
                             0,
                         )?;
                     }
@@ -892,6 +898,21 @@ pub(crate) fn map_pt_load_segments<B: CpuBackend + ?Sized>(
         }
     }
     Ok(max_vaddr)
+}
+
+/// Makes the `PT_GNU_RELRO` pages read-only, as bionic does once a library is relocated.
+pub(crate) fn protect_relro<B: CpuBackend + ?Sized>(
+    uc: &mut B,
+    mem: &mut MemoryManager,
+    elf: &Elf<'_>,
+    base_addr: u64,
+) -> EmuResult<()> {
+    for ph in elf.program_headers.iter().filter(|p| p.p_type == PT_GNU_RELRO && p.p_memsz > 0) {
+        let start = crate::memory::align_down(base_addr + ph.p_vaddr, PAGE_SIZE);
+        let end = align_up(base_addr + ph.p_vaddr + ph.p_memsz, PAGE_SIZE);
+        mem.mprotect(uc, start, end - start, Prot::READ)?;
+    }
+    Ok(())
 }
 
 /// 提取 `.dynsym` 中本模块定义的导出符号

@@ -5,6 +5,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::{Duration, Instant};
 
+use runidbg_arm64_emu_tracer::cpu::RET_MAGIC_ADDR;
 use runidbg_arm64_emu_tracer::script::JsRunner;
 
 struct Gdb(TcpStream);
@@ -103,9 +104,9 @@ for (let i = 0; i < 3; i++) {
     assert_eq!(gdb.ask("c"), "S05");
     assert_eq!((gdb.reg(PC), gdb.reg(0)), (inner, 16));
     // `finish` from here: back at the host, which called it.
-    assert_eq!(gdb.ask("Z0,dead0000,4"), "OK");
+    assert_eq!(gdb.ask(&format!("Z0,{RET_MAGIC_ADDR:x},4")), "OK");
     assert_eq!(gdb.ask("c"), "S05");
-    assert_eq!((gdb.reg(PC), gdb.reg(0)), (0xdead_0000, 23));
+    assert_eq!((gdb.reg(PC), gdb.reg(0)), (RET_MAGIC_ADDR, 23));
 
     assert_eq!(gdb.ask("D"), "OK");
     guest.join().unwrap();

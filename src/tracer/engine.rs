@@ -1006,6 +1006,9 @@ where
 {
     get_tracer(uc.get_data_mut()).set_active(initial_active);
     let hook_id = uc.add_code_hook(begin, end, move |uc, addr, size| {
+        if crate::loader::sys_stubs::is_function_body(addr) {
+            return;
+        }
         let level = {
             let tracer = get_tracer(uc.get_data_mut());
             if !tracer.is_active() || !tracer.should_trace(addr) {
@@ -1069,6 +1072,9 @@ where
         end,
         move |uc, mem_type, addr, size, value| {
             let cur_pc = uc.reg_read(RegisterARM64::PC).unwrap_or(0);
+            if crate::loader::sys_stubs::is_function_body(cur_pc) {
+                return true;
+            }
             {
                 let tracer = get_tracer(uc.get_data_mut());
                 if !tracer.is_active()

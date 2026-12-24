@@ -9,12 +9,12 @@ use crate::cpu::{CpuSnapshot, RET_MAGIC_ADDR};
 use crate::error::EmuResult;
 use crate::memory::{MemoryManager, PAGE_SIZE};
 
-/// 工作线程独立栈池基址（每线程 1MB，位于 0x7100_0000 之上）
-pub const WORKER_STACK_POOL_BASE: u64 = 0x7100_0000;
+/// 工作线程独立栈池基址（每线程 1MB）
+pub const WORKER_STACK_POOL_BASE: u64 = 0x0072_8000_0000;
 pub const WORKER_STACK_SIZE: u64 = 0x0010_0000;
 
-/// 工作线程独立 TLS 池基址（每线程 64KB，位于 0x6010_0000 之上）
-pub const WORKER_TLS_POOL_BASE: u64 = 0x6010_0000;
+/// 工作线程独立 TLS 池基址（每线程 64KB）
+pub const WORKER_TLS_POOL_BASE: u64 = 0x0072_9000_0000;
 pub const WORKER_TLS_SIZE: u64 = 0x0001_0000;
 
 /// 协作式任务生命周期状态
@@ -89,7 +89,7 @@ impl TaskScheduler {
             stack_base,
             WORKER_STACK_SIZE,
             Prot::READ | Prot::WRITE,
-            format!("[stack:tid={tid}]"),
+            format!("[anon:stack_and_tls:{tid}]"),
             0,
         )?;
 
@@ -99,7 +99,7 @@ impl TaskScheduler {
             tls_base,
             WORKER_TLS_SIZE,
             Prot::READ | Prot::WRITE,
-            format!("[tls:tid={tid}]"),
+            format!("[anon:stack_and_tls:{tid}]"),
             0,
         )?;
         // 初始化工作线程 TLS 槽位（SELF / STACK_GUARD）
@@ -107,14 +107,10 @@ impl TaskScheduler {
         mem.write_u64(uc, tls_base + 5 * 8, crate::cpu::DEFAULT_STACK_GUARD)?;
 
         // 确保返回魔数页已映射
-        let _ = mem.map_labeled(
-            uc,
-            RET_MAGIC_ADDR,
-            PAGE_SIZE,
-            Prot::READ | Prot::EXEC,
-            "[emu:ret_magic]",
-            0,
-        );
+        if !mem.is_page_mapped(RET_MAGIC_ADDR) {
+            let page = crate::memory::align_down(RET_MAGIC_ADDR, PAGE_SIZE);
+            let _ = mem.map_labeled(uc, page, PAGE_SIZE, Prot::READ | Prot::EXEC, "[emu:ret_magic]", 0);
+        }
 
         let idx = self.tasks.len();
         self.tasks.push(Task {

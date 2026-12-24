@@ -26,7 +26,7 @@ mod imp {
     use unicorn_engine::RegisterARM64;
 
     use crate::backend::vm_common::{
-        build_el1_vector_table, build_identity_page_tables, decode_esr_el1, EsrException,
+        build_el1_vector_table, build_packed_page_tables, decode_esr_el1, packed_ipa, unpacked_va, EsrException,
         CPACR_EL1_FPEN_ALL, HVF_HVC_TRAP_INSN, MAIR_EL1_DEFAULT, PSTATE_EL0T, SCTLR_EL1_MMU_ON,
         TCR_EL1_4KB_39BIT, TTBR0_PAGE_ADDR, TTBR0_TABLES_SIZE, VBAR_EL1_ADDR,
     };
@@ -175,7 +175,7 @@ mod imp {
 
             // 1. 映射 16KB 对齐的 Stage-1 L1+L2 恒等页表（512GB Normal Cacheable WBWA，仅前 2MB 只读保 VBAR_EL1）
             cpu.mem_map(TTBR0_PAGE_ADDR, TTBR0_TABLES_SIZE as u64, Prot::READ | Prot::WRITE)?;
-            let page_tables = build_identity_page_tables();
+            let page_tables = build_packed_page_tables();
             cpu.mem_write(TTBR0_PAGE_ADDR, &page_tables)?;
 
             // 2. 映射 EL1 异常向量表（填充 HVC #0 触发 HV_EXIT_REASON_EXCEPTION）
@@ -247,8 +247,16 @@ mod imp {
                     "Hypervisor 16KB 物理页分配失败".to_string(),
                 ));
             }
+            let Some(ipa) = packed_ipa(ipa_16k) else {
+                unsafe {
+                    munmap(host_ptr, HV_PAGE_SIZE as usize);
+                }
+                return Err(EmuError::Backend(format!(
+                    "Hypervisor cannot map 0x{ipa_16k:x}: outside the process layout"
+                )));
+            };
             let flags = HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC;
-            let rc = unsafe { hv_vm_map(host_ptr, ipa_16k, HV_PAGE_SIZE as usize, flags) };
+            let rc = unsafe { hv_vm_map(host_ptr, ipa, HV_PAGE_SIZE as usize, flags) };
             if rc != HV_SUCCESS {
                 unsafe {
                     munmap(host_ptr, HV_PAGE_SIZE as usize);
@@ -337,7 +345,7 @@ mod imp {
                         }
                         EsrException::DataAbort { is_write, fsc, .. } => {
                             let pc = self.get_reg(HV_REG_PC).unwrap_or(start_pc);
-                            let addr = exit.exception.physical_address;
+                            let addr = unpacked_va(exit.exception.physical_address);
                             RunStopReason::MemoryFault {
                                 pc,
                                 addr,
@@ -349,7 +357,7 @@ mod imp {
                         }
                         EsrException::InsnAbort { fsc, .. } => {
                             let pc = self.get_reg(HV_REG_PC).unwrap_or(start_pc);
-                            let addr = exit.exception.physical_address;
+                            let addr = unpacked_va(exit.exception.physical_address);
                             RunStopReason::MemoryFault {
                                 pc,
                                 addr,
@@ -386,7 +394,7 @@ mod imp {
             }
             for (&ipa_16k, &host_ptr) in &self.host_pages_16k {
                 unsafe {
-                    let _ = hv_vm_unmap(ipa_16k, HV_PAGE_SIZE as usize);
+                    let _ = hv_vm_unmap(packed_ipa(ipa_16k).unwrap_or(ipa_16k), HV_PAGE_SIZE as usize);
                     munmap(host_ptr.cast(), HV_PAGE_SIZE as usize);
                 }
             }
@@ -644,7 +652,7 @@ mod imp {
                 if !any_live {
                     if let Some(host_ptr) = self.host_pages_16k.remove(&ipa_16k) {
                         unsafe {
-                            let _ = hv_vm_unmap(ipa_16k, HV_PAGE_SIZE as usize);
+                            let _ = hv_vm_unmap(packed_ipa(ipa_16k).unwrap_or(ipa_16k), HV_PAGE_SIZE as usize);
                             munmap(host_ptr.cast(), HV_PAGE_SIZE as usize);
                         }
                     }

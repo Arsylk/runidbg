@@ -4,9 +4,11 @@
 
 use goblin::elf::Elf;
 use runidbg_arm64_emu_tracer::backend::{BackendWithData, CpuBackend};
-use runidbg_arm64_emu_tracer::emulator::AndroidEmulatorBuilder;
+use runidbg_arm64_emu_tracer::emulator::{AndroidEmulator, AndroidEmulatorBuilder};
 use runidbg_arm64_emu_tracer::good64::assemble;
-use runidbg_arm64_emu_tracer::loader::sys_stubs::{gnu_hash, sysv_hash};
+use runidbg_arm64_emu_tracer::loader::sys_stubs::{gnu_hash, system_files, sysv_hash};
+use runidbg_arm64_emu_tracer::memory::{read_guest_cstr, read_guest_u64};
+
 use runidbg_arm64_emu_tracer::loader::HleBuiltin;
 use runidbg_arm64_emu_tracer::memory::{MemoryManager, PAGE_SIZE};
 use unicorn_engine::unicorn_const::Prot;
@@ -166,7 +168,7 @@ fn resolve_via_in_memory_sysv_hash(
 
     let e_phoff = read_u64(base_addr + 0x20);
     let mut dyn_va = 0u64;
-    for i in 0..3u64 {
+    for i in 0..u64::from(read_u32(base_addr + 0x38) as u16) {
         let ph = base_addr + e_phoff + i * 56;
         if read_u32(ph) == 2 {
             dyn_va = base_addr + read_u64(ph + 16);
@@ -202,11 +204,26 @@ fn resolve_via_in_memory_sysv_hash(
     None
 }
 
+const LIBC: &str = "/apex/com.android.runtime/lib64/bionic/libc.so";
+const LIBDL: &str = "/apex/com.android.runtime/lib64/bionic/libdl.so";
+
+/// Libraries get memory when a guest touches them; these tests read them from outside.
+fn touch_libraries(emu: &mut AndroidEmulator) -> String {
+    let maps = emu.cpu().get_data().mem.format_proc_maps();
+    let libraries = |l: &&str| l.contains("/lib64/") || l.contains("/bin/") || l.ends_with("[vdso]");
+    for line in maps.lines().filter(libraries) {
+        let (start, end) = line.split_whitespace().next().unwrap().split_once('-').unwrap();
+        let hex = |s: &str| u64::from_str_radix(s, 16).unwrap();
+        emu.touch(hex(start), hex(end) - hex(start));
+    }
+    maps
+}
+
 fn find_maps_base(maps: &str, needle: &str) -> u64 {
     let line = maps
         .lines()
-        .find(|l| l.contains(needle) && l.contains("r-xp"))
-        .unwrap_or_else(|| panic!("expected `{needle}` r-xp entry in /proc/self/maps:\n{maps}"));
+        .find(|l| l.ends_with(needle) && l.contains(" 00000000 "))
+        .unwrap_or_else(|| panic!("expected `{needle}` in /proc/self/maps:\n{maps}"));
     let start_hex = line.split('-').next().unwrap();
     u64::from_str_radix(start_hex, 16).unwrap()
 }
@@ -217,32 +234,44 @@ fn stub_system_elfs_present_in_proc_maps_vfs_goblin_and_callable_via_dt_gnu_hash
         .build()
         .expect("build emulator");
 
-    let maps = emu.cpu().get_data().mem.format_proc_maps();
+    let maps = touch_libraries(&mut emu);
     for lib in [
-        "/system/lib64/libc.so",
+        "/apex/com.android.runtime/bin/linker64",
+        "/apex/com.android.runtime/lib64/bionic/libc.so",
+        "/apex/com.android.runtime/lib64/bionic/libdl.so",
+        "/apex/com.android.runtime/lib64/bionic/libm.so",
         "/system/lib64/liblog.so",
-        "/system/lib64/libdl.so",
         "/system/lib64/libz.so",
-        "/system/lib64/libm.so",
         "/system/lib64/libandroid.so",
         "/system/lib64/libc++.so",
     ] {
         let base = find_maps_base(&maps, lib);
-        // On-disk VFS file exists and parses cleanly with `goblin::elf::Elf::parse`
-        let vfs_bytes = emu
-            .vfs()
-            .get_overlay_file(lib)
-            .unwrap_or_else(|| panic!("expected VFS overlay file `{lib}`"))
-            .to_vec();
-        let parsed = Elf::parse(&vfs_bytes)
+        // The file exists and parses cleanly with `goblin::elf::Elf::parse`
+        let vfs_bytes = system_files(None)
+            .iter()
+            .find(|f| f.path == lib)
+            .and_then(|f| f.content)
+            .unwrap_or_else(|| panic!("expected a file `{lib}`"));
+        let parsed = Elf::parse(vfs_bytes)
             .unwrap_or_else(|e| panic!("goblin failed to parse synthetic stub `{lib}`: {e}"));
         assert!(parsed.is_64 && parsed.is_lib);
         assert!(!parsed.dynsyms.is_empty());
 
-        // In-memory bytes match VFS bytes byte-for-byte
-        let mut mem_bytes = vec![0u8; vfs_bytes.len()];
-        emu.cpu().mem_read(base, &mut mem_bytes).unwrap();
-        assert_eq!(mem_bytes, vfs_bytes, "in-memory ELF must match VFS for {lib}");
+        // Tables and code in memory are those of the file, at the offsets maps gives.
+        for line in maps.lines().filter(|l| l.ends_with(lib) && !l.contains("rw-p")) {
+            let mut fields = line.split_whitespace();
+            let (start, end) = fields.next().unwrap().split_once('-').unwrap();
+            let (perms, offset) = (fields.next().unwrap(), fields.next().unwrap());
+            let hex = |s: &str| u64::from_str_radix(s, 16).unwrap();
+            assert_eq!(hex(start) - base, hex(offset));
+            let relro = perms == "r--p" && hex(offset) != 0;
+            if !relro {
+                let mut bytes = vec![0u8; (hex(end) - hex(start)) as usize];
+                emu.cpu().mem_read(hex(start), &mut bytes).unwrap();
+                let from = hex(offset) as usize;
+                assert_eq!(bytes, vfs_bytes[from..from + bytes.len()], "{line}");
+            }
+        }
     }
 
     // 1. Resolve `liblog.so` -> `__android_log_print` via DT_GNU_HASH & DT_HASH and CALL it!
@@ -267,27 +296,24 @@ fn stub_system_elfs_present_in_proc_maps_vfs_goblin_and_callable_via_dt_gnu_hash
     assert_eq!(written, "hello_from_gnu_hash".len() as u64);
 
     // 2. Resolve `libc.so` -> `mprotect` and `strlen` via DT_GNU_HASH and CALL BOTH!
-    let libc_base = find_maps_base(&maps, "/system/lib64/libc.so");
+    let libc_base = find_maps_base(&maps, LIBC);
     let mprotect_fn = resolve_via_in_memory_gnu_hash(emu.cpu(), libc_base, "mprotect")
         .expect("libc!mprotect must resolve via DT_GNU_HASH");
     let strlen_fn = resolve_via_in_memory_gnu_hash(emu.cpu(), libc_base, "strlen")
         .expect("libc!strlen must resolve via DT_GNU_HASH");
 
-    // `strlen` / `__android_log_print` are C-library (non-syscall) functions: they keep the
-    // HLE-by-index dispatcher body `movz/movk x16, #slot; svc #0x1004; ret` (never the
-    // Frida/Dobby `ldr x16, #8; br x16` absolute-jump inline-hook veneer).
-    for (name, f) in [("strlen", strlen_fn), ("__android_log_print", log_print_gnu)] {
-        let mut body = [0u8; 16];
+    // `strlen` / `__android_log_print` are no system call stubs: ordinary code, `strlen` a tail
+    // call inside libc, `__android_log_print` one through the GOT, as between libraries.
+    for (name, f, last) in [
+        ("strlen", strlen_fn, 0x1400_0000),
+        ("__android_log_print", log_print_gnu, 0xD61F_0220),
+    ] {
+        let mut body = [0u8; 20];
         emu.cpu().mem_read(f, &mut body).unwrap();
         let w = |i: usize| u32::from_le_bytes(body[i * 4..i * 4 + 4].try_into().unwrap());
-        assert!(
-            !(w(0) == 0x5800_0050 && w(1) == 0xd61f_0200),
-            "{name} stub body must not be an inline-hook `ldr x16, #8; br x16` veneer"
-        );
-        assert_eq!(w(0) & 0xFFE0_001F, 0xD280_0010, "{name}: movz x16, #imm16");
-        assert_eq!(w(1) & 0xFFE0_001F, 0xF2A0_0010, "{name}: movk x16, #imm16, lsl #16");
-        assert_eq!(w(2), 0xD400_0001 | (0x1004 << 5), "{name}: svc #0x1004");
-        assert_eq!(w(3), 0xD65F_03C0, "{name}: ret");
+        assert_eq!(w(0), 0xD503_245F, "{name}: bti c");
+        let mask = if last == 0x1400_0000 { 0xFC00_0000 } else { u32::MAX };
+        assert_eq!(w(4) & mask, last, "{name}: tail call");
     }
     // `mprotect` IS a bionic direct-syscall stub (SYS_mprotect == 226): byte-for-byte the real
     // gensyscalls arm64 wrapper `mov x8,#226; svc #0; cmn x0,#4096; cneg x0,x0,hi;
@@ -328,7 +354,7 @@ fn stub_system_elfs_present_in_proc_maps_vfs_goblin_and_callable_via_dt_gnu_hash
     );
 
     // 3. Resolve `libdl.so` -> `dlopen`/`dlsym` via DT_GNU_HASH and verify dlopen("libc.so") + dlsym("environ") fallback
-    let libdl_base = find_maps_base(&maps, "/system/lib64/libdl.so");
+    let libdl_base = find_maps_base(&maps, LIBDL);
     let dlopen_fn = resolve_via_in_memory_gnu_hash(emu.cpu(), libdl_base, "dlopen").unwrap();
     let dlsym_fn = resolve_via_in_memory_gnu_hash(emu.cpu(), libdl_base, "dlsym").unwrap();
 
@@ -603,8 +629,8 @@ if (emu.jni.getException() !== null) throw new Error("clearException failed");
 #[test]
 fn syscall_wrapper_body_bytes_and_svc0_hle_dispatch() {
     let mut emu = AndroidEmulatorBuilder::new().build().expect("build emulator");
-    let maps = emu.cpu().get_data().mem.format_proc_maps();
-    let libc_base = find_maps_base(&maps, "/system/lib64/libc.so");
+    let maps = touch_libraries(&mut emu);
+    let libc_base = find_maps_base(&maps, LIBC);
 
     let getuid_fn = resolve_via_in_memory_gnu_hash(emu.cpu(), libc_base, "getuid")
         .expect("libc!getuid via DT_GNU_HASH");
@@ -631,25 +657,18 @@ fn syscall_wrapper_body_bytes_and_svc0_hle_dispatch() {
     let set_errno = getuid_fn + 16 + u64::from(imm19) * 4;
     let mut first = [0u8; 4];
     emu.cpu().mem_read(set_errno, &mut first).unwrap();
-    assert_eq!(
-        u32::from_le_bytes(first) & 0xFFE0_001F,
-        0xD280_0001,
-        "__set_errno_internal starts with movz x1, #imm (errno address low half)"
-    );
+    assert_eq!(u32::from_le_bytes(first), 0xD53B_D041, "errno is found through mrs x1, tpidr_el0");
 
     // Callable: the in-image `svc #0` dispatches to the HLE slot, returning the emulated uid.
     let uid = emu.call_address(getuid_fn, &[]).expect("call resolved getuid wrapper");
     assert_eq!(uid, u64::from(emu.vfs().uid), "getuid wrapper must return emulated uid via HLE");
 
-    // `open` is a C wrapper (-> __openat), not a generated stub: it keeps the dispatcher body.
+    // `open` is a C wrapper (-> __openat), not a generated stub.
     let open_fn = resolve_via_in_memory_gnu_hash(emu.cpu(), libc_base, "open")
         .expect("libc!open via DT_GNU_HASH");
-    let mut ob = [0u8; 16];
-    emu.cpu().mem_read(open_fn, &mut ob).unwrap();
-    let ow = |i: usize| u32::from_le_bytes(ob[i * 4..i * 4 + 4].try_into().unwrap());
-    assert_eq!(ow(0) & 0xFFE0_001F, 0xD280_0010, "open: dispatcher movz x16, #imm16");
-    assert_eq!(ow(2), 0xD400_0001 | (0x1004 << 5), "open: dispatcher svc #0x1004");
-    assert_eq!(ow(3), 0xD65F_03C0, "open: dispatcher ret");
+    let mut first = [0u8; 4];
+    emu.cpu().mem_read(open_fn, &mut first).unwrap();
+    assert_eq!(u32::from_le_bytes(first), 0xD503_245F, "open: bti c");
 }
 
 /// A copied/relocated syscall-wrapper prologue (its `svc #0` is NOT a registered stub address)
@@ -658,8 +677,8 @@ fn syscall_wrapper_body_bytes_and_svc0_hle_dispatch() {
 #[test]
 fn copied_syscall_wrapper_runs_as_real_syscall() {
     let mut emu = AndroidEmulatorBuilder::new().build().expect("build emulator");
-    let maps = emu.cpu().get_data().mem.format_proc_maps();
-    let libc_base = find_maps_base(&maps, "/system/lib64/libc.so");
+    let maps = touch_libraries(&mut emu);
+    let libc_base = find_maps_base(&maps, LIBC);
     let mprotect_fn = resolve_via_in_memory_gnu_hash(emu.cpu(), libc_base, "mprotect").unwrap();
 
     // Copy mprotect's 24-byte wrapper body verbatim to a fresh RWX page outside the stub range.
@@ -700,73 +719,182 @@ fn copied_syscall_wrapper_runs_as_real_syscall() {
     );
 }
 
-/// With a device profile whose platform build pins a verified OAT version (Pixel 8 Pro,
-/// AP2A.240805.005 == android-14.0.0_r55 -> "241"), a `libart.so` stub is synthesized at
-/// `/apex/com.android.art/lib64/libart.so` exporting the `STT_OBJECT` data symbol
-/// `_ZN3art9OatHeader11kOatVersionE`. `dlsym` returns the data address (not a code trampoline);
-/// an unknown symbol on the libart handle returns NULL (no libc-family fallback).
+/// `libart.so` is mapped in every app process, but an app cannot open it by name: packers read its
+/// ELF tables in memory. `art::OatHeader::kOatVersion` is there when the device profile pins a
+/// verified value (Pixel 8 Pro, AP2A.240805.005 == android-14.0.0_r55 -> "241").
 #[test]
-fn libart_stub_and_oat_version_data_symbol() {
+fn libart_is_mapped_but_not_in_the_apps_namespace() {
     use runidbg_arm64_emu_tracer::os::DeviceProfile;
+    const KSYM: &str = "_ZN3art9OatHeader11kOatVersionE";
+    const LIBART: &str = "/apex/com.android.art/lib64/libart.so";
 
     let mut emu = AndroidEmulatorBuilder::new()
         .device_profile(DeviceProfile::pixel_8_pro())
         .build()
         .expect("build emulator");
-
-    let maps = emu.cpu().get_data().mem.format_proc_maps();
-    let libart = "/apex/com.android.art/lib64/libart.so";
-    let libart_base = find_maps_base(&maps, libart);
-
-    // VFS overlay present and a valid 64-bit shared object.
-    let vfs_bytes = emu
-        .vfs()
-        .get_overlay_file(libart)
-        .expect("libart.so VFS overlay")
-        .to_vec();
-    let parsed = Elf::parse(&vfs_bytes).expect("goblin parse libart.so");
-    assert!(parsed.is_64 && parsed.is_lib);
-
-    const KSYM: &str = "_ZN3art9OatHeader11kOatVersionE";
-
-    // The data symbol resolves via in-memory DT_GNU_HASH to the backing bytes "241\0".
-    let data_va = resolve_via_in_memory_gnu_hash(emu.cpu(), libart_base, KSYM)
+    let maps = touch_libraries(&mut emu);
+    let version = resolve_via_in_memory_gnu_hash(emu.cpu(), find_maps_base(&maps, LIBART), KSYM)
         .expect("kOatVersion via DT_GNU_HASH");
     let mut oat = [0u8; 4];
-    emu.cpu().mem_read(data_va, &mut oat).unwrap();
-    assert_eq!(&oat, b"241\0", "OAT version bytes must be \"241\\0\"");
+    emu.cpu().mem_read(version, &mut oat).unwrap();
+    assert_eq!(&oat, b"241\0");
 
-    // dlopen("libart.so") + dlsym(kOatVersion) returns the SAME data address (not a trampoline).
-    let libdl_base = find_maps_base(&maps, "/system/lib64/libdl.so");
-    let dlopen_fn = resolve_via_in_memory_gnu_hash(emu.cpu(), libdl_base, "dlopen").unwrap();
-    let dlsym_fn = resolve_via_in_memory_gnu_hash(emu.cpu(), libdl_base, "dlsym").unwrap();
+    for (name, error) in [
+        ("libart.so", "dlopen failed: library \"libart.so\" not found".to_string()),
+        (LIBART, format!("dlopen failed: library \"{LIBART}\" needed or dlopened by")),
+    ] {
+        let name = cstr(&mut emu, name);
+        assert_eq!(call(&mut emu, LIBDL, "dlopen", &[name, 1]), 0);
+        let message = call(&mut emu, LIBDL, "dlerror", &[]);
+        let message = read_guest_cstr(emu.cpu(), message, 512);
+        assert!(message.starts_with(&error), "{message}");
+    }
 
-    let name_buf = emu.cpu_mut().get_data_mut().mem.alloc_heap(64).unwrap();
-    let sym_buf = emu.cpu_mut().get_data_mut().mem.alloc_heap(64).unwrap();
-    emu.cpu_mut().mem_write(name_buf, b"libart.so\0").unwrap();
-    let mut ksym_z = KSYM.as_bytes().to_vec();
-    ksym_z.push(0);
-    emu.cpu_mut().mem_write(sym_buf, &ksym_z).unwrap();
-
-    let h_libart = emu.call_address(dlopen_fn, &[name_buf, 1]).unwrap();
-    assert_ne!(h_libart, 0, "dlopen(\"libart.so\") must succeed");
-    let resolved = emu.call_address(dlsym_fn, &[h_libart, sym_buf]).unwrap();
-    assert_eq!(resolved, data_va, "dlsym must return the data symbol address");
-
-    // An unknown symbol on the libart handle returns NULL (libart exports only its own symbols).
-    emu.cpu_mut().mem_write(sym_buf, b"malloc\0").unwrap();
-    let miss = emu.call_address(dlsym_fn, &[h_libart, sym_buf]).unwrap();
-    assert_eq!(miss, 0, "dlsym(libart, unknown) must be NULL (no libc-family fallback)");
+    let mut emu = AndroidEmulatorBuilder::new().build().expect("build emulator");
+    let maps = touch_libraries(&mut emu);
+    let base = find_maps_base(&maps, LIBART);
+    assert_eq!(resolve_via_in_memory_gnu_hash(emu.cpu(), base, KSYM), None, "not guessed");
 }
 
-/// Without a profile that pins a verified OAT version, no libart.so stub is synthesized.
+fn cstr(emu: &mut AndroidEmulator, s: &str) -> u64 {
+    let at = emu.cpu_mut().get_data_mut().mem.alloc_heap(s.len() as u64 + 1).unwrap();
+    emu.cpu_mut().mem_write(at, &[s.as_bytes(), &[0]].concat()).unwrap();
+    at
+}
+
+/// Calls `name` at the address the ELF tables of `lib` in memory give.
+fn call(emu: &mut AndroidEmulator, lib: &str, name: &str, args: &[u64]) -> u64 {
+    let maps = touch_libraries(emu);
+    let f = resolve_via_in_memory_gnu_hash(emu.cpu(), find_maps_base(&maps, lib), name).unwrap();
+    emu.call_address(f, args).unwrap_or_else(|e| panic!("{name}: {e}"))
+}
+
+/// Whatever way a guest looks at the process, it finds the same libraries at the same places.
 #[test]
-fn libart_stub_absent_without_verified_oat_version() {
-    let emu = AndroidEmulatorBuilder::new().build().expect("build emulator");
+fn process_image_is_consistent() {
+    let mut emu = AndroidEmulatorBuilder::new()
+        .package_name("com.test.image")
+        .build()
+        .expect("build emulator");
+    let module = emu.load_library("samples/libmmkv.so").expect("load libmmkv.so");
+    let maps = touch_libraries(&mut emu);
+    let region = |addr: u64| {
+        maps.lines()
+            .find(|l| {
+                let (start, end) = l.split_whitespace().next().unwrap().split_once('-').unwrap();
+                let hex = |s: &str| u64::from_str_radix(s, 16).unwrap();
+                (hex(start)..hex(end)).contains(&addr)
+            })
+            .unwrap_or("not mapped")
+    };
+    for name in ["hle", "svc_mmap", "elf_reserve", "[tls]", "[heap]", "/data/local/tmp"] {
+        assert!(!maps.contains(name), "{name} in maps:\n{maps}");
+    }
+
+    // An import of the library, `dlsym` and the symbol table of libc agree, and it is code of libc.
+    let file = std::fs::read("samples/libmmkv.so").unwrap();
+    let elf = Elf::parse(&file).unwrap();
+    let got = elf
+        .pltrelocs
+        .iter()
+        .find(|r| elf.dynstrtab.get_at(elf.dynsyms.get(r.r_sym).unwrap().st_name) == Some("strlen"))
+        .map(|r| read_guest_u64(emu.cpu(), module.base_addr + r.r_offset))
+        .expect("libmmkv.so imports strlen");
+    let libc = find_maps_base(&maps, LIBC);
+    assert_eq!(resolve_via_in_memory_gnu_hash(emu.cpu(), libc, "strlen"), Some(got));
+    let strlen = cstr(&mut emu, "strlen");
+    assert_eq!(call(&mut emu, LIBDL, "dlsym", &[0, strlen]), got);
+    assert!(region(got).contains("r-xp") && region(got).ends_with(LIBC), "{}", region(got));
+    let nonsense = cstr(&mut emu, "no_such_function");
+    assert_eq!(call(&mut emu, LIBDL, "dlsym", &[0, nonsense]), 0);
+
+    // dladdr
+    let info = cstr(&mut emu, &" ".repeat(32));
+    assert_eq!(call(&mut emu, LIBDL, "dladdr", &[got + 4, info]), 1);
+    let word = |emu: &AndroidEmulator, at: u64| read_guest_u64(emu.cpu(), at);
+    let text = |emu: &AndroidEmulator, at: u64| read_guest_cstr(emu.cpu(), at, 300);
+    assert_eq!(text(&emu, word(&emu, info)), LIBC);
+    assert_eq!(word(&emu, info + 8), libc);
+    assert_eq!(text(&emu, word(&emu, info + 16)), "strlen");
+    assert_eq!(word(&emu, info + 24), got);
+
+    // The app's library lies in the app's library directory, also in the list of the linker, which
+    // DT_DEBUG of the program leads to.
+    let auxv = emu.vfs().auxv();
+    let aux = |kind: u64| auxv.iter().find(|a| a.0 == kind).unwrap().1;
+    let program = aux(3) - 64;
+    assert!(region(program).ends_with("/system/bin/app_process64"));
+    let mut phdr = aux(3);
+    while word(&emu, phdr) as u32 != 2 {
+        phdr += aux(4);
+    }
+    let mut dynamic = program + word(&emu, phdr + 16);
+    while word(&emu, dynamic) != 21 {
+        dynamic += 16;
+    }
+    let mut node = word(&emu, word(&emu, dynamic + 8) + 8);
+    let mut listed = Vec::new();
+    while node != 0 {
+        listed.push((word(&emu, node), text(&emu, word(&emu, node + 8))));
+        assert!(region(word(&emu, node + 16)).contains("r--p"), "l_ld of {:?}", listed.last());
+        node = word(&emu, node + 24);
+    }
+    assert_eq!(listed[0], (program, "/system/bin/app_process64".to_string()));
+    let (base, path) = listed.last().unwrap();
+    assert_eq!(*base, module.base_addr);
+    assert!(path.starts_with("/data/app/~~") && path.ends_with("==/lib/arm64/libmmkv.so"), "{path}");
+    assert_eq!(find_maps_base(&maps, path), *base);
+    for (base, path) in listed.iter().filter(|m| m.1 != "/system/bin/linker64") {
+        assert_eq!(find_maps_base(&maps, path), *base, "{path}");
+    }
+
+    // The stack a program starts with: argc, argv, envp and the auxiliary vector.
+    let start = emu.vfs().initial_stack();
+    assert!(region(start.sp).ends_with("[stack]"));
+    assert_eq!(text(&emu, word(&emu, start.argv)), "com.test.image");
+    assert_eq!(word(&emu, start.auxv), 33, "AT_SYSINFO_EHDR comes first");
+    assert_eq!(text(&emu, aux(15)), "aarch64");
+    let vdso = aux(33);
+    assert!(region(vdso).ends_with("[vdso]"));
+    let gettime = resolve_via_in_memory_gnu_hash(emu.cpu(), vdso, "__kernel_clock_gettime").unwrap();
+    assert_eq!(emu.call_address(gettime, &[0, info]).unwrap(), 0);
+    assert!(word(&emu, info) > 1_600_000_000);
+
+    // ART's heap is mapped, takes no memory, and reading it is reported.
+    let heap = maps.lines().find(|l| l.contains("dalvik-main space")).unwrap();
+    let heap = u64::from_str_radix(heap.split('-').next().unwrap(), 16).unwrap();
+    emu.vfs().diag().enable();
+    call(&mut emu, LIBC, "memcpy", &[info, heap, 32]);
+    let seen = emu.vfs().diag().snapshot().unmodelled_memory;
+    assert_eq!(seen.keys().collect::<Vec<_>>(), ["[anon:dalvik-main space (region space)]"]);
+}
+
+/// `android:extractNativeLibs="false"`: the APK is what is mapped, from where the library lies in it,
+/// and the linker names the library by its place in the APK.
+#[test]
+fn library_inside_an_apk_maps_the_apk() {
+    const APK: &str = "/data/app/~~a==/com.test.image-b==/base.apk";
+    let library = std::fs::read("samples/libmmkv.so").unwrap();
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let stored = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored)
+        .with_alignment(0x1000);
+    zip.start_file("lib/arm64-v8a/libmmkv.so", stored).unwrap();
+    std::io::Write::write_all(&mut zip, &library).unwrap();
+    let apk = zip.finish().unwrap().into_inner();
+    let at = apk.windows(library.len()).position(|w| w == library).unwrap();
+
+    let mut emu = AndroidEmulatorBuilder::new().build().expect("build emulator");
+    emu.vfs_mut().add_overlay_file(APK, apk);
+    let path = format!("{APK}!/lib/arm64-v8a/libmmkv.so");
+    emu.expect_library(&path);
+    let module = emu.load_library_bytes("libmmkv.so", &library, false).unwrap();
     let maps = emu.cpu().get_data().mem.format_proc_maps();
-    assert!(
-        !maps.contains("libart.so"),
-        "default profile has no verified OAT version -> libart.so must be omitted"
-    );
-    assert!(emu.vfs().get_overlay_file("/apex/com.android.art/lib64/libart.so").is_none());
+    let first = maps.lines().find(|l| l.starts_with(&format!("{:x}-", module.base_addr))).unwrap();
+    assert!(first.contains(&format!(" {at:08x} ")) && first.ends_with(APK), "{first}");
+
+    let info = cstr(&mut emu, &" ".repeat(32));
+    assert_eq!(call(&mut emu, LIBDL, "dladdr", &[module.base_addr, info]), 1);
+    let name = read_guest_u64(emu.cpu(), info);
+    assert_eq!(read_guest_cstr(emu.cpu(), name, 300), path);
 }

@@ -142,6 +142,39 @@ pub fn build_identity_page_tables() -> [u8; TTBR0_TABLES_SIZE] {
     tables
 }
 
+/// Address spaces of virtual machines may be as small as 36 bits (the default of
+/// Hypervisor.framework), smaller than the 39 bits a process uses: the gigabytes the process layout
+/// (`loader::layout`) uses are packed into the first 37 GB. Each range: first gigabyte of guest
+/// addresses, first gigabyte of the machine's, count.
+const PACKED_GIGABYTES: [(u64, u64, u64); 4] = [(0, 0, 4), (370, 4, 1), (452, 5, 28), (508, 33, 4)];
+
+/// The machine address behind guest address `va`; `None` outside the packed ranges.
+pub fn packed_ipa(va: u64) -> Option<u64> {
+    let gb = va >> 30;
+    let (from, to, _) = PACKED_GIGABYTES.iter().find(|(from, _, n)| gb >= *from && gb - from < *n)?;
+    Some((gb - from + to) << 30 | (va & 0x3FFF_FFFF))
+}
+
+/// The guest address machine address `ipa` stands for.
+pub fn unpacked_va(ipa: u64) -> u64 {
+    let gb = ipa >> 30;
+    match PACKED_GIGABYTES.iter().find(|(_, to, n)| gb >= *to && gb - to < *n) {
+        Some((from, to, _)) => (gb - to + from) << 30 | (ipa & 0x3FFF_FFFF),
+        None => ipa,
+    }
+}
+
+/// [`build_identity_page_tables`] with the gigabytes of [`packed_ipa`].
+pub fn build_packed_page_tables() -> [u8; TTBR0_TABLES_SIZE] {
+    let mut tables = build_identity_page_tables();
+    for gb in 1..512u64 {
+        let desc = packed_ipa(gb << 30).map_or(0, pte_block_1gb_desc);
+        let at = gb as usize * 8;
+        tables[at..at + 8].copy_from_slice(&desc.to_le_bytes());
+    }
+    tables
+}
+
 /// 编码 ARMv8 4KB 粒度页表目录项（Table Descriptor，用于 L0/L1/L2）
 #[inline]
 pub const fn pte_table_desc(next_table_pa: u64) -> u64 {
@@ -227,6 +260,29 @@ mod tests {
                 fsc: 0x04,
             }
         );
+    }
+
+    #[test]
+    fn packed_addresses_cover_the_process_layout() {
+        use crate::loader::layout::*;
+        for va in [
+            0x12c0_0000,
+            APP_PROCESS_BASE,
+            BRK_BASE,
+            HEAP_BASE,
+            HOST_SCRATCH_BASE,
+            MMAP_LIMIT - 1,
+            APP_MODULE_BASE,
+            SYS_MODULE_BASE,
+            LIBC_BASE,
+            SYSTEM_IMAGE_LIMIT - 1,
+            STACK_BASE + STACK_SIZE - 1,
+        ] {
+            let ipa = packed_ipa(va).unwrap_or_else(|| panic!("{va:#x} is not covered"));
+            assert!(ipa < 1 << 36);
+            assert_eq!(unpacked_va(ipa), va);
+        }
+        assert_eq!(packed_ipa(200 << 30), None);
     }
 
     #[test]

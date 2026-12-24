@@ -7,11 +7,11 @@ use crate::error::{EmuError, EmuResult};
 /// ARM64 标准页大小（4KB）
 pub const PAGE_SIZE: u64 = 0x1000;
 
-/// 匿名 mmap 默认分配区间（与 HEAP_BASE 错开，位于 0x5800_0000..0x6000_0000）
-pub const MMAP_BASE: u64 = 0x5800_0000;
-pub const MMAP_LIMIT: u64 = 0x6000_0000;
-/// 宿主脚本/探测缓冲隔离区（64MB，位于 0x6400_0000..0x6800_0000，惰性映射，开启 `freezeLayout` 或调用 `allocScratch` 时使用，零干扰 guest `[heap]`）
-pub const HOST_SCRATCH_BASE: u64 = 0x6400_0000;
+use crate::loader::layout;
+/// 匿名 mmap 默认分配区间
+pub use crate::loader::layout::{MMAP_BASE, MMAP_LIMIT};
+/// 宿主脚本/探测缓冲隔离区（64MB，惰性映射，开启 `freezeLayout` 或调用 `allocScratch` 时使用，零干扰 guest 堆）
+pub use crate::loader::layout::HOST_SCRATCH_BASE;
 pub const HOST_SCRATCH_SIZE: u64 = 0x0400_0000;
 const MAX_HEAP_ALLOC_LOG: usize = 65_536;
 
@@ -101,14 +101,6 @@ pub struct VmaRegion {
 }
 
 impl VmaRegion {
-    /// 格式化为标准 Linux `/proc/self/maps` 权限字段（如 `r-xp`、`rw-p`）
-    fn perms_str(&self) -> String {
-        let r = if (self.perms.0 & Prot::READ.0) != 0 { 'r' } else { '-' };
-        let w = if (self.perms.0 & Prot::WRITE.0) != 0 { 'w' } else { '-' };
-        let x = if (self.perms.0 & Prot::EXEC.0) != 0 { 'x' } else { '-' };
-        format!("{r}{w}{x}p")
-    }
-
     /// 内部稳定标签（用于 VMA 合并、快照/磁带序列化、崩溃报告与地址识别），不直接呈现给访客。
     pub fn internal_label(&self) -> &str {
         &self.label
@@ -117,7 +109,12 @@ impl VmaRegion {
     /// 该区间是否由（访客）文件路径支持，而非匿名/特殊映射。
     /// 文件路径不以 `[` 开头；匿名/特殊映射以 `[` 开头或为空。
     pub fn is_file_backed(&self) -> bool {
-        !self.label.is_empty() && !self.label.starts_with('[')
+        is_file_label(&self.label)
+    }
+
+    /// Memory without a file: only such mappings have no meaningful offset.
+    fn is_anonymous(&self) -> bool {
+        !self.is_file_backed() && self.file_offset == 0
     }
 
     /// 呈现给访客的 `/proc/<pid>/maps` 名称列。
@@ -125,11 +122,7 @@ impl VmaRegion {
     /// 这正是 Linux 内核打印匿名 VMA 的方式（名称列留空）。内核伪名（`[stack]`/`[heap]`/`[vdso]` 等）、
     /// `prctl(PR_SET_VMA_ANON_NAME)` 形式的 `[anon:*]` 名称与真实文件路径按原样呈现。
     pub fn display_name(&self) -> &str {
-        let l = self.label.as_str();
-        if l.is_empty() || l == "[anon]" || l.starts_with("[emu:") {
-            return "";
-        }
-        l
+        display_label(&self.label)
     }
 }
 
@@ -140,25 +133,92 @@ impl VmaRegion {
 /// Android 动态分区（device-mapper，主设备号 253 = `0xfd`）的 `/system`（只读镜像）与
 /// `/data`（userdata）布局。见 `git diff` 说明与报告中的理由说明。
 pub fn guest_file_identity(path: &str) -> (u32, u32, u64) {
-    let (major, minor) = if path.starts_with("/system")
-        || path.starts_with("/apex")
-        || path.starts_with("/vendor")
-        || path.starts_with("/product")
-    {
-        (0xfdu32, 0x00u32) // 只读系统镜像（dm-verity）
-    } else if path.starts_with("/data") {
-        (0xfdu32, 0x05u32) // userdata
-    } else {
-        (0xfdu32, 0x0bu32) // 其它（如 /data/local/tmp 之外的临时路径）
-    };
-    // FNV-1a over the path -> 非零、7-8 位的貌似合理 inode；同一路径稳定复现。
+    // The mount table that `stat` and `/proc/self/mounts` use as well.
+    let (major, minor) = crate::os::procfs::device_of(path);
+    // FNV-1a over the path：同一路径稳定复现；范围与真机相近（只读镜像中的 inode 号较小）。
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in path.as_bytes() {
         h ^= u64::from(*b);
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
-    let ino = (h % 90_000_000) + 1_000_000;
+    let ino = if path.starts_with("/data") || path.starts_with("/storage") {
+        20_000 + h % 2_000_000
+    } else {
+        100 + (h >> 20) % 60_000
+    };
     (major, minor, ino)
+}
+
+/// A mapping the process has although nothing backs it yet: it is listed in maps, and the first
+/// access to a page of it gives that page memory ([`MemoryManager::commit`]).
+#[derive(Debug, Clone)]
+pub struct SparseRegion {
+    pub start: u64,
+    pub end: u64,
+    pub perms: Prot,
+    pub label: String,
+    pub file_offset: u64,
+    pub shared: bool,
+    /// The real content is not known: an access is reported.
+    pub unmodelled: bool,
+    /// The bytes, from `start` on; else zeros.
+    pub content: Option<&'static [u8]>,
+}
+
+impl SparseRegion {
+    pub fn unmodelled(
+        start: u64,
+        end: u64,
+        perms: Prot,
+        label: &str,
+        file_offset: u64,
+        shared: bool,
+    ) -> Self {
+        Self { start, end, perms, label: label.to_string(), file_offset, shared, unmodelled: true, content: None }
+    }
+}
+
+/// One line of `/proc/self/maps`.
+#[derive(Debug, Clone)]
+pub struct MapsRegion {
+    pub start: u64,
+    pub end: u64,
+    pub perms: Prot,
+    pub shared: bool,
+    pub file_offset: u64,
+    label: String,
+    /// Bytes that have memory behind them.
+    pub resident: u64,
+}
+
+impl MapsRegion {
+    /// The name column, empty for unnamed memory.
+    pub fn display_name(&self) -> &str {
+        display_label(&self.label)
+    }
+
+    pub fn is_file_backed(&self) -> bool {
+        is_file_label(&self.label)
+    }
+
+    /// `r-xp` and the like.
+    pub fn perms_str(&self) -> String {
+        let bit = |p: Prot, c: char| if self.perms.0 & p.0 != 0 { c } else { '-' };
+        let share = if self.shared { 's' } else { 'p' };
+        [bit(Prot::READ, 'r'), bit(Prot::WRITE, 'w'), bit(Prot::EXEC, 'x'), share].iter().collect()
+    }
+}
+
+fn is_file_label(label: &str) -> bool {
+    !label.is_empty() && !label.starts_with('[')
+}
+
+fn display_label(label: &str) -> &str {
+    if label == "[anon]" || label.starts_with("[emu:") {
+        ""
+    } else {
+        label
+    }
 }
 
 /// 带空闲块合并（Coalescing Free-List）的模拟堆分配器
@@ -403,6 +463,10 @@ pub struct MemoryManager {
     mapped_pages: BTreeSet<u64>,
     /// 有序虚拟内存区间表（key = 区间起始页地址），用于 `/proc/self/maps` 合成与权限追踪
     regions: BTreeMap<u64, VmaRegion>,
+    /// Mappings that get memory page by page; the parts that have some are in `regions` too.
+    sparse: BTreeMap<u64, SparseRegion>,
+    /// `MAP_SHARED` mappings the guest made: start and end.
+    shared: BTreeMap<u64, u64>,
     /// 内置 Bump Allocator（托管 `[heap]` 空间）
     heap: BumpAllocator,
     /// `brk` 当前堆顶指针
@@ -435,8 +499,10 @@ impl MemoryManager {
         Self {
             mapped_pages: BTreeSet::new(),
             regions: BTreeMap::new(),
+            sparse: BTreeMap::new(),
+            shared: BTreeMap::new(),
             heap: BumpAllocator::new(aligned_base, aligned_size),
-            brk_cursor: aligned_base,
+            brk_cursor: layout::BRK_BASE,
             mmap_cursor: MMAP_BASE,
             host_scratch: BumpAllocator::new(HOST_SCRATCH_BASE, HOST_SCRATCH_SIZE),
             host_scratch_mapped_end: HOST_SCRATCH_BASE,
@@ -468,10 +534,9 @@ impl MemoryManager {
             self.heap.base(),
             self.heap.size(),
             Prot::READ | Prot::WRITE,
-            "[heap]",
+            "[anon:scudo:primary]",
             0,
         )?;
-        self.brk_cursor = self.heap.base();
         Ok(())
     }
 
@@ -503,6 +568,7 @@ impl MemoryManager {
         let start = align_down(addr, PAGE_SIZE);
         let end = align_up(addr + size, PAGE_SIZE);
         let label_str = label.into();
+        self.cut_sparse(start, end);
 
         // 按连续未映射区间合并调用 mem_map，减少 FFI 调用次数
         let mut widened_pages = Vec::new();
@@ -617,9 +683,263 @@ impl MemoryManager {
             }
         }
 
+        self.cut_sparse(start, end);
         self.remove_vma_range(start, end);
         self.layout_epoch = self.layout_epoch.wrapping_add(1);
         Ok(())
+    }
+
+    /// Maps `[start, end)` (page-aligned) with exactly `perms`, also over pages that have memory
+    /// already, which keep it.
+    pub fn map_over<B: CpuBackend + ?Sized>(
+        &mut self,
+        uc: &mut B,
+        start: u64,
+        end: u64,
+        perms: Prot,
+        label: &str,
+        file_offset: u64,
+    ) -> EmuResult<()> {
+        self.cut_sparse(start, end);
+        let mut cur = start;
+        while cur < end {
+            let known = self.mapped_pages.contains(&cur);
+            let from = cur;
+            while cur < end && self.mapped_pages.contains(&cur) == known {
+                cur += PAGE_SIZE;
+            }
+            if known {
+                uc.mem_protect(from, cur - from, perms)?;
+            } else {
+                uc.mem_map(from, cur - from, perms)?;
+                self.mapped_pages.extend((from..cur).step_by(PAGE_SIZE as usize));
+            }
+        }
+        self.record_vma(VmaRegion { start, end, perms, label: label.to_string(), file_offset });
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
+        Ok(())
+    }
+
+    /// Renames the mappings of one file in `[start, end)`; it starts at `offset` of the new one.
+    pub fn rename_file(&mut self, start: u64, end: u64, old: &str, new: &str, offset: u64) {
+        for r in self.regions.range_mut(start..end).map(|(_, r)| r).filter(|r| r.label == old) {
+            r.label = new.to_string();
+            r.file_offset += offset;
+        }
+    }
+
+    /// Adds a mapping without memory. Memory that is there already stays in front of it.
+    pub fn add_sparse(&mut self, region: SparseRegion) {
+        self.cut_sparse(region.start, region.end);
+        self.sparse.insert(region.start, region);
+        self.layout_epoch = self.layout_epoch.wrapping_add(1);
+    }
+
+    /// Maps the end of the app's `base.apk`, its central directory, as the asset manager does.
+    pub fn map_apk(&mut self, path: &str, size: u64) {
+        const DIRECTORY: u64 = 0x1_0000;
+        self.sparse.retain(|&at, _| !(layout::APK_BASE..layout::APK_LIMIT).contains(&at));
+        let from = align_down(size.saturating_sub(DIRECTORY), PAGE_SIZE);
+        let end = layout::APK_BASE + align_up(size, PAGE_SIZE) - from;
+        if size > 0 {
+            self.add_sparse(SparseRegion::unmodelled(layout::APK_BASE, end, Prot::READ, path, from, true));
+        }
+    }
+
+    fn sparse_at(&self, addr: u64) -> Option<&SparseRegion> {
+        self.sparse.range(..=addr).next_back().map(|(_, r)| r).filter(|r| addr < r.end)
+    }
+
+    /// Marks a mapping as `MAP_SHARED`.
+    pub fn set_shared(&mut self, start: u64, end: u64) {
+        self.shared.insert(start, end);
+    }
+
+    fn is_shared(&self, addr: u64) -> bool {
+        self.shared.range(..=addr).next_back().is_some_and(|(_, &end)| addr < end)
+            || self.sparse_at(addr).is_some_and(|s| s.shared)
+    }
+
+    /// Takes `[start, end)` out of the mappings without memory and the shared ones.
+    fn cut_sparse(&mut self, start: u64, end: u64) {
+        let hit: Vec<(u64, u64)> =
+            self.shared.range(..end).filter(|(_, &e)| e > start).map(|(&s, &e)| (s, e)).collect();
+        for (s, e) in hit {
+            self.shared.remove(&s);
+            if s < start {
+                self.shared.insert(s, start);
+            }
+            if e > end {
+                self.shared.insert(end, e);
+            }
+        }
+        let hit: Vec<u64> = self
+            .sparse
+            .range(..end)
+            .filter(|(_, r)| r.end > start)
+            .map(|(&at, _)| at)
+            .collect();
+        for at in hit {
+            let Some(r) = self.sparse.remove(&at) else { continue };
+            let content = |from: u64| r.content.and_then(|c| c.get((from - r.start) as usize..));
+            let moved = |to: u64| if is_file_label(&r.label) { r.file_offset + (to - r.start) } else { r.file_offset };
+            if r.start < start {
+                self.sparse.insert(r.start, SparseRegion { end: start, ..r.clone() });
+            }
+            if r.end > end {
+                self.sparse.insert(end, SparseRegion {
+                    start: end,
+                    file_offset: moved(end),
+                    content: content(end),
+                    ..r.clone()
+                });
+            }
+        }
+    }
+
+    /// Whether a page of `[addr, addr + len)` is mapped without memory.
+    pub fn lacks_memory(&self, addr: u64, len: u64) -> bool {
+        let end = addr.saturating_add(len.max(1));
+        let first = self.sparse.range(..=addr).next_back().filter(|(_, r)| r.end > addr);
+        first.into_iter().chain(self.sparse.range(addr..end)).any(|(_, r)| {
+            let (from, to) = (align_down(addr.max(r.start), PAGE_SIZE), end.min(r.end));
+            self.mapped_pages.range(from..to).count() as u64 != (to - from).div_ceil(PAGE_SIZE)
+        })
+    }
+
+    /// Gives the pages of `[addr, addr + len)` that are mapped without memory zeroed memory, if the
+    /// mapping allows any access. Returns those pages.
+    pub fn commit<B: CpuBackend + ?Sized>(
+        &mut self,
+        uc: &mut B,
+        addr: u64,
+        len: u64,
+    ) -> Vec<SparseRegion> {
+        /// Pages around a single access that get memory with it.
+        const CHUNK: u64 = 0x1_0000;
+        let mut done = Vec::new();
+        let end = addr.saturating_add(len.max(1));
+        let mut at = align_down(addr, PAGE_SIZE);
+        while at < end {
+            let next = self.sparse.range(at..).next().map_or(end, |(&s, _)| s);
+            let Some(r) = self.sparse_at(at).cloned() else {
+                at = next.max(at + PAGE_SIZE);
+                continue;
+            };
+            let (from, to) = if r.content.is_some() {
+                (r.start, r.end)
+            } else {
+                (align_down(at, CHUNK).max(r.start), align_up(end.min(r.end), CHUNK).min(r.end))
+            };
+            at = r.end;
+            if r.perms.0 == Prot::NONE.0 {
+                continue;
+            }
+            let mut page = from;
+            while page < to {
+                if self.mapped_pages.contains(&page) {
+                    page += PAGE_SIZE;
+                    continue;
+                }
+                let start = page;
+                while page < to && !self.mapped_pages.contains(&page) {
+                    page += PAGE_SIZE;
+                }
+                if uc.mem_map(start, page - start, r.perms).is_err() {
+                    return done;
+                }
+                self.mapped_pages.extend((start..page).step_by(PAGE_SIZE as usize));
+                if let Some(bytes) = r.content {
+                    let part = &bytes[(start - r.start) as usize..];
+                    let _ = uc.mem_write(start, &part[..part.len().min((page - start) as usize)]);
+                }
+                if r.perms.0 & Prot::EXEC.0 != 0 {
+                    // A failed fetch may have been translated.
+                    let _ = uc.flush_cache(start, page);
+                }
+                let file_offset = if is_file_label(&r.label) {
+                    r.file_offset + (start - r.start)
+                } else {
+                    0
+                };
+                self.record_vma(VmaRegion {
+                    start,
+                    end: page,
+                    perms: r.perms,
+                    label: r.label.clone(),
+                    file_offset,
+                });
+                self.coalesce_adjacent_vmas(start, page);
+                done.push(SparseRegion { start, end: page, file_offset, ..r.clone() });
+            }
+        }
+        done
+    }
+
+    /// The mappings as `/proc/self/maps` lists them.
+    pub fn visible_regions(&self) -> Vec<MapsRegion> {
+        self.merged_regions(false)
+    }
+
+    fn merged_regions(&self, internal: bool) -> Vec<MapsRegion> {
+        let mut parts: Vec<MapsRegion> = Vec::with_capacity(self.regions.len() + self.sparse.len());
+        for r in self.regions.values() {
+            let shared = self.is_shared(r.start);
+            parts.push(MapsRegion {
+                start: r.start,
+                end: r.end,
+                perms: r.perms,
+                shared,
+                file_offset: if r.is_file_backed() { r.file_offset } else { 0 },
+                label: r.label.clone(),
+                resident: r.end - r.start,
+            });
+        }
+        for s in self.sparse.values() {
+            let offset = |at: u64| if is_file_label(&s.label) { s.file_offset + (at - s.start) } else { 0 };
+            let part = |start: u64, end: u64| MapsRegion {
+                start,
+                end,
+                perms: s.perms,
+                shared: s.shared,
+                file_offset: offset(start),
+                label: s.label.clone(),
+                resident: 0,
+            };
+            let mut at = s.start;
+            for r in self.regions.range(s.start..s.end).map(|(_, r)| r) {
+                if r.start > at {
+                    parts.push(part(at, r.start));
+                }
+                at = r.end;
+            }
+            if at < s.end {
+                parts.push(part(at, s.end));
+            }
+        }
+        parts.sort_by_key(|r| r.start);
+        let mut out: Vec<MapsRegion> = Vec::with_capacity(parts.len());
+        for r in parts {
+            if let Some(last) = out.last_mut() {
+                let same_name = if internal {
+                    last.label == r.label
+                } else {
+                    last.display_name() == r.display_name()
+                };
+                let follows = if r.is_file_backed() {
+                    last.file_offset + (last.end - last.start) == r.file_offset
+                } else {
+                    !last.is_file_backed()
+                };
+                if last.end == r.start && last.perms == r.perms && last.shared == r.shared && same_name && follows {
+                    last.end = r.end;
+                    last.resident += r.resident;
+                    continue;
+                }
+            }
+            out.push(r);
+        }
+        out
     }
 
     /// 模拟 Linux `mprotect`：修改已映射页的读写执行权限、刷新 TLB/JIT 缓存并同步更新/合并 VMA 区间
@@ -639,6 +959,9 @@ impl MemoryManager {
             .ok_or_else(|| EmuError::Backend("mprotect 地址范围溢出".to_string()))?;
         let end = align_up_checked(raw_end, PAGE_SIZE)
             .ok_or_else(|| EmuError::Backend("mprotect 对齐地址溢出".to_string()))?;
+
+        // Pages without memory change their permission with the others.
+        self.commit(uc, start, end - start);
 
         // 非 Unicorn 后端的 `mem_protect` 不校验页表存在性，提前校验 `mapped_pages` 保证原子性（返回 ENOMEM）
         if uc.kind() != crate::backend::BackendKind::Unicorn && !self.mapped_pages.is_empty() {
@@ -667,7 +990,7 @@ impl MemoryManager {
 
         for r in overlapping {
             self.regions.remove(&r.start);
-            let is_anon = r.label.starts_with('[') && r.file_offset == 0;
+            let is_anon = r.is_anonymous();
             if r.start < start {
                 self.regions.insert(
                     r.start,
@@ -722,7 +1045,7 @@ impl MemoryManager {
             if a.end != b.start || a.perms != b.perms || a.label != b.label {
                 return false;
             }
-            if a.label.starts_with('[') && a.file_offset == 0 && b.file_offset == 0 {
+            if a.is_anonymous() && b.is_anonymous() {
                 true
             } else {
                 a.file_offset.checked_add(a.end - a.start) == Some(b.file_offset)
@@ -780,22 +1103,32 @@ impl MemoryManager {
 
     /// 查询包含 `addr` 的 VMA 权限
     pub fn page_perms(&self, addr: u64) -> Option<Prot> {
-        let (_, r) = self.regions.range(..=addr).next_back()?;
-        if addr < r.end {
-            Some(r.perms)
-        } else {
-            None
+        match self.region_at(addr) {
+            Some(r) => Some(r.perms),
+            None => self.sparse_at(addr).map(|r| r.perms),
         }
     }
 
     /// 模拟 Linux `brk` 系统调用：查询或扩展堆边界
     pub fn brk(&mut self, new_brk: u64) -> u64 {
-        let heap_start = self.heap.base();
-        let heap_end = self.heap.base() + self.heap.size();
-        if new_brk == 0 || new_brk < heap_start || new_brk > heap_end {
+        if !(layout::BRK_BASE..=layout::BRK_LIMIT).contains(&new_brk) {
             return self.brk_cursor;
         }
         self.brk_cursor = new_brk;
+        self.cut_sparse(layout::BRK_BASE, layout::BRK_LIMIT);
+        let end = align_up(new_brk, PAGE_SIZE);
+        if end > layout::BRK_BASE {
+            self.add_sparse(SparseRegion {
+                start: layout::BRK_BASE,
+                end,
+                perms: Prot::READ | Prot::WRITE,
+                label: "[heap]".to_string(),
+                file_offset: 0,
+                shared: false,
+                unmodelled: false,
+                content: None,
+            });
+        }
         self.brk_cursor
     }
 
@@ -819,14 +1152,10 @@ impl MemoryManager {
         /// 内核 `seq_setwidth(m, 25 + sizeof(void*)*6 - 1)`，aarch64 下 `sizeof(void*)==8` -> 72。
         const NAME_PAD_COLUMN: usize = 72;
         let mut out = String::new();
-        for r in self.regions.values() {
-            let name = if internal_labels {
-                r.internal_label()
-            } else {
-                r.display_name()
-            };
+        for r in self.merged_regions(internal_labels) {
+            let name = if internal_labels { &r.label } else { r.display_name() };
             let (maj, min, ino) = if r.is_file_backed() {
-                guest_file_identity(r.internal_label())
+                guest_file_identity(&r.label)
             } else {
                 (0, 0, 0)
             };
@@ -864,6 +1193,26 @@ impl MemoryManager {
     /// The region that holds `addr`.
     pub fn region_at(&self, addr: u64) -> Option<&VmaRegion> {
         self.regions.range(..=addr).next_back().map(|(_, r)| r).filter(|r| addr < r.end)
+    }
+
+    /// `prctl(PR_SET_VMA_ANON_NAME)`: names (`None`: unnames) the anonymous memory in
+    /// `[addr, addr + len)`. Fails with a negative errno, `EBADF` for file mappings.
+    pub fn set_anon_name(&mut self, addr: u64, len: u64, name: Option<&str>) -> i64 {
+        let end = align_up(addr + len, PAGE_SIZE);
+        let label = name.map_or_else(|| "[anon]".to_string(), |n| format!("[anon:{n}]"));
+        let parts: Vec<VmaRegion> =
+            self.regions().filter(|r| r.start < end && r.end > addr).cloned().collect();
+        if parts.iter().any(|r| r.is_file_backed()) {
+            return -9;
+        }
+        let covered: u64 = parts.iter().map(|r| r.end.min(end) - r.start.max(addr)).sum();
+        self.remove_vma_range(addr, end);
+        for r in parts {
+            let (start, end) = (r.start.max(addr), r.end.min(end));
+            self.regions.insert(start, VmaRegion { start, end, label: label.clone(), ..r });
+        }
+        self.coalesce_adjacent_vmas(addr, end);
+        if covered == end - addr { 0 } else { -12 }
     }
 
     fn record_vma(&mut self, new_vma: VmaRegion) {
@@ -943,7 +1292,7 @@ impl MemoryManager {
                     end,
                     VmaRegion {
                         start: end,
-                        file_offset: r.file_offset + (end - r.start),
+                        file_offset: if r.is_anonymous() { 0 } else { r.file_offset + (end - r.start) },
                         ..r
                     },
                 );
@@ -1006,7 +1355,7 @@ impl MemoryManager {
                 map_start,
                 map_len,
                 Prot::READ | Prot::WRITE,
-                "[host-scratch]",
+                "[anon:scudo:secondary]",
                 0,
             )?;
             self.host_scratch_mapped_end = needed_end;
@@ -1062,6 +1411,11 @@ impl MemoryManager {
             .range(start_page..=end_page)
             .next()
             .is_some()
+            || self
+                .sparse
+                .range(..=end_page)
+                .next_back()
+                .is_some_and(|(_, r)| r.end > start_page)
     }
 
     /// 带块头元数据的 HLE `malloc`（支持 `realloc` 读取原块大小，并可被 `hle_free` 回收复用）

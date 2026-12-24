@@ -1,546 +1,182 @@
-//! Synthetic in-memory AArch64 ELF64 stub images for HLE-emulated Android system libraries.
+//! ELF images of the system files every app process has mapped: bionic, `libart.so`, the public NDK
+//! libraries, `linker64`, `app_process64` and the vDSO.
 //!
-//! Many Android native libraries and packers perform manual anti-`dlsym` symbol resolution by
-//! reading `/proc/self/maps` or calling `dl_iterate_phdr`, locating system libraries such as
-//! `/system/lib64/libc.so`, `liblog.so`, `libdl.so`, `libz.so`, `libm.so`, `libandroid.so`, and
-//! `libc++.so`, and walking their in-memory ELF64 `PT_DYNAMIC` / `DT_GNU_HASH` / `DT_HASH` /
-//! `DT_SYMTAB` / `DT_STRTAB` tables directly.
+//! The functions behind them are emulated in Rust, but a guest finds them the way it does on a
+//! phone: imports, `dlsym`, `dladdr`, `dl_iterate_phdr`, `r_debug`, `/proc/self/maps`, the ELF tables
+//! in memory and the file itself all lead to the same address in the `r-x` segment of the library
+//! that exports the function. The export lists are those of Android 14 (`system_exports.txt`).
 //!
-//! This module synthesizes compact, spec-compliant ELF64 images (with valid `Ehdr`, `Phdr`,
-//! `Shdr`, `DT_HASH`, `DT_GNU_HASH`, `DT_SYMTAB`, `DT_STRTAB`, and executable 16-byte ARM64
-//! function bodies) so manual ELF resolvers obtain real callable addresses that dispatch into
-//! `runidbg`'s native Rust HLE trampolines.
+//! Every emulated function ends in its *slot*, one instruction in libc's text
+//! ([`layout::LIBC_SLOTS`](super::layout::LIBC_SLOTS)); hooks by name and the dispatch of the Rust
+//! code hang on the slot, so a call is seen once however the guest found the function. In front of
+//! the slot stands a body:
 //!
-//! Each exported function has one of two bodies, both position-independent (no PC-relative data,
-//! so a copied/relocated prologue still behaves correctly) and neither the absolute-jump veneer
-//! (`ldr x16, #8; br x16; .quad <target>`) that is the byte-for-byte Frida / Dobby / And64InlineHook
-//! inline-hook signature packer anti-hook checks flag:
+//! - **System calls.** For the libc functions bionic generates as arm64 system call stubs (see
+//!   [`LIBC_SYSCALL_WRAPPERS`]) it is byte for byte the `gensyscalls.py` template `mov x8,#__NR;
+//!   svc #0; cmn x0,#(MAX_ERRNO+1); cneg x0,x0,hi; b.hi __set_errno_internal; ret`. The `svc #0` in
+//!   the image continues at the slot; a copy of it elsewhere is a real system call.
+//! - **Other libc functions**: four position-independent instructions and a branch to the slot, so
+//!   that a prologue moved elsewhere by an inline hook still works.
+//! - **Functions of other libraries** reach the slot through the library's GOT, as any call from
+//!   one library into another does.
 //!
-//! - **Direct-syscall wrappers.** For the libc functions bionic generates as arm64 syscall stubs
-//!   (see `LIBC_SYSCALL_WRAPPERS`), the body is byte-for-byte the real `gensyscalls.py` arm64
-//!   template `mov x8,#__NR; svc #0; cmn x0,#(MAX_ERRNO+1); cneg x0,x0,hi; b.hi __set_errno_internal;
-//!   ret`. At run time the in-image `svc #0` is short-circuited to the function's HLE slot (so a
-//!   resolved call returns the same result as the dispatcher body); a *copied* prologue's `svc #0`
-//!   instead runs as a real Linux syscall — faithful.
-//! - **HLE dispatcher.** Every other symbol (libc C wrappers like `open`→`__openat`, and all of
-//!   liblog/libdl/libz/libm/libandroid/libc++) keeps `movz x16,#idx; movk x16,#idx_hi,lsl#16;
-//!   svc #0x1004; ret`, whose `svc #0x1004` trap redirects to `TRAMPOLINE_BASE + x16 * 4`.
+//! `JNIEnv` and `JavaVM` functions have the same shape inside `libart.so`.
 //!
-//! Exported `STT_OBJECT` data symbols (e.g. libart's `_ZN3art9OatHeader11kOatVersionE`) are backed
-//! by real bytes in the image's `.rodata`, so `dlsym` / manual ELF-hash lookup returns the data
-//! address, not a code trampoline.
+//! What a phone maps but the emulator does not model (ART's heaps, the boot image, `[vvar]`) is a
+//! [`SparseRegion`](crate::memory::SparseRegion): listed in maps, readable, and reported when read.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use unicorn_engine::unicorn_const::Prot;
 
 use crate::backend::CpuBackend;
 use crate::error::EmuResult;
-use crate::backend::ARM64_SVC_HLE_BY_INDEX_INSN;
-use crate::loader::trampoline::{DlModuleEntry, HleBuiltin, TrampolineTable, TRAMPOLINE_BASE};
-use crate::memory::{align_up, MemoryManager, PAGE_SIZE};
+use crate::loader::layout;
+use crate::loader::linker::ModuleIdentity;
+use crate::loader::process_image;
+use crate::loader::trampoline::{stub_code, DlModuleEntry, HleBuiltin, TrampolineTable, TRAMPOLINE_BASE};
+use crate::memory::{align_up, MemoryManager, SparseRegion, PAGE_SIZE};
 use crate::os::VirtualFs;
 
-/// Base virtual address range reserved for synthetic HLE system stub ELF64 images.
-/// Lies cleanly between `SYS_MODULE_BASE` (`0x2000_0000`) and `APP_MODULE_BASE` (`0x4000_0000`).
-pub const SYS_STUB_BASE: u64 = 0x3000_0000;
-pub const SYS_STUB_LIMIT: u64 = 0x3800_0000;
-const SYS_STUB_STRIDE: u64 = 0x0010_0000; // 1 MiB per stub library
-
-/// Returns `true` if `base_addr` falls within the synthetic system stub ELF range.
+/// `true` if `addr` lies in an image this module makes.
 #[inline]
-pub const fn is_sys_stub_addr(base_addr: u64) -> bool {
-    base_addr >= SYS_STUB_BASE && base_addr < SYS_STUB_LIMIT
+pub const fn is_sys_stub_addr(addr: u64) -> bool {
+    layout::is_system_image_addr(addr)
 }
 
-struct StubLibSpec {
-    soname: &'static str,
-    guest_path: &'static str,
-    symbols: &'static [&'static str],
+/// Whether `addr` is code in front of a slot. Traces leave it out: they show the slot, as if the
+/// guest had called that.
+#[inline]
+pub(crate) const fn is_function_body(addr: u64) -> bool {
+    addr >= layout::SYSTEM_IMAGE_BASE
+        && addr < layout::LINKER_BASE
+        && !(addr >= TRAMPOLINE_BASE && addr < TRAMPOLINE_BASE + layout::LIBC_SLOTS_SIZE)
+        && !(addr >= layout::LIBART_BASE + layout::LIBART_JNI_SLOTS
+            && addr < layout::LIBART_BASE + layout::LIBART_JNI_SLOTS + PAGE_SIZE)
 }
 
-const LIBC_SYMBOLS: &[&str] = &[
-    // Memory, protection, heap
-    "mprotect",
-    "pkey_mprotect",
-    "mmap",
-    "mmap64",
-    "munmap",
-    "msync",
-    "madvise",
-    "malloc",
-    "calloc",
-    "realloc",
-    "free",
-    "memalign",
-    "aligned_alloc",
-    "posix_memalign",
-    "malloc_usable_size",
-    "getpagesize",
-    "sysconf",
-    "getauxval",
-    "__clear_cache",
-    "cacheflush",
-    // String & memory operations
-    "memcpy",
-    "__memcpy_chk",
-    "memmove",
-    "__memmove_chk",
-    "memset",
-    "__memset_chk",
-    "bzero",
-    "memcmp",
-    "memchr",
-    "__memchr_chk",
-    "memrchr",
-    "__memrchr_chk",
-    "memmem",
-    "strlen",
-    "__strlen_chk",
-    "strnlen",
-    "strcmp",
-    "strncmp",
-    "strcasecmp",
-    "strncasecmp",
-    "strcpy",
-    "__strcpy_chk",
-    "strncpy",
-    "__strncpy_chk",
-    "__strncpy_chk2",
-    "strcat",
-    "__strcat_chk",
-    "strncat",
-    "__strncat_chk",
-    "strlcpy",
-    "__strlcpy_chk",
-    "strlcat",
-    "__strlcat_chk",
-    "stpcpy",
-    "__stpcpy_chk",
-    "stpncpy",
-    "__stpncpy_chk",
-    "__stpncpy_chk2",
-    "strchr",
-    "__strchr_chk",
-    "strrchr",
-    "__strrchr_chk",
-    "strstr",
-    "strcasestr",
-    "strspn",
-    "strcspn",
-    "strdup",
-    "strndup",
-    "strtok",
-    "strtok_r",
-    "strerror",
-    "snprintf",
-    "__snprintf_chk",
-    "sprintf",
-    "__sprintf_chk",
-    "asprintf",
-    "vasprintf",
-    "vsnprintf",
-    "__vsnprintf_chk",
-    "vsprintf",
-    "__vsprintf_chk",
-    "sscanf",
-    "__isoc99_sscanf",
-    "printf",
-    "fprintf",
-    "atoi",
-    "atol",
-    "atoll",
-    "strtol",
-    "strtoul",
-    "strtoll",
-    "strtoull",
-    "strtod",
-    "strtof",
-    "atof",
-    // POSIX file, stdio & directory I/O
-    "open",
-    "__open_2",
-    "close",
-    "read",
-    "__read_chk",
-    "write",
-    "pread",
-    "pread64",
-    "pwrite",
-    "pwrite64",
-    "lseek",
-    "lseek64",
-    "fstat",
-    "fstat64",
-    "stat",
-    "stat64",
-    "lstat",
-    "lstat64",
-    "ftruncate",
-    "ftruncate64",
-    "access",
-    "faccessat",
-    "mkdir",
-    "unlink",
-    "rename",
-    "readlink",
-    "__readlink_chk",
-    "readlinkat",
-    "__readlinkat_chk",
-    "realpath",
-    "getcwd",
-    "__getcwd_chk",
-    "uname",
-    "getrandom",
-    "statfs",
-    "statfs64",
-    "fstatfs",
-    "fstatfs64",
-    "dup",
-    "dup2",
-    "dup3",
-    "memfd_create",
-    "fcntl",
-    "ioctl",
-    "flock",
-    "fopen",
-    "fopen64",
-    "fdopen",
-    "freopen",
-    "freopen64",
-    "fclose",
-    "popen",
-    "pclose",
-    "fread",
-    "__fread_chk",
-    "fwrite",
-    "__fwrite_chk",
-    "fgets",
-    "__fgets_chk",
-    "fputs",
-    "puts",
-    "putchar",
-    "putchar_unlocked",
-    "fgetc",
-    "getc",
-    "fputc",
-    "putc",
-    "ungetc",
-    "fseek",
-    "fseeko",
-    "ftell",
-    "ftello",
-    "rewind",
-    "feof",
-    "ferror",
-    "clearerr",
-    "fflush",
-    "fileno",
-    "fscanf",
-    "getline",
-    "getdelim",
-    "opendir",
-    "readdir",
-    "readdir64",
-    "closedir",
-    "rewinddir",
-    // System, process, time, properties, random
-    "syscall",
-    "__errno",
-    "__system_property_get",
-    "__system_property_find",
-    "__system_property_read",
-    "__system_property_read_callback",
-    "getenv",
-    "setenv",
-    "unsetenv",
-    "sysinfo",
-    "getpid",
-    "getppid",
-    "gettid",
-    // Process control (faithful benign HLE: no real child/exec).
-    "fork",
-    "vfork",
-    "__fork",
-    "clone",
-    "waitpid",
-    "wait4",
-    "execve",
-    "execv",
-    "execvp",
-    "execl",
-    "execlp",
-    "ptrace",
-    "kill",
-    "tkill",
-    "tgkill",
-    "raise",
-    "setpgid",
-    "flockfile",
-    "funlockfile",
-    "ftrylockfile",
-    "remove",
-    "__assert",
-    "__assert2",
-    "abs",
-    "labs",
-    "llabs",
-    "getuid",
-    "geteuid",
-    "getgid",
-    "getegid",
-    "time",
-    "clock_gettime",
-    "clock_getres",
-    "clock_nanosleep",
-    "timespec_get",
-    "gettimeofday",
-    "localtime_r",
-    "gmtime_r",
-    "sleep",
-    "usleep",
-    "nanosleep",
-    "arc4random",
-    "arc4random_buf",
-    "rand",
-    "random",
-    "srand",
-    "srandom",
-    "lrand48",
-    "mrand48",
-    "srand48",
-    "drand48",
-    "prctl",
-    "abort",
-    "exit",
-    "_exit",
-    "_Exit",
-    "__stack_chk_fail",
-    "__cxa_atexit",
-    "__cxa_finalize",
-    "atexit",
-    // Pthread & signals
-    "pthread_self",
-    "pthread_once",
-    "pthread_key_create",
-    "pthread_key_delete",
-    "pthread_setspecific",
-    "pthread_getspecific",
-    "pthread_create",
-    "pthread_join",
-    "pthread_detach",
-    "pthread_exit",
-    "pthread_attr_init",
-    "pthread_attr_destroy",
-    "pthread_mutex_init",
-    "pthread_mutex_lock",
-    "pthread_mutex_trylock",
-    "pthread_mutex_unlock",
-    "pthread_mutex_destroy",
-    "pthread_mutexattr_init",
-    "pthread_mutexattr_settype",
-    "pthread_mutexattr_destroy",
-    "pthread_rwlock_init",
-    "pthread_rwlock_rdlock",
-    "pthread_rwlock_wrlock",
-    "pthread_rwlock_unlock",
-    "pthread_rwlock_destroy",
-    "pthread_cond_init",
-    "pthread_cond_wait",
-    "pthread_cond_timedwait",
-    "pthread_cond_signal",
-    "pthread_cond_broadcast",
-    "pthread_cond_destroy",
-    "setjmp",
-    "longjmp",
-    "sigaction",
-    "signal",
-    "sigprocmask",
-    "pthread_sigmask",
-    "sigemptyset",
-    "sigfillset",
-    "sigaddset",
-    "sigdelset",
-    "sigismember",
-    // Networking & IPC
-    "socket",
-    "bind",
-    "listen",
-    "accept",
-    "accept4",
-    "connect",
-    "send",
-    "sendto",
-    "recv",
-    "recvfrom",
-    "shutdown",
-    "setsockopt",
-    "getsockopt",
-    "getsockname",
-    "getpeername",
-    "poll",
-    "epoll_create",
-    "epoll_create1",
-    "epoll_ctl",
-    "epoll_wait",
-    "epoll_pwait",
-    "eventfd",
-    "pipe",
-    "pipe2",
-    "getaddrinfo",
-    "freeaddrinfo",
-    "inet_pton",
-    "inet_ntop",
-    "htons",
-    "ntohs",
-    "htonl",
-    "ntohl",
-    "getifaddrs",
-    "freeifaddrs",
-    // Ctype
-    "isalpha",
-    "isdigit",
-    "isalnum",
-    "isspace",
-    "isupper",
-    "islower",
-    "isxdigit",
-    "isprint",
-    "toupper",
-    "tolower",
+/// Whether `addr` lies in the text of a synthetic library: code that only leads to the emulator.
+pub(crate) fn is_emulated_code(addr: u64) -> bool {
+    is_sys_stub_addr(addr)
+        && images(None).any(|i| {
+            i.base != layout::VDSO_BASE
+                && i.segments.iter().any(|s| {
+                    s.perms.0 & Prot::EXEC.0 != 0 && (i.base + s.start..i.base + s.end).contains(&addr)
+                })
+        })
+}
+
+const APP_PROCESS: &str = "/system/bin/app_process64";
+/// `PT_INTERP` of `app_process64`, a symbolic link; the linker lists itself under this name.
+const LINKER_LINK: &str = "/system/bin/linker64";
+const LINKER: &str = "/apex/com.android.runtime/bin/linker64";
+const LIBART: &str = "/apex/com.android.art/lib64/libart.so";
+
+/// Directory of a system library.
+fn system_dir(soname: &str) -> &'static str {
+    match soname {
+        "libc.so" | "libdl.so" | "libm.so" => "/apex/com.android.runtime/lib64/bionic",
+        "libnativehelper.so" => "/apex/com.android.art/lib64",
+        "libicu.so" => "/apex/com.android.i18n/lib64",
+        "libneuralnetworks.so" => "/apex/com.android.neuralnetworks/lib64",
+        _ => "/system/lib64",
+    }
+}
+
+/// Libraries an app may open by name (`/system/etc/public.libraries.txt` of Android 14).
+pub fn is_public_library(soname: &str) -> bool {
+    matches!(
+        soname,
+        "libandroid.so" | "libaaudio.so" | "libamidi.so" | "libbinder_ndk.so" | "libc.so"
+            | "libcamera2ndk.so" | "libdl.so" | "libEGL.so" | "libGLESv1_CM.so" | "libGLESv2.so"
+            | "libGLESv3.so" | "libicu.so" | "libicui18n.so" | "libicuuc.so" | "libjnigraphics.so"
+            | "liblog.so" | "libmediandk.so" | "libm.so" | "libnativehelper.so"
+            | "libnativewindow.so" | "libneuralnetworks.so" | "libOpenMAXAL.so" | "libOpenSLES.so"
+            | "libRS.so" | "libstdc++.so" | "libsync.so" | "libvulkan.so"
+            | "libwebviewchromium_plat_support.so" | "libz.so"
+    )
+}
+
+/// `library: names`, the functions the system libraries export.
+const EXPORTS: &str = include_str!("system_exports.txt");
+
+/// Variables libc exports, in the order they lie at the start of its `.bss`.
+pub(crate) const LIBC_OBJECTS: &[(&str, u64)] = &[
+    ("environ", 8),
+    ("stdin", 8),
+    ("stdout", 8),
+    ("stderr", 8),
+    ("__stack_chk_guard", 8),
+    ("optind", 4),
+    ("opterr", 4),
+    ("optopt", 4),
+    ("optreset", 4),
+    ("optarg", 8),
+    ("timezone", 8),
+    ("daylight", 4),
+    ("tzname", 16),
+    ("__progname", 8),
+    ("_ctype_", 8),
+    ("in6addr_any", 16),
+    ("error_message_count", 4),
+    ("error_one_per_line", 4),
+    ("error_print_progname", 8),
+    ("__sF", 3 * 152),
 ];
 
-const LIBLOG_SYMBOLS: &[&str] = &[
-    "__android_log_print",
-    "__android_log_write",
-    "__android_log_vprint",
-    "__android_log_buf_print",
-    "__android_log_buf_write",
-    "__android_log_is_loggable",
-    "__android_log_assert",
-];
+/// Offset of a variable of [`LIBC_OBJECTS`] in libc's `.bss`, and its size.
+pub(crate) fn libc_object(name: &str) -> Option<(u64, u64)> {
+    let mut at = 0;
+    for &(n, size) in LIBC_OBJECTS {
+        if n == name {
+            return Some((at, size));
+        }
+        at = align_up(at + size, 16);
+    }
+    None
+}
 
-const LIBDL_SYMBOLS: &[&str] = &[
-    "dlopen",
-    "dlsym",
-    "dlclose",
-    "dlerror",
-    "dladdr",
-    "dl_iterate_phdr",
-    "android_dlopen_ext",
+/// Bytes [`LIBC_OBJECTS`] take.
+pub(crate) fn libc_objects_size() -> u64 {
+    LIBC_OBJECTS.iter().fold(0, |at, &(_, size)| align_up(at + size, 16))
+}
+
+/// What the dynamic linker exports; `libdl.so` forwards to it.
+const LINKER_FUNCTIONS: &[&str] = &[
     "__loader_dlopen",
+    "__loader_dlclose",
+    "__loader_dlsym",
+    "__loader_dlerror",
+    "__loader_dladdr",
+    "__loader_android_update_LD_LIBRARY_PATH",
+    "__loader_android_get_LD_LIBRARY_PATH",
+    "__loader_dl_iterate_phdr",
     "__loader_android_dlopen_ext",
+    "__loader_android_set_application_target_sdk_version",
+    "__loader_android_get_application_target_sdk_version",
+    "__loader_android_init_anonymous_namespace",
+    "__loader_android_create_namespace",
+    "__loader_dlvsym",
+    "__loader_android_dlwarning",
+    "__loader_cfi_fail",
+    "__loader_android_link_namespaces",
+    "__loader_android_link_namespaces_all_libs",
+    "__loader_android_get_exported_namespace",
+    "__loader_add_thread_local_dtor",
+    "__loader_remove_thread_local_dtor",
+    "__loader_shared_globals",
+    "__loader_android_handle_signal",
 ];
 
-const LIBZ_SYMBOLS: &[&str] = &[
-    "crc32",
-    "adler32",
-    "compressBound",
-    "compress",
-    "compress2",
-    "uncompress",
-    "uncompress2",
-    "deflateInit_",
-    "deflateInit2_",
-    "deflate",
-    "deflateEnd",
-    "deflateReset",
-    "deflateBound",
-    "inflateInit_",
-    "inflateInit2_",
-    "inflate",
-    "inflateEnd",
-    "inflateReset",
-    "inflateReset2",
-];
+const LIBART_FUNCTIONS: &[&str] =
+    &["JNI_CreateJavaVM", "JNI_GetCreatedJavaVMs", "JNI_GetDefaultJavaVMInitArgs"];
 
-const LIBM_SYMBOLS: &[&str] = &[
-    "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "exp", "exp2", "log",
-    "log2", "log10", "sqrt", "floor", "ceil", "round", "fabs", "pow", "fmod", "atan2", "hypot",
-];
-
-const LIBANDROID_SYMBOLS: &[&str] = &[
-    "AAssetManager_fromJava",
-    "AAssetManager_open",
-    "AAssetManager_openDir",
-    "AAsset_read",
-    "AAsset_seek",
-    "AAsset_seek64",
-    "AAsset_getLength",
-    "AAsset_getLength64",
-    "AAsset_getRemainingLength",
-    "AAsset_getRemainingLength64",
-    "AAsset_getBuffer",
-    "AAsset_close",
-    "AAssetDir_getNextFileName",
-    "AAssetDir_rewind",
-    "AAssetDir_close",
-];
-
-const LIBCPP_SYMBOLS: &[&str] = &[
-    "_Znwm",
-    "_Znam",
-    "_ZnwmRKSt9nothrow_t",
-    "_ZnamRKSt9nothrow_t",
-    "_ZnwmSt11align_val_t",
-    "_ZnamSt11align_val_t",
-    "_ZnwmSt11align_val_tRKSt9nothrow_t",
-    "_ZnamSt11align_val_tRKSt9nothrow_t",
-    "_ZdlPv",
-    "_ZdaPv",
-    "_ZdlPvm",
-    "_ZdaPvm",
-    "_ZdlPvSt11align_val_t",
-    "_ZdaPvSt11align_val_t",
-    "_ZdlPvmSt11align_val_t",
-    "_ZdaPvmSt11align_val_t",
-    "_ZdlPvRKSt9nothrow_t",
-    "_ZdaPvRKSt9nothrow_t",
-    "__cxa_guard_acquire",
-    "__cxa_guard_release",
-    "__cxa_guard_abort",
-    "__cxa_pure_virtual",
-    "__cxa_deleted_virtual",
-];
-
-const STUB_LIBS: &[StubLibSpec] = &[
-    StubLibSpec {
-        soname: "libc.so",
-        guest_path: "/system/lib64/libc.so",
-        symbols: LIBC_SYMBOLS,
-    },
-    StubLibSpec {
-        soname: "liblog.so",
-        guest_path: "/system/lib64/liblog.so",
-        symbols: LIBLOG_SYMBOLS,
-    },
-    StubLibSpec {
-        soname: "libdl.so",
-        guest_path: "/system/lib64/libdl.so",
-        symbols: LIBDL_SYMBOLS,
-    },
-    StubLibSpec {
-        soname: "libz.so",
-        guest_path: "/system/lib64/libz.so",
-        symbols: LIBZ_SYMBOLS,
-    },
-    StubLibSpec {
-        soname: "libm.so",
-        guest_path: "/system/lib64/libm.so",
-        symbols: LIBM_SYMBOLS,
-    },
-    StubLibSpec {
-        soname: "libandroid.so",
-        guest_path: "/system/lib64/libandroid.so",
-        symbols: LIBANDROID_SYMBOLS,
-    },
-    StubLibSpec {
-        soname: "libc++.so",
-        guest_path: "/system/lib64/libc++.so",
-        symbols: LIBCPP_SYMBOLS,
-    },
-];
+/// Slots of the `JavaVM` functions, then of the `JNIEnv` functions.
+const JNI_VM_FUNCTIONS: u64 = 8;
+const JNI_ENV_FUNCTIONS: u64 = 233;
+const JNI_ENV_FIRST_SLOT: u64 = crate::jni::env::ENV_TRAMPOLINE_SLOT_OFFSET as u64;
 
 /// Standard ELF `DT_GNU_HASH` (DJB2) 32-bit hash function.
 #[inline]
@@ -565,23 +201,6 @@ pub fn sysv_hash(name: &[u8]) -> u32 {
         h &= !g;
     }
     h
-}
-
-/// ARM64 machine-code body emitted for an exported stub function.
-#[derive(Clone, Copy, Debug)]
-pub enum StubSymBody {
-    /// HLE-dispatch-by-index body (`movz/movk x16,#slot; svc #0x1004; ret`), used for libc
-    /// C-library wrapper functions (e.g. `open`→`__openat`, `malloc`, `strlen`) and for every
-    /// non-libc stub symbol. Identical to the body this module has always emitted.
-    Dispatcher,
-    /// Real bionic AArch64 direct-syscall wrapper body for the given `__NR_<name>`:
-    ///   `mov x8,#nr; svc #0; cmn x0,#(MAX_ERRNO+1); cneg x0,x0,hi; b.hi __set_errno_internal; ret`
-    /// Byte-for-byte what `libc/tools/gensyscalls.py` (arm64 template) emits for a `SYSCALLS.TXT`
-    /// public (non-`__`) stub. At run time the in-image `svc #0` is short-circuited to this
-    /// function's HLE slot (see `install_system_stub_elfs` / the SVC dispatchers), so a resolved
-    /// call behaves identically to the dispatcher body; a *copied/relocated* prologue instead runs
-    /// `svc #0` as a real Linux syscall (faithful).
-    SyscallWrapper(u32),
 }
 
 /// libc functions that bionic generates as direct AArch64 syscall stubs, mapped to their `__NR`.
@@ -657,533 +276,1033 @@ pub fn libc_syscall_nr(name: &str) -> Option<u32> {
         .map(|&(_, nr)| nr)
 }
 
-// --- AArch64 opcodes (all verified against GNU `as`/`objdump`; no PC-relative data) ---
+// --- AArch64 code ---
 const RET: u32 = 0xD65F_03C0;
-// Dispatcher body (HLE-by-index):
-const LDR_X16_PC_PLUS_8: u32 = 0x5800_0050;
-const BR_X16: u32 = 0xd61f_0200;
-const MOVZ_X16: u32 = 0xD280_0010; // movz x16, #imm16
-const MOVK_X16_LSL16: u32 = 0xF2A0_0010; // movk x16, #imm16, lsl #16
-// Syscall-wrapper body:
+const NOP: u32 = 0xD503_201F;
+const BTI_C: u32 = 0xD503_245F;
+const MRS_X16_TPIDR: u32 = 0xD53B_D050; // mrs x16, tpidr_el0
+const MOV_X17_X30: u32 = 0xAA1E_03F1; // mov x17, x30
+const BLR_X8: u32 = 0xD63F_0100;
 const MOVZ_X8: u32 = 0xD280_0008; // movz x8, #imm16   -> | (nr << 5)
 const SVC_0: u32 = 0xD400_0001; // svc #0
 const CMN_X0_4096: u32 = 0xB140_041F; // cmn x0, #(MAX_ERRNO+1) == cmn x0, #4096
 const CNEG_X0_X0_HI: u32 = 0xDA80_9400; // cneg x0, x0, hi
-const BHI_BASE: u32 = 0x5400_0008; // b.hi #0 -> | ((imm19 & 0x7FFFF) << 5)
-// __set_errno_internal body:
-const MOVZ_X1: u32 = 0xD280_0001; // movz x1, #imm16
-const MOVK_X1_LSL16: u32 = 0xF2A0_0001; // movk x1, #imm16, lsl #16
-const MOVK_X1_LSL32: u32 = 0xF2C0_0001; // movk x1, #imm16, lsl #32
-const MOVK_X1_LSL48: u32 = 0xF2E0_0001; // movk x1, #imm16, lsl #48
-const STR_W0_X1: u32 = 0xB900_0020; // str w0, [x1]
-const MOVN_X0_0: u32 = 0x9280_0000; // movn x0, #0  (return (long)-1)
+const BHI: u32 = 0x5400_0008; // b.hi #0 -> | ((imm19 & 0x7FFFF) << 5)
+/// `errno = w0; return -1`; the address of `errno` is in the thread's TLS.
+const SET_ERRNO_INTERNAL: [u32; 5] = [
+    0xD53B_D041, // mrs x1, tpidr_el0
+    0xF940_0821, // ldr x1, [x1, #16]
+    0xB900_0020, // str w0, [x1]
+    0x9280_0000, // mov x0, #-1
+    RET,
+];
 
-const DISPATCHER_SIZE: usize = 16;
-const WRAPPER_SIZE: usize = 24;
-const SET_ERRNO_SIZE: usize = 28; // 4x movz/movk + str + movn + ret
+/// Bytes a function takes in the text of an image.
+const FUNCTION_STRIDE: u64 = 32;
+const PAGE: usize = PAGE_SIZE as usize;
 
-#[inline]
-fn body_size(body: &StubSymBody) -> usize {
-    match body {
-        StubSymBody::Dispatcher => DISPATCHER_SIZE,
-        StubSymBody::SyscallWrapper(_) => WRAPPER_SIZE,
-    }
+/// `b target` at `pc`.
+fn branch(pc: u64, target: u64) -> u32 {
+    let words = (target.wrapping_sub(pc) as i64) >> 2;
+    debug_assert!((-(1 << 25)..1 << 25).contains(&words));
+    0x1400_0000 | (words as u32 & 0x03FF_FFFF)
 }
 
-/// Synthesizes a valid AArch64 `ET_DYN` ELF64 image with `PT_PHDR` + `PT_LOAD` + `PT_DYNAMIC`,
-/// `DT_HASH` + `DT_GNU_HASH`, `DT_SYMTAB` + `DT_STRTAB`, section headers (incl. `.text`/`.rodata`),
-/// and ARM64 bodies (see the module docs and `StubSymBody`). `data_syms` are exported as
-/// `STT_OBJECT` symbols backed by real bytes placed in the image's `.rodata`, so `dlsym` / manual
-/// ELF-hash lookup returns the data address (not a code trampoline).
-///
-/// Returns `(elf_bytes, phdr_vaddr, phnum, symbol_vaddr_map, wrapper_svc_slots)`, where
-/// `wrapper_svc_slots` maps each syscall-wrapper's absolute `svc #0` address to its HLE slot index.
-#[allow(clippy::type_complexity)]
-pub fn build_stub_elf64(
-    soname: &str,
-    base_addr: u64,
-    func_syms: &[(&str, u64, StubSymBody)],
-    data_syms: &[(&str, &[u8])],
-    errno_addr: u64,
-) -> (Vec<u8>, u64, u16, HashMap<String, u64>, Vec<(u64, u64)>) {
-    #[derive(Clone)]
-    enum Kind {
-        Func { target: u64, body: StubSymBody },
-        Data { bytes: Vec<u8> },
+/// Body of a function whose slot lies in the same image.
+fn local_body(pc: u64, slot: u64) -> Vec<u32> {
+    vec![BTI_C, MRS_X16_TPIDR, MOV_X17_X30, NOP, branch(pc + 16, slot)]
+}
+
+/// Body of a function that jumps to the address in the GOT entry at `got`, like a PLT entry.
+fn far_body(pc: u64, got: u64) -> Vec<u32> {
+    let pages = ((got & !0xFFF).wrapping_sub((pc + 4) & !0xFFF) as i64 >> 12) as u32;
+    let low = (got & 0xFFF) as u32;
+    vec![
+        BTI_C,
+        0x9000_0010 | ((pages & 3) << 29) | (((pages >> 2) & 0x7_FFFF) << 5), // adrp x16, got
+        0xF940_0211 | ((low / 8) << 10),                                     // ldr x17, [x16, #lo]
+        0x9100_0210 | (low << 10),                                           // add x16, x16, #lo
+        0xD61F_0220,                                                         // br x17
+    ]
+}
+
+/// Code of an exported function.
+#[derive(Clone, Copy)]
+enum Body {
+    /// Ends in the slot at this address.
+    Slot(u64),
+    /// bionic's stub for a system call; continues at the slot from its `svc #0`.
+    Syscall(u32, u64),
+    /// Real code, run as it is.
+    Code(&'static [u32]),
+}
+
+/// Where the bytes of an exported variable are.
+enum Object<'a> {
+    Rodata(&'a [u8]),
+    /// Address relative to the image and size, in `.bss`.
+    Bss(u64, u64),
+}
+
+/// What an image is made of.
+#[derive(Default)]
+struct ImageSpec<'a> {
+    /// The mapped file.
+    path: &'a str,
+    /// How the linker names it, if not by `path`.
+    link_name: Option<&'a str>,
+    soname: &'a str,
+    base: u64,
+    interp: Option<&'a str>,
+    needed: &'a [&'a str],
+    functions: Vec<(&'a str, Body)>,
+    objects: Vec<(&'a str, Object<'a>)>,
+    /// Offset of the text segment, 0: right behind the tables.
+    text: u64,
+    /// Further code at fixed offsets.
+    code: Vec<(u64, Vec<u32>)>,
+    /// Pointers at the start of `.data.rel.ro`, relocated.
+    pointers: Vec<u64>,
+    /// Bytes of `.data` (rounded up to a page) and of `.bss`.
+    data: u64,
+    bss: u64,
+    entry: u64,
+    /// `DT_DEBUG` points here.
+    debug: Option<u64>,
+    /// Only a headers-and-text segment, as the kernel's vDSO.
+    vdso: bool,
+}
+
+/// One `PT_LOAD` segment of an image, page-aligned; file offset and address in the image are equal.
+#[derive(Debug, Clone)]
+struct Segment {
+    start: u64,
+    end: u64,
+    perms: Prot,
+}
+
+/// A system file and how it is mapped.
+pub struct SystemImage {
+    pub path: String,
+    /// Name in `link_map` and `dladdr`.
+    pub link_name: String,
+    pub soname: String,
+    pub base: u64,
+    /// Bytes from `base` to the end of `.bss`.
+    pub size: u64,
+    /// The file.
+    pub file: Vec<u8>,
+    pub(crate) content: (usize, u64),
+    pub phnum: u16,
+    /// Address of `PT_DYNAMIC`.
+    pub dynamic: u64,
+    /// Exported names and their addresses.
+    pub symbols: HashMap<String, u64>,
+    /// The image as the linker leaves it in memory, up to the end of its `.data`.
+    memory: Vec<u8>,
+    segments: Vec<Segment>,
+    /// `svc #0` of the system call stubs and the slot each stands for.
+    svc_slots: Vec<(u64, u64)>,
+    /// Start of `.data.rel.ro` in the image.
+    pointers: u64,
+    entry: u64,
+}
+
+/// Offset of the program headers in every image.
+const PHDR_OFFSET: u64 = 64;
+
+impl SystemImage {
+    /// Address of the program headers.
+    pub fn phdr(&self) -> u64 {
+        self.base + PHDR_OFFSET
     }
-    struct Entry {
-        name: String,
-        kind: Kind,
-        h: u32,
-        bucket: u32,
+
+    /// `e_entry`, relocated.
+    pub fn entry(&self) -> u64 {
+        self.entry
     }
 
-    let n = func_syms.len() + data_syms.len();
-    let nbuckets: u32 = (n.max(1) / 2).max(1) as u32;
-    let bloom_size: u32 = ((n / 16).max(1)).next_power_of_two() as u32;
-    let bloom_shift: u32 = 6;
-    let symoffset: u32 = 1; // index 0 is STN_UNDEF; all exported symbols are hashed
+    fn build(spec: ImageSpec) -> Self {
+        let n = spec.functions.len() + spec.objects.len();
+        let base = spec.base;
+        let nbuckets = (n / 2).max(1) as u32;
+        let bloom_size = (n / 16).max(1).next_power_of_two();
 
-    // Unified symbol list (functions + data), sorted by GNU hash bucket (DT_GNU_HASH requirement).
-    let mut sorted: Vec<Entry> = Vec::with_capacity(n);
-    for &(name, target, body) in func_syms {
-        let h = gnu_hash(name.as_bytes());
-        sorted.push(Entry { name: name.to_string(), kind: Kind::Func { target, body }, h, bucket: h % nbuckets });
-    }
-    for &(name, bytes) in data_syms {
-        let h = gnu_hash(name.as_bytes());
-        sorted.push(Entry { name: name.to_string(), kind: Kind::Data { bytes: bytes.to_vec() }, h, bucket: h % nbuckets });
-    }
-    sorted.sort_by(|a, b| a.bucket.cmp(&b.bucket).then_with(|| a.name.cmp(&b.name)));
-
-    let has_wrapper = sorted
-        .iter()
-        .any(|e| matches!(e.kind, Kind::Func { body: StubSymBody::SyscallWrapper(_), .. }));
-
-    // Build `.dynstr`: "\0" + soname + "\0" + symbol names
-    let mut dynstr: Vec<u8> = vec![0];
-    let soname_off = dynstr.len() as u32;
-    dynstr.extend_from_slice(soname.as_bytes());
-    dynstr.push(0);
-    let mut sym_name_offs: Vec<u32> = Vec::with_capacity(n);
-    for e in &sorted {
-        sym_name_offs.push(dynstr.len() as u32);
-        dynstr.extend_from_slice(e.name.as_bytes());
-        dynstr.push(0);
-    }
-
-    // Build `.shstrtab`
-    let mut shstrtab: Vec<u8> = vec![0];
-    let mut add_shname = |s: &str| -> u32 {
-        let off = shstrtab.len() as u32;
-        shstrtab.extend_from_slice(s.as_bytes());
-        shstrtab.push(0);
-        off
-    };
-    let sh_text_name = add_shname(".text");
-    let sh_rodata_name = add_shname(".rodata");
-    let sh_dynsym_name = add_shname(".dynsym");
-    let sh_dynstr_name = add_shname(".dynstr");
-    let sh_hash_name = add_shname(".hash");
-    let sh_gnuhash_name = add_shname(".gnu.hash");
-    let sh_dynamic_name = add_shname(".dynamic");
-    let sh_shstrtab_name = add_shname(".shstrtab");
-
-    // Layout offsets (single PT_LOAD starting at 0 with p_vaddr == p_offset)
-    const EHDR_SIZE: usize = 64;
-    const PHDR_SIZE: usize = 56;
-    const PHNUM: usize = 3; // PT_PHDR, PT_LOAD, PT_DYNAMIC
-    const PHDR_OFF: usize = EHDR_SIZE;
-
-    let align8 = |x: usize| (x + 7) & !7;
-    let align16 = |x: usize| (x + 15) & !15;
-
-    let text_off = align16(PHDR_OFF + PHDR_SIZE * PHNUM);
-
-    // Pass 1: assign per-symbol offsets. Functions → `.text` (cumulative, variable size),
-    // data → `.rodata` (8-aligned). `__set_errno_internal` follows the function bodies in `.text`.
-    let mut text_cursor = text_off;
-    let mut func_rel: Vec<usize> = vec![0; sorted.len()]; // relative thunk offset per sorted entry
-    for (i, e) in sorted.iter().enumerate() {
-        if let Kind::Func { body, .. } = &e.kind {
-            func_rel[i] = text_cursor;
-            text_cursor += body_size(body);
+        // Symbols in the order of their GNU hash bucket, as DT_GNU_HASH wants them.
+        enum Kind<'a> {
+            Function(usize),
+            Object(&'a Object<'a>),
         }
-    }
-    let set_errno_off = text_cursor;
-    if has_wrapper {
-        text_cursor += SET_ERRNO_SIZE;
-    }
-    let text_size = text_cursor - text_off;
-
-    let rodata_off = align8(text_off + text_size);
-    let mut rodata_cursor = rodata_off;
-    let mut data_rel: Vec<usize> = vec![0; sorted.len()];
-    for (i, e) in sorted.iter().enumerate() {
-        if let Kind::Data { bytes } = &e.kind {
-            data_rel[i] = rodata_cursor;
-            rodata_cursor += align8(bytes.len().max(1));
+        let mut symbols: Vec<(&str, u32, Kind)> = Vec::with_capacity(n);
+        for (i, (name, _)) in spec.functions.iter().enumerate() {
+            symbols.push((name, gnu_hash(name.as_bytes()), Kind::Function(i)));
         }
-    }
-    let rodata_size = rodata_cursor - rodata_off;
+        for (name, object) in &spec.objects {
+            symbols.push((name, gnu_hash(name.as_bytes()), Kind::Object(object)));
+        }
+        symbols.sort_by(|a, b| (a.1 % nbuckets, a.0).cmp(&(b.1 % nbuckets, b.0)));
 
-    let dynsym_off = align8(rodata_off + rodata_size);
-    let dynsym_size = (1 + n) * 24;
+        let mut dynstr = vec![0u8];
+        let add_str = |s: &str, tab: &mut Vec<u8>| -> u32 {
+            let at = tab.len() as u32;
+            tab.extend_from_slice(s.as_bytes());
+            tab.push(0);
+            at
+        };
+        let soname_at = add_str(spec.soname, &mut dynstr);
+        let needed: Vec<u32> = spec.needed.iter().map(|s| add_str(s, &mut dynstr)).collect();
+        let names: Vec<u32> = symbols.iter().map(|s| add_str(s.0, &mut dynstr)).collect();
 
-    let dynstr_off = dynsym_off + dynsym_size;
-    let dynstr_size = dynstr.len();
+        // Read-only segment: headers, symbol tables, .rodata.
+        let phnum = if spec.vdso { 2 } else { 8 } + usize::from(spec.interp.is_some());
+        let align8 = |x: usize| (x + 7) & !7;
+        let interp_at = PHDR_OFFSET as usize + 56 * phnum;
+        let interp_len = spec.interp.map_or(0, |s| s.len() + 1);
+        let dynsym_at = align8(interp_at + interp_len);
+        let dynstr_at = dynsym_at + (n + 1) * 24;
+        let hash_at = align8(dynstr_at + dynstr.len());
+        let hash_len = (2 + nbuckets as usize + n + 1) * 4;
+        let gnuhash_at = align8(hash_at + hash_len);
+        let gnuhash_len = 16 + bloom_size * 8 + (nbuckets as usize + n) * 4;
+        let rodata_at = align8(gnuhash_at + gnuhash_len);
+        let rodata_len: usize = spec
+            .objects
+            .iter()
+            .map(|(_, o)| if let Object::Rodata(b) = o { align8(b.len()) } else { 0 })
+            .sum();
+        let mut tables_end = rodata_at + rodata_len;
 
-    // SysV DT_HASH
-    let sysv_nbucket = nbuckets as usize;
-    let sysv_nchain = 1 + n;
-    let hash_off = align8(dynstr_off + dynstr_size);
-    let hash_size = (2 + sysv_nbucket + sysv_nchain) * 4;
+        // The vDSO keeps its dynamic section and code in the same segment.
+        let mut dynamic: Vec<(u64, u64)> = needed.iter().map(|&at| (1, u64::from(at))).collect();
+        dynamic.extend([
+            (14, u64::from(soname_at)),
+            (4, hash_at as u64),
+            (0x6fff_fef5, gnuhash_at as u64),
+            (5, dynstr_at as u64),
+            (6, dynsym_at as u64),
+            (10, dynstr.len() as u64),
+            (11, 24),
+        ]);
+        if spec.debug.is_some() {
+            dynamic.push((21, 0));
+        }
+        dynamic.push((0, 0));
+        let dynamic_len = dynamic.len() * 16;
+        let mut dynamic_at = align8(tables_end);
+        let text_at = if spec.vdso {
+            tables_end = dynamic_at + dynamic_len;
+            (tables_end + 31) & !31
+        } else {
+            (spec.text as usize).max(tables_end.next_multiple_of(PAGE))
+        };
+        assert!(spec.text == 0 || text_at == spec.text as usize, "{}: tables too long", spec.path);
 
-    // GNU DT_GNU_HASH (16B header + 8B*bloom_size + 4B*nbuckets + 4B*n)
-    let gnuhash_off = align8(hash_off + hash_size);
-    let gnuhash_size = 16 + (bloom_size as usize) * 8 + (nbuckets as usize) * 4 + n * 4;
+        // Code: the exported functions, `__set_errno_internal`, the parts at fixed offsets.
+        let functions_len = spec.functions.len() * FUNCTION_STRIDE as usize;
+        let errno_at = text_at + functions_len;
+        let mut text_end = errno_at + FUNCTION_STRIDE as usize;
+        for (at, words) in &spec.code {
+            assert!(*at as usize >= errno_at + 32, "{}: functions overlap other code", spec.path);
+            text_end = text_end.max(*at as usize + words.len() * 4);
+        }
+        let relro_at = text_end.next_multiple_of(PAGE);
+        let pointers_at = relro_at;
+        let got_at = pointers_at + spec.pointers.len() * 8;
+        let far = !(layout::LIBC_BASE..layout::LIBC_BASE + layout::LIBC_BSS).contains(&base);
+        let got_len = if far { spec.functions.len() * 8 } else { 0 };
+        if !spec.vdso {
+            dynamic_at = (got_at + got_len + 15) & !15;
+        }
+        let relro_end = (dynamic_at + dynamic_len).next_multiple_of(PAGE);
+        let data_at = relro_end;
+        let data_end = data_at + (spec.data as usize).next_multiple_of(PAGE);
+        let image_len = if spec.vdso { PAGE } else { data_end };
+        if spec.vdso {
+            assert!(text_end <= PAGE, "vDSO longer than a page");
+        }
 
-    // PT_DYNAMIC: 8 entries * 16 bytes
-    let dyn_off = align8(gnuhash_off + gnuhash_size);
-    let dyn_entries: [(u64, u64); 8] = [
-        (14, u64::from(soname_off)), // DT_SONAME
-        (4, hash_off as u64),        // DT_HASH
-        (0x6fff_fef5, gnuhash_off as u64), // DT_GNU_HASH
-        (5, dynstr_off as u64),      // DT_STRTAB
-        (6, dynsym_off as u64),      // DT_SYMTAB
-        (10, dynstr_size as u64),    // DT_STRSZ
-        (11, 24),                    // DT_SYMENT
-        (0, 0),                      // DT_NULL
-    ];
-    let dyn_size = dyn_entries.len() * 16;
+        let mut file = vec![0u8; image_len];
+        let put = |b: &mut [u8], at: usize, v: &[u8]| b[at..at + v.len()].copy_from_slice(v);
+        let mut relocations = Vec::new();
+        let mut svc_slots = Vec::new();
+        let mut addresses = HashMap::with_capacity(n);
 
-    let shstrtab_off = dyn_off + dyn_size;
-    let shstrtab_size = shstrtab.len();
+        for (i, (_, body)) in spec.functions.iter().enumerate() {
+            let at = text_at + i * FUNCTION_STRIDE as usize;
+            let pc = base + at as u64;
+            let words = match *body {
+                Body::Slot(slot) if far => {
+                    let got = base + (got_at + i * 8) as u64;
+                    relocations.push((got, slot));
+                    far_body(pc, got)
+                }
+                Body::Slot(slot) => local_body(pc, slot),
+                Body::Syscall(nr, slot) => {
+                    svc_slots.push((pc + 4, (slot - TRAMPOLINE_BASE) / 4));
+                    let fail = (errno_at - (at + 16)) as u32 / 4;
+                    vec![MOVZ_X8 | (nr << 5), SVC_0, CMN_X0_4096, CNEG_X0_X0_HI, BHI | (fail << 5), RET]
+                }
+                Body::Code(words) => words.to_vec(),
+            };
+            for (k, word) in words.iter().enumerate() {
+                put(&mut file, at + k * 4, &word.to_le_bytes());
+            }
+        }
+        if !spec.vdso {
+            for (k, word) in SET_ERRNO_INTERNAL.iter().enumerate() {
+                put(&mut file, errno_at + k * 4, &word.to_le_bytes());
+            }
+        }
+        for (at, words) in &spec.code {
+            for (k, word) in words.iter().enumerate() {
+                put(&mut file, *at as usize + k * 4, &word.to_le_bytes());
+            }
+        }
+        for (i, &target) in spec.pointers.iter().enumerate() {
+            relocations.push((base + (pointers_at + i * 8) as u64, target));
+        }
 
-    let shdr_off = align8(shstrtab_off + shstrtab_size);
-    const SHNUM: usize = 9; // NULL,.text,.rodata,.dynsym,.dynstr,.hash,.gnu.hash,.dynamic,.shstrtab
-    const SHDR_SIZE: usize = 64;
-    const SH_TEXT: usize = 1;
-    const SH_RODATA: usize = 2;
-    let total_len = shdr_off + SHNUM * SHDR_SIZE;
+        // Section numbers: 1 .text, 2 .rodata, 3 .bss, 4 .dynsym, 5 .dynstr, ...
+        let mut rodata_next = rodata_at;
+        for (i, (name, _, kind)) in symbols.iter().enumerate() {
+            let sym = dynsym_at + (i + 1) * 24;
+            let (info, section, value, size) = match kind {
+                Kind::Function(f) => {
+                    let len = match spec.functions[*f].1 {
+                        Body::Slot(_) => 20,
+                        Body::Syscall(..) => 24,
+                        Body::Code(words) => words.len() * 4,
+                    };
+                    (0x12u8, 1u16, (text_at + f * FUNCTION_STRIDE as usize) as u64, len as u64)
+                }
+                Kind::Object(Object::Rodata(bytes)) => {
+                    let at = rodata_next;
+                    rodata_next += align8(bytes.len());
+                    put(&mut file, at, bytes);
+                    (0x11, 2, at as u64, bytes.len() as u64)
+                }
+                Kind::Object(Object::Bss(at, size)) => (0x11, 3, *at, *size),
+            };
+            put(&mut file, sym, &names[i].to_le_bytes());
+            file[sym + 4] = info;
+            put(&mut file, sym + 6, &section.to_le_bytes());
+            put(&mut file, sym + 8, &value.to_le_bytes());
+            put(&mut file, sym + 16, &size.to_le_bytes());
+            addresses.insert(name.to_string(), base + value);
+        }
+        put(&mut file, dynstr_at, &dynstr);
 
-    let mut img = vec![0u8; total_len];
-    let put_u16 = |b: &mut [u8], off: usize, v: u16| b[off..off + 2].copy_from_slice(&v.to_le_bytes());
-    let put_u32 = |b: &mut [u8], off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_le_bytes());
-    let put_u64 = |b: &mut [u8], off: usize, v: u64| b[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        // DT_HASH
+        let mut buckets = vec![0u32; nbuckets as usize];
+        let mut chains = vec![0u32; n + 1];
+        for (i, (name, ..)) in symbols.iter().enumerate() {
+            let b = (sysv_hash(name.as_bytes()) % nbuckets) as usize;
+            chains[i + 1] = std::mem::replace(&mut buckets[b], i as u32 + 1);
+        }
+        let words = [nbuckets, n as u32 + 1].into_iter().chain(buckets).chain(chains);
+        for (k, word) in words.enumerate() {
+            put(&mut file, hash_at + k * 4, &word.to_le_bytes());
+        }
 
-    // 1. ELF64 header
-    img[0..4].copy_from_slice(b"\x7fELF");
-    img[4] = 2; // ELFCLASS64
-    img[5] = 1; // ELFDATA2LSB
-    img[6] = 1; // EV_CURRENT
-    put_u16(&mut img, 0x10, 3); // ET_DYN
-    put_u16(&mut img, 0x12, 183); // EM_AARCH64
-    put_u32(&mut img, 0x14, 1); // EV_CURRENT
-    put_u64(&mut img, 0x20, PHDR_OFF as u64); // e_phoff
-    put_u64(&mut img, 0x28, shdr_off as u64); // e_shoff
-    put_u16(&mut img, 0x34, EHDR_SIZE as u16); // e_ehsize
-    put_u16(&mut img, 0x36, PHDR_SIZE as u16); // e_phentsize
-    put_u16(&mut img, 0x38, PHNUM as u16); // e_phnum
-    put_u16(&mut img, 0x3a, SHDR_SIZE as u16); // e_shentsize
-    put_u16(&mut img, 0x3c, SHNUM as u16); // e_shnum
-    put_u16(&mut img, 0x3e, (SHNUM - 1) as u16); // e_shstrndx = .shstrtab
+        // DT_GNU_HASH
+        let mut bloom = vec![0u64; bloom_size];
+        let mut buckets = vec![0u32; nbuckets as usize];
+        let mut chain = vec![0u32; n];
+        for (i, &(_, h, _)) in symbols.iter().enumerate() {
+            bloom[(h as usize / 64) % bloom_size] |= 1 << (h % 64) | 1 << ((h >> 6) % 64);
+            let bucket = &mut buckets[(h % nbuckets) as usize];
+            if *bucket == 0 {
+                *bucket = i as u32 + 1;
+            }
+            let last = symbols.get(i + 1).is_none_or(|s| s.1 % nbuckets != h % nbuckets);
+            chain[i] = (h & !1) | u32::from(last);
+        }
+        for (k, word) in [nbuckets, 1, bloom_size as u32, 6].iter().enumerate() {
+            put(&mut file, gnuhash_at + k * 4, &word.to_le_bytes());
+        }
+        for (k, word) in bloom.iter().enumerate() {
+            put(&mut file, gnuhash_at + 16 + k * 8, &word.to_le_bytes());
+        }
+        for (k, word) in buckets.iter().chain(&chain).enumerate() {
+            put(&mut file, gnuhash_at + 16 + bloom_size * 8 + k * 4, &word.to_le_bytes());
+        }
 
-    // 2. Program headers: PT_PHDR, PT_LOAD (RX), PT_DYNAMIC
-    let write_phdr = |b: &mut [u8], idx: usize, p_type: u32, flags: u32, off: u64, sz: u64, align: u64| {
-        let o = PHDR_OFF + idx * PHDR_SIZE;
-        put_u32(b, o, p_type);
-        put_u32(b, o + 4, flags);
-        put_u64(b, o + 8, off);
-        put_u64(b, o + 16, off);
-        put_u64(b, o + 24, off);
-        put_u64(b, o + 32, sz);
-        put_u64(b, o + 40, sz);
-        put_u64(b, o + 48, align);
-    };
-    write_phdr(&mut img, 0, 6, 4, PHDR_OFF as u64, (PHNUM * PHDR_SIZE) as u64, 8); // PT_PHDR
-    write_phdr(&mut img, 1, 1, 5, 0, total_len as u64, PAGE_SIZE); // PT_LOAD (PF_R | PF_X)
-    write_phdr(&mut img, 2, 2, 4, dyn_off as u64, dyn_size as u64, 8); // PT_DYNAMIC
+        for (k, (tag, value)) in dynamic.iter().enumerate() {
+            put(&mut file, dynamic_at + k * 16, &tag.to_le_bytes());
+            put(&mut file, dynamic_at + k * 16 + 8, &value.to_le_bytes());
+            if let (21, Some(debug)) = (*tag, spec.debug) {
+                relocations.push((base + (dynamic_at + k * 16 + 8) as u64, debug));
+            }
+        }
+        if let Some(interp) = spec.interp {
+            put(&mut file, interp_at, interp.as_bytes());
+        }
 
-    // 3. `.text` / `.rodata` bodies & `.dynsym` entries
-    let mut symbols_map = HashMap::with_capacity(n);
-    let mut wrapper_svc_slots: Vec<(u64, u64)> = Vec::new();
-    for (i, e) in sorted.iter().enumerate() {
-        let sym_idx = 1 + i;
-        let sym_off = dynsym_off + sym_idx * 24;
-        put_u32(&mut img, sym_off, sym_name_offs[i]); // st_name
-        img[sym_off + 5] = 0; // STV_DEFAULT
-        match &e.kind {
-            Kind::Func { target, body } => {
-                let thunk_rel = func_rel[i];
-                match body {
-                    StubSymBody::Dispatcher => {
-                        let slot_idx = target
-                            .checked_sub(TRAMPOLINE_BASE)
-                            .filter(|off| off % 4 == 0)
-                            .map(|off| off / 4)
-                            .filter(|&idx| idx <= u64::from(u32::MAX));
-                        if let Some(idx) = slot_idx {
-                            let (lo, hi) = ((idx & 0xFFFF) as u32, ((idx >> 16) & 0xFFFF) as u32);
-                            put_u32(&mut img, thunk_rel, MOVZ_X16 | (lo << 5));
-                            put_u32(&mut img, thunk_rel + 4, MOVK_X16_LSL16 | (hi << 5));
-                            put_u32(&mut img, thunk_rel + 8, ARM64_SVC_HLE_BY_INDEX_INSN);
-                            put_u32(&mut img, thunk_rel + 12, RET);
-                        } else {
-                            put_u32(&mut img, thunk_rel, LDR_X16_PC_PLUS_8);
-                            put_u32(&mut img, thunk_rel + 4, BR_X16);
-                            put_u64(&mut img, thunk_rel + 8, *target);
-                        }
-                    }
-                    StubSymBody::SyscallWrapper(nr) => {
-                        // Real bionic gensyscalls arm64 body. The in-image `svc #0` is dispatched
-                        // to the HLE slot via `wrapper_svc_slots`; the error path (reachable only
-                        // for a copied/relocated prologue running a real syscall) branches here to
-                        // `__set_errno_internal`.
-                        let bhi_imm19 = ((set_errno_off - (thunk_rel + 16)) / 4) as u32;
-                        put_u32(&mut img, thunk_rel, MOVZ_X8 | ((*nr & 0xFFFF) << 5));
-                        put_u32(&mut img, thunk_rel + 4, SVC_0);
-                        put_u32(&mut img, thunk_rel + 8, CMN_X0_4096);
-                        put_u32(&mut img, thunk_rel + 12, CNEG_X0_X0_HI);
-                        put_u32(&mut img, thunk_rel + 16, BHI_BASE | ((bhi_imm19 & 0x7FFFF) << 5));
-                        put_u32(&mut img, thunk_rel + 20, RET);
-                        if let Some(off) = target.checked_sub(TRAMPOLINE_BASE) {
-                            if off % 4 == 0 {
-                                wrapper_svc_slots
-                                    .push((base_addr + (thunk_rel + 4) as u64, off / 4));
-                            }
-                        }
+        // Program headers.
+        const R: u32 = 4;
+        const RX: u32 = 5;
+        const RW: u32 = 6;
+        let phdrs_len = phnum * 56;
+        let mut phdrs: Vec<(u32, u32, usize, usize, usize, u64)> = Vec::new();
+        if spec.vdso {
+            phdrs.push((1, RX, 0, text_end, text_end, PAGE_SIZE));
+            phdrs.push((2, R, dynamic_at, dynamic_len, dynamic_len, 8));
+        } else {
+            phdrs.push((6, R, PHDR_OFFSET as usize, phdrs_len, phdrs_len, 8));
+            if spec.interp.is_some() {
+                phdrs.push((3, R, interp_at, interp_len, interp_len, 1));
+            }
+            let data_len = data_end - data_at;
+            phdrs.push((1, R, 0, tables_end, tables_end, PAGE_SIZE));
+            phdrs.push((1, RX, text_at, text_end - text_at, text_end - text_at, PAGE_SIZE));
+            phdrs.push((1, RW, relro_at, relro_end - relro_at, relro_end - relro_at, PAGE_SIZE));
+            phdrs.push((1, RW, data_at, data_len, data_len + spec.bss as usize, PAGE_SIZE));
+            phdrs.push((2, RW, dynamic_at, dynamic_len, dynamic_len, 8));
+            phdrs.push((0x6474_e552, R, relro_at, relro_end - relro_at, relro_end - relro_at, 1));
+            phdrs.push((0x6474_e551, RW, 0, 0, 0, 0)); // PT_GNU_STACK
+        }
+        debug_assert_eq!(phdrs.len(), phnum);
+        for (k, (kind, flags, at, filesz, memsz, align)) in phdrs.iter().enumerate() {
+            let ph = PHDR_OFFSET as usize + k * 56;
+            put(&mut file, ph, &kind.to_le_bytes());
+            put(&mut file, ph + 4, &flags.to_le_bytes());
+            for (field, v) in [*at, *at, *at, *filesz, *memsz].iter().enumerate() {
+                put(&mut file, ph + 8 + field * 8, &(*v as u64).to_le_bytes());
+            }
+            put(&mut file, ph + 48, &align.to_le_bytes());
+        }
+
+        // Section headers, behind the loaded part of the file.
+        let mut shstrtab = vec![0u8];
+        let mut sections = vec![[0u64; 10]];
+        let mut section = |name: &str, kind: u64, flags: u64, at: usize, size: usize, link: u64, info: u64, align: u64, entsize: u64| {
+            let name = u64::from(add_str(name, &mut shstrtab));
+            let addr = if flags & 2 != 0 { at as u64 } else { 0 };
+            sections.push([name, kind, flags, addr, at as u64, size as u64, link, info, align, entsize]);
+        };
+        section(".text", 1, 6, text_at, text_end - text_at, 0, 0, 16, 0);
+        section(".rodata", 1, 2, rodata_at, rodata_len, 0, 0, 8, 0);
+        section(".bss", 8, 3, data_end, spec.bss as usize, 0, 0, 16, 0);
+        section(".dynsym", 11, 2, dynsym_at, (n + 1) * 24, 5, 1, 8, 24);
+        section(".dynstr", 3, 2, dynstr_at, dynstr.len(), 0, 0, 1, 0);
+        section(".hash", 5, 2, hash_at, hash_len, 4, 0, 4, 4);
+        section(".gnu.hash", 0x6fff_fff6, 2, gnuhash_at, gnuhash_len, 4, 0, 8, 0);
+        section(".dynamic", 6, 3, dynamic_at, dynamic_len, 5, 0, 8, 16);
+        let shstrtab_at = image_len;
+        section(".shstrtab", 3, 0, shstrtab_at, 0, 0, 0, 1, 0);
+        let last = sections.len() - 1;
+        sections[last][5] = shstrtab.len() as u64;
+        let shoff = align8(shstrtab_at + shstrtab.len());
+        if !spec.vdso {
+            file.extend_from_slice(&shstrtab);
+            file.resize(shoff, 0);
+            for s in &sections {
+                for (k, v) in s.iter().enumerate() {
+                    if matches!(k, 0 | 1 | 6 | 7) {
+                        file.extend_from_slice(&(*v as u32).to_le_bytes());
+                    } else {
+                        file.extend_from_slice(&v.to_le_bytes());
                     }
                 }
-                img[sym_off + 4] = 0x12; // (STB_GLOBAL << 4) | STT_FUNC
-                put_u16(&mut img, sym_off + 6, SH_TEXT as u16); // st_shndx = .text
-                put_u64(&mut img, sym_off + 8, thunk_rel as u64); // st_value (relative)
-                put_u64(&mut img, sym_off + 16, body_size(body) as u64); // st_size
-                symbols_map.insert(e.name.clone(), base_addr + thunk_rel as u64);
-            }
-            Kind::Data { bytes } => {
-                let off = data_rel[i];
-                img[off..off + bytes.len()].copy_from_slice(bytes);
-                img[sym_off + 4] = 0x11; // (STB_GLOBAL << 4) | STT_OBJECT
-                put_u16(&mut img, sym_off + 6, SH_RODATA as u16); // st_shndx = .rodata
-                put_u64(&mut img, sym_off + 8, off as u64); // st_value (relative)
-                put_u64(&mut img, sym_off + 16, bytes.len() as u64); // st_size
-                symbols_map.insert(e.name.clone(), base_addr + off as u64);
             }
         }
-    }
 
-    // 3b. `__set_errno_internal`: errno = n; return (long)-1.  (Present only when wrappers exist.)
-    if has_wrapper {
-        let o = set_errno_off;
-        put_u32(&mut img, o, MOVZ_X1 | (((errno_addr & 0xFFFF) as u32) << 5));
-        put_u32(&mut img, o + 4, MOVK_X1_LSL16 | ((((errno_addr >> 16) & 0xFFFF) as u32) << 5));
-        put_u32(&mut img, o + 8, MOVK_X1_LSL32 | ((((errno_addr >> 32) & 0xFFFF) as u32) << 5));
-        put_u32(&mut img, o + 12, MOVK_X1_LSL48 | ((((errno_addr >> 48) & 0xFFFF) as u32) << 5));
-        put_u32(&mut img, o + 16, STR_W0_X1);
-        put_u32(&mut img, o + 20, MOVN_X0_0);
-        put_u32(&mut img, o + 24, RET);
-    }
-
-    // 4. `.dynstr`
-    img[dynstr_off..dynstr_off + dynstr_size].copy_from_slice(&dynstr);
-
-    // 5. SysV `.hash`
-    let mut sysv_buckets = vec![0u32; sysv_nbucket];
-    let mut sysv_chains = vec![0u32; sysv_nchain];
-    for (i, e) in sorted.iter().enumerate() {
-        let sym_idx = (1 + i) as u32;
-        let b = (sysv_hash(e.name.as_bytes()) as usize) % sysv_nbucket;
-        sysv_chains[sym_idx as usize] = sysv_buckets[b];
-        sysv_buckets[b] = sym_idx;
-    }
-    put_u32(&mut img, hash_off, sysv_nbucket as u32);
-    put_u32(&mut img, hash_off + 4, sysv_nchain as u32);
-    for (i, &v) in sysv_buckets.iter().enumerate() {
-        put_u32(&mut img, hash_off + 8 + i * 4, v);
-    }
-    let chains_base = hash_off + 8 + sysv_nbucket * 4;
-    for (i, &v) in sysv_chains.iter().enumerate() {
-        put_u32(&mut img, chains_base + i * 4, v);
-    }
-
-    // 6. GNU `.gnu.hash`
-    let mut bloom = vec![0u64; bloom_size as usize];
-    let mut gnu_buckets = vec![0u32; nbuckets as usize];
-    let mut gnu_chains = vec![0u32; n];
-    for (i, e) in sorted.iter().enumerate() {
-        let h = e.h;
-        let bucket = e.bucket;
-        let word_idx = ((h as usize) / 64) & ((bloom_size as usize) - 1);
-        let bit1 = h & 63;
-        let bit2 = (h >> bloom_shift) & 63;
-        bloom[word_idx] |= (1u64 << bit1) | (1u64 << bit2);
-
-        let b_idx = bucket as usize;
-        if gnu_buckets[b_idx] == 0 {
-            gnu_buckets[b_idx] = symoffset + (i as u32);
+        // ELF header
+        put(&mut file, 0, b"\x7fELF\x02\x01\x01");
+        put(&mut file, 0x10, &3u16.to_le_bytes());
+        put(&mut file, 0x12, &183u16.to_le_bytes());
+        put(&mut file, 0x14, &1u32.to_le_bytes());
+        put(&mut file, 0x18, &spec.entry.to_le_bytes());
+        put(&mut file, 0x20, &PHDR_OFFSET.to_le_bytes());
+        put(&mut file, 0x34, &64u16.to_le_bytes());
+        put(&mut file, 0x36, &56u16.to_le_bytes());
+        put(&mut file, 0x38, &(phnum as u16).to_le_bytes());
+        put(&mut file, 0x3a, &64u16.to_le_bytes());
+        if !spec.vdso {
+            put(&mut file, 0x28, &(shoff as u64).to_le_bytes());
+            put(&mut file, 0x3c, &(sections.len() as u16).to_le_bytes());
+            put(&mut file, 0x3e, &(last as u16).to_le_bytes());
         }
-        let is_last_in_bucket = sorted.get(i + 1).is_none_or(|next| next.bucket != bucket);
-        gnu_chains[i] = if is_last_in_bucket { h | 1 } else { h & !1 };
-    }
-    put_u32(&mut img, gnuhash_off, nbuckets);
-    put_u32(&mut img, gnuhash_off + 4, symoffset);
-    put_u32(&mut img, gnuhash_off + 8, bloom_size);
-    put_u32(&mut img, gnuhash_off + 12, bloom_shift);
-    let bloom_off = gnuhash_off + 16;
-    for (i, &w) in bloom.iter().enumerate() {
-        put_u64(&mut img, bloom_off + i * 8, w);
-    }
-    let gnu_buckets_off = bloom_off + (bloom_size as usize) * 8;
-    for (i, &v) in gnu_buckets.iter().enumerate() {
-        put_u32(&mut img, gnu_buckets_off + i * 4, v);
-    }
-    let gnu_chains_off = gnu_buckets_off + (nbuckets as usize) * 4;
-    for (i, &v) in gnu_chains.iter().enumerate() {
-        put_u32(&mut img, gnu_chains_off + i * 4, v);
-    }
 
-    // 7. `.dynamic`
-    for (i, &(tag, val)) in dyn_entries.iter().enumerate() {
-        put_u64(&mut img, dyn_off + i * 16, tag);
-        put_u64(&mut img, dyn_off + i * 16 + 8, val);
+        let segment = |start: usize, end: usize, perms| Segment {
+            start: start as u64,
+            end: end as u64,
+            perms,
+        };
+        let segments = if spec.vdso {
+            vec![segment(0, PAGE, Prot::READ | Prot::EXEC)]
+        } else {
+            vec![
+                segment(0, text_at, Prot::READ),
+                segment(text_at, relro_at, Prot::READ | Prot::EXEC),
+                segment(relro_at, relro_end, Prot::READ),
+                segment(data_at, data_end, Prot::READ | Prot::WRITE),
+            ]
+        };
+        let mut memory = file[..image_len].to_vec();
+        for (at, value) in relocations {
+            put(&mut memory, (at - base) as usize, &u64::to_le_bytes(value));
+        }
+        Self {
+            path: spec.path.to_string(),
+            link_name: spec.link_name.unwrap_or(spec.path).to_string(),
+            soname: spec.soname.to_string(),
+            base,
+            size: image_len as u64 + spec.bss,
+            content: ModuleIdentity::content_of(&file),
+            file,
+            phnum: phnum as u16,
+            dynamic: base + dynamic_at as u64,
+            symbols: addresses,
+            segments,
+            memory,
+            svc_slots,
+            pointers: pointers_at as u64,
+            entry: if spec.entry == 0 { 0 } else { base + spec.entry },
+        }
     }
-
-    // 8. `.shstrtab` & Section Headers
-    img[shstrtab_off..shstrtab_off + shstrtab_size].copy_from_slice(&shstrtab);
-    let write_shdr = |b: &mut [u8],
-                      idx: usize,
-                      name: u32,
-                      sh_type: u32,
-                      flags: u64,
-                      addr: u64,
-                      off: u64,
-                      size: u64,
-                      link: u32,
-                      info: u32,
-                      align: u64,
-                      entsize: u64| {
-        let o = shdr_off + idx * SHDR_SIZE;
-        put_u32(b, o, name);
-        put_u32(b, o + 4, sh_type);
-        put_u64(b, o + 8, flags);
-        put_u64(b, o + 16, addr);
-        put_u64(b, o + 24, off);
-        put_u64(b, o + 32, size);
-        put_u32(b, o + 40, link);
-        put_u32(b, o + 44, info);
-        put_u64(b, o + 48, align);
-        put_u64(b, o + 56, entsize);
-    };
-    // [0] SHT_NULL (already zeroed)
-    // [1] .text (SHF_ALLOC | SHF_EXECINSTR)
-    write_shdr(&mut img, 1, sh_text_name, 1, 0x6, text_off as u64, text_off as u64, text_size as u64, 0, 0, 16, 0);
-    // [2] .rodata (SHT_PROGBITS, SHF_ALLOC)
-    write_shdr(&mut img, 2, sh_rodata_name, 1, 0x2, rodata_off as u64, rodata_off as u64, rodata_size as u64, 0, 0, 8, 0);
-    // [3] .dynsym (SHT_DYNSYM = 11, link = 4 .dynstr, info = 1)
-    write_shdr(&mut img, 3, sh_dynsym_name, 11, 0x2, dynsym_off as u64, dynsym_off as u64, dynsym_size as u64, 4, 1, 8, 24);
-    // [4] .dynstr (SHT_STRTAB = 3)
-    write_shdr(&mut img, 4, sh_dynstr_name, 3, 0x2, dynstr_off as u64, dynstr_off as u64, dynstr_size as u64, 0, 0, 1, 0);
-    // [5] .hash (SHT_HASH = 5, link = 3 .dynsym)
-    write_shdr(&mut img, 5, sh_hash_name, 5, 0x2, hash_off as u64, hash_off as u64, hash_size as u64, 3, 0, 4, 4);
-    // [6] .gnu.hash (SHT_GNU_HASH = 0x6ffffff6, link = 3 .dynsym)
-    write_shdr(&mut img, 6, sh_gnuhash_name, 0x6fff_fff6, 0x2, gnuhash_off as u64, gnuhash_off as u64, gnuhash_size as u64, 3, 0, 8, 0);
-    // [7] .dynamic (SHT_DYNAMIC = 6, link = 4 .dynstr)
-    write_shdr(&mut img, 7, sh_dynamic_name, 6, 0x3, dyn_off as u64, dyn_off as u64, dyn_size as u64, 4, 0, 8, 16);
-    // [8] .shstrtab (SHT_STRTAB = 3)
-    write_shdr(&mut img, 8, sh_shstrtab_name, 3, 0x0, 0, shstrtab_off as u64, shstrtab_size as u64, 0, 0, 1, 0);
-
-    (img, base_addr + PHDR_OFF as u64, PHNUM as u16, symbols_map, wrapper_svc_slots)
 }
 
-/// Maps synthetic stub ELF64 images for all HLE-emulated Android system libraries that are not
-/// already provided as real files in `sysroot_dirs`, registers them in `TrampolineTable` (for
-/// `dl_iterate_phdr`, `dladdr`, `dlopen`/`dlsym`), maps them into `MemoryManager` (so
-/// `/proc/self/maps` lists them with real readable/executable ELF64 headers), and exposes matching
-/// bytes in `VirtualFs` at `/system/lib64/<lib>.so`.
-///
-/// `errno_addr` backs the synthesized `__set_errno_internal` body in libc-family images.
-/// `oat_version`, when present, adds a `libart.so` stub at `/apex/com.android.art/lib64/libart.so`
-/// exporting the `STT_OBJECT` data symbol `_ZN3art9OatHeader11kOatVersionE`.
+/// The slots every emulator starts with: one for each function the system libraries export.
+pub(crate) struct Catalogue {
+    pub(crate) slots: Arc<Vec<HleBuiltin>>,
+    /// Address of the slot of each name.
+    pub(crate) names: Arc<HashMap<String, u64>>,
+    /// Tells apart catalogues whose slots mean different functions.
+    pub(crate) fingerprint: String,
+    /// The images except `libart.so`, in the order the linker lists them.
+    images: Vec<SystemImage>,
+    /// Address of a function by its name: that of the first library that exports it.
+    entries: HashMap<String, u64>,
+    /// Functions by address.
+    by_address: BTreeMap<u64, (usize, String)>,
+}
+
+impl Catalogue {
+    /// The address a guest calls for the slot at `slot`: the exported function, or for a name no
+    /// system library exports the body kept for it in libc.
+    pub(crate) fn entry(&self, name: &str, slot: u64) -> u64 {
+        if let Some(&entry) = self.entries.get(name) {
+            return entry;
+        }
+        let local = ((slot - TRAMPOLINE_BASE) / 4).wrapping_sub(self.slots.len() as u64);
+        if local < LOCAL_FUNCTIONS {
+            layout::LIBC_BASE + layout::LIBC_LOCAL_FUNCTIONS + local * FUNCTION_STRIDE
+        } else {
+            slot
+        }
+    }
+
+    /// The function `name` as the first of `libraries` that has it exports it.
+    pub(crate) fn exported_by<'a>(
+        &self,
+        name: &str,
+        mut libraries: impl Iterator<Item = &'a str>,
+    ) -> Option<u64> {
+        libraries.find_map(|lib| {
+            self.images.iter().find(|i| i.soname == lib)?.symbols.get(name).copied()
+        })
+    }
+}
+
+/// How many functions beyond the exported ones have a body in libc.
+const LOCAL_FUNCTIONS: u64 = (layout::LIBC_SLOTS - layout::LIBC_LOCAL_FUNCTIONS) / FUNCTION_STRIDE;
+
+pub(crate) fn catalogue() -> &'static Catalogue {
+    static CATALOGUE: OnceLock<Catalogue> = OnceLock::new();
+    CATALOGUE.get_or_init(|| {
+        let libraries: Vec<(&str, Vec<&str>)> = EXPORTS
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.split_once(": "))
+            .map(|(lib, names)| (lib, names.split(' ').collect()))
+            .collect();
+
+        let mut slots = Vec::new();
+        let mut names: HashMap<String, u64> = HashMap::new();
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        let exported = libraries.iter().flat_map(|(_, names)| names.iter().copied());
+        for name in exported
+            .chain(LIBART_FUNCTIONS.iter().copied())
+            .chain(LINKER_FUNCTIONS.iter().copied())
+        {
+            if names.contains_key(name) {
+                continue;
+            }
+            names.insert(name.to_string(), TRAMPOLINE_BASE + slots.len() as u64 * 4);
+            slots.push(
+                HleBuiltin::from_symbol(name)
+                    .unwrap_or_else(|| HleBuiltin::UnimplementedStub(name.to_string())),
+            );
+            for b in name.bytes().chain([b' ']) {
+                hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        let body = |lib: &str, name: &str| {
+            let slot = names[name];
+            match (lib, libc_syscall_nr(name)) {
+                ("libc.so", Some(nr)) => Body::Syscall(nr, slot),
+                _ => Body::Slot(slot),
+            }
+        };
+
+        let mut images = vec![linker_image(&names), app_process_image(), vdso_image()];
+        for (i, (lib, exports)) in libraries.iter().enumerate() {
+            let path = format!("{}/{lib}", system_dir(lib));
+            let functions: Vec<(&str, Body)> = exports.iter().map(|n| (*n, body(lib, n))).collect();
+            let spec = if *lib == "libc.so" {
+                libc_spec(&path, functions, slots.len() as u64)
+            } else {
+                // Page-aligned places, a few of them at uneven distances.
+                let i = i as u64;
+                let base = layout::SYSTEM_IMAGE_BASE + 0x1200_0000 + i * 0x0140_0000 + ((i * 0x35) & 0xff) * PAGE_SIZE;
+                let mut spec = ImageSpec {
+                    path: &path,
+                    soname: lib,
+                    base,
+                    functions,
+                    needed: if *lib == "libdl.so" { &["ld-android.so"] } else { &["libc.so", "libdl.so"] },
+                    data: PAGE_SIZE,
+                    ..ImageSpec::default()
+                };
+                if *lib == "libm.so" {
+                    spec.objects = vec![
+                        ("signgam", Object::Rodata(&[0; 4])),
+                        ("__fe_dfl_env", Object::Rodata(&[0; 8])),
+                    ];
+                }
+                spec
+            };
+            images.push(SystemImage::build(spec));
+        }
+
+        let mut entries = HashMap::new();
+        let mut by_address = BTreeMap::new();
+        for (i, image) in images.iter().enumerate() {
+            for (name, &address) in image.symbols.iter().filter(|(n, _)| names.contains_key(*n)) {
+                by_address.insert(address, (i, name.clone()));
+                entries.entry(name.clone()).or_insert(address);
+            }
+        }
+        Catalogue {
+            slots: Arc::new(slots),
+            names: Arc::new(names),
+            fingerprint: format!("exports:{hash:016x}"),
+            images,
+            entries,
+            by_address,
+        }
+    })
+}
+
+fn libc_spec<'a>(path: &'a str, functions: Vec<(&'a str, Body)>, slots: u64) -> ImageSpec<'a> {
+    let mut locals = Vec::with_capacity(LOCAL_FUNCTIONS as usize * 8);
+    for i in 0..LOCAL_FUNCTIONS {
+        let pc = layout::LIBC_BASE + layout::LIBC_LOCAL_FUNCTIONS + i * FUNCTION_STRIDE;
+        let mut words = local_body(pc, TRAMPOLINE_BASE + (slots + i) * 4);
+        words.resize(FUNCTION_STRIDE as usize / 4, 0);
+        locals.extend(words);
+    }
+    let mut slot_page = vec![RET; layout::LIBC_SLOTS_SIZE as usize / 4];
+    for (address, words) in stub_code() {
+        let at = ((address - TRAMPOLINE_BASE) / 4) as usize;
+        slot_page[at..at + words.len()].copy_from_slice(words);
+    }
+    ImageSpec {
+        path,
+        soname: "libc.so",
+        base: layout::LIBC_BASE,
+        functions,
+        objects: LIBC_OBJECTS
+            .iter()
+            .map(|&(name, size)| {
+                let at = libc_object(name).map_or(0, |o| o.0);
+                (name, Object::Bss(layout::LIBC_BSS + at, size))
+            })
+            .collect(),
+        needed: &["ld-android.so", "libdl.so"],
+        text: layout::LIBC_TEXT,
+        code: vec![(layout::LIBC_LOCAL_FUNCTIONS, locals), (layout::LIBC_SLOTS, slot_page)],
+        data: PAGE_SIZE,
+        bss: layout::LIBC_BSS_SIZE,
+        ..ImageSpec::default()
+    }
+}
+
+/// The program: `app_process64`.
+pub(crate) fn app_process() -> &'static SystemImage {
+    &catalogue().images[1]
+}
+
+/// Address of a symbol of the dynamic linker.
+pub(crate) fn linker_symbol(name: &str) -> u64 {
+    catalogue().images[0].symbols.get(name).copied().unwrap_or(0)
+}
+
+/// `struct r_debug` in the linker's `.data`.
+pub(crate) fn r_debug_address() -> u64 {
+    let linker = &catalogue().images[0];
+    linker.base + linker.segments.last().map_or(0, |s| s.start)
+}
+
+fn linker_image(names: &HashMap<String, u64>) -> SystemImage {
+    let mut functions: Vec<(&str, Body)> =
+        LINKER_FUNCTIONS.iter().map(|n| (*n, Body::Slot(names[*n]))).collect();
+    // Debuggers stop here when the list of libraries changes.
+    functions.push(("rtld_db_dlactivity", Body::Code(&[BTI_C, RET])));
+    SystemImage::build(ImageSpec {
+        path: LINKER,
+        link_name: Some(LINKER_LINK),
+        soname: "ld-android.so",
+        base: layout::LINKER_BASE,
+        functions,
+        // The entry point: hands the initial stack to the linker's start-up code.
+        code: vec![(LINKER_START, vec![BTI_C, 0x9100_03E0 /* mov x0, sp */, RET])],
+        data: PAGE_SIZE,
+        entry: LINKER_START,
+        ..ImageSpec::default()
+    })
+}
+
+const LINKER_START: u64 = 0x2000;
+const APP_PROCESS_START: u64 = 0x1800;
+
+fn app_process_image() -> SystemImage {
+    SystemImage::build(ImageSpec {
+        path: APP_PROCESS,
+        soname: "",
+        base: layout::APP_PROCESS_BASE,
+        interp: Some(LINKER_LINK),
+        needed: &["liblog.so", "libc++.so", "libc.so", "libm.so", "libdl.so"],
+        // `_start`: bti c; mov x29, #0; mov x30, #0; mov x0, sp; brk
+        code: vec![(APP_PROCESS_START, vec![BTI_C, 0xD280_001D, 0xD280_001E, 0x9100_03E0, 0xD420_0020])],
+        data: PAGE_SIZE,
+        entry: APP_PROCESS_START,
+        // r_debug is the first thing in the linker's .data, see `r_debug_address`.
+        debug: Some(layout::LINKER_BASE + LINKER_DATA),
+        ..ImageSpec::default()
+    })
+}
+
+/// Offset of the linker's `.data`; checked when the images are installed.
+const LINKER_DATA: u64 = 0x4000;
+
+fn vdso_image() -> SystemImage {
+    // The generic fallback of the kernel's vDSO: the system call itself.
+    const fn call(nr: u32) -> [u32; 3] {
+        [MOVZ_X8 | (nr << 5), SVC_0, RET]
+    }
+    const SIGRETURN: [u32; 3] = call(139);
+    const GETTIMEOFDAY: [u32; 3] = call(169);
+    const CLOCK_GETTIME: [u32; 3] = call(113);
+    const CLOCK_GETRES: [u32; 3] = call(114);
+    SystemImage::build(ImageSpec {
+        path: "[vdso]",
+        soname: "linux-vdso.so.1",
+        base: layout::VDSO_BASE,
+        functions: vec![
+            ("__kernel_rt_sigreturn", Body::Code(&SIGRETURN)),
+            ("__kernel_gettimeofday", Body::Code(&GETTIMEOFDAY)),
+            ("__kernel_clock_gettime", Body::Code(&CLOCK_GETTIME)),
+            ("__kernel_clock_getres", Body::Code(&CLOCK_GETRES)),
+        ],
+        vdso: true,
+        ..ImageSpec::default()
+    })
+}
+
+/// `libart.so`; with `oat_version` it exports `art::OatHeader::kOatVersion`, which is not guessed.
+pub(crate) fn libart_image(oat_version: Option<[u8; 4]>) -> &'static SystemImage {
+    static IMAGES: Mutex<BTreeMap<Option<[u8; 4]>, &'static SystemImage>> =
+        Mutex::new(BTreeMap::new());
+    let mut images = IMAGES.lock().unwrap_or_else(|e| e.into_inner());
+    images.entry(oat_version).or_insert_with(|| {
+        let names = &catalogue().names;
+        let entries = layout::LIBART_BASE + LIBART_JNI_FUNCTIONS;
+        let slots = layout::LIBART_BASE + layout::LIBART_JNI_SLOTS;
+        let count = JNI_ENV_FIRST_SLOT + JNI_ENV_FUNCTIONS;
+        let mut functions = Vec::new();
+        for i in 0..count {
+            let mut words = local_body(entries + i * FUNCTION_STRIDE, slots + i * 4);
+            words.resize(FUNCTION_STRIDE as usize / 4, 0);
+            functions.extend(words);
+        }
+        let entry = |i: u64| entries + i * FUNCTION_STRIDE;
+        // JNIInvokeInterface, then JNINativeInterface.
+        let mut tables: Vec<u64> = (0..JNI_VM_FUNCTIONS)
+            .map(|i| if i < 3 { 0 } else { entry(i) })
+            .collect();
+        tables.extend((0..JNI_ENV_FUNCTIONS).map(|i| if i < 4 { 0 } else { entry(JNI_ENV_FIRST_SLOT + i) }));
+        let return_at = layout::RET_MAGIC_ADDR - layout::LIBART_BASE;
+        let version = oat_version.unwrap_or_default();
+        Box::leak(Box::new(SystemImage::build(ImageSpec {
+            path: LIBART,
+            soname: "libart.so",
+            base: layout::LIBART_BASE,
+            functions: LIBART_FUNCTIONS.iter().map(|n| (*n, Body::Slot(names[*n]))).collect(),
+            objects: if oat_version.is_some() {
+                vec![("_ZN3art9OatHeader11kOatVersionE", Object::Rodata(&version))]
+            } else {
+                Vec::new()
+            },
+            needed: &["libc++.so", "liblog.so", "libnativehelper.so", "libc.so", "libm.so", "libdl.so"],
+            code: vec![
+                (LIBART_JNI_FUNCTIONS, functions),
+                (layout::LIBART_JNI_SLOTS, vec![RET; count as usize]),
+                (return_at - 4, vec![BLR_X8, RET]),
+            ],
+            pointers: tables,
+            data: PAGE_SIZE,
+            ..ImageSpec::default()
+        })))
+    })
+}
+
+const LIBART_JNI_FUNCTIONS: u64 = 0x8000;
+
+/// A file of the system partitions the process has mapped, or a link to one.
+#[derive(Debug, Clone)]
+pub struct SystemFile {
+    pub path: String,
+    /// Target, for a symbolic link.
+    pub link: Option<String>,
+    pub size: u64,
+    /// The bytes; `None` for a link and for a file whose content is not modelled.
+    pub content: Option<&'static [u8]>,
+}
+
+/// The system files the process has mapped and the links that lead to them.
+pub fn system_files(oat_version: Option<[u8; 4]>) -> &'static [SystemFile] {
+    static LISTS: Mutex<BTreeMap<Option<[u8; 4]>, &'static [SystemFile]>> =
+        Mutex::new(BTreeMap::new());
+    let mut lists = LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    lists.entry(oat_version).or_insert_with(|| {
+        let link = |path: &str, target: &str| SystemFile {
+            path: path.to_string(),
+            link: Some(target.to_string()),
+            size: target.len() as u64,
+            content: None,
+        };
+        let mut files = Vec::new();
+        for image in images(oat_version).filter(|i| i.path.starts_with('/')) {
+            files.push(SystemFile {
+                path: image.path.clone(),
+                link: None,
+                size: image.file.len() as u64,
+                content: Some(&image.file),
+            });
+        }
+        files.push(link(LINKER_LINK, LINKER));
+        for lib in ["libc.so", "libdl.so", "libm.so"] {
+            files.push(link(&format!("/system/lib64/{lib}"), &format!("{}/{lib}", system_dir(lib))));
+        }
+        files.push(SystemFile {
+            path: BOOT_OAT.to_string(),
+            link: None,
+            size: BOOT_OAT_SIZE,
+            content: None,
+        });
+        Box::leak(files.into_boxed_slice())
+    })
+}
+
+fn images(oat_version: Option<[u8; 4]>) -> impl Iterator<Item = &'static SystemImage> {
+    catalogue().images.iter().chain([libart_image(oat_version)])
+}
+
+/// The slot of the emulated function that starts at `addr`: where hooks on the function belong, as
+/// every call passes there and the bytes of the library stay as they are.
+pub(crate) fn slot_of_function(addr: u64) -> Option<u64> {
+    if !is_function_body(addr) {
+        return None;
+    }
+    let cat = catalogue();
+    if let Some((_, name)) = cat.by_address.get(&addr) {
+        return cat.names.get(name).copied();
+    }
+    let local = addr.checked_sub(layout::LIBC_BASE + layout::LIBC_LOCAL_FUNCTIONS)?;
+    (local % FUNCTION_STRIDE == 0 && local / FUNCTION_STRIDE < LOCAL_FUNCTIONS)
+        .then(|| TRAMPOLINE_BASE + (cat.slots.len() as u64 + local / FUNCTION_STRIDE) * 4)
+}
+
+/// The system file behind `path`, links followed.
+pub(crate) fn system_file(path: &str) -> Option<&'static SystemFile> {
+    let find = |path: &str| system_files(None).iter().find(|f| f.path == path);
+    let file = find(path)?;
+    match &file.link {
+        Some(target) => find(target),
+        None => Some(file),
+    }
+}
+
+/// The image at `base`.
+pub(crate) fn image_at(base: u64) -> Option<&'static SystemImage> {
+    images(None).find(|i| i.base == base)
+}
+
+/// Library, offset and nearest function of an address in a system image, for reports.
+pub fn describe(addr: u64) -> Option<String> {
+    if !is_sys_stub_addr(addr) {
+        return None;
+    }
+    let cat = catalogue();
+    if let Some(slot) = addr.checked_sub(TRAMPOLINE_BASE).filter(|o| *o < layout::LIBC_SLOTS_SIZE) {
+        let name = cat.names.iter().find(|(_, &a)| a == addr & !3).map(|(n, _)| n.as_str());
+        return Some(match name {
+            Some(name) => format!("libc.so+0x{:x} ({name})", layout::LIBC_SLOTS + slot),
+            None => format!("libc.so+0x{:x}", layout::LIBC_SLOTS + slot),
+        });
+    }
+    let image = images(None).find(|i| (i.base..i.base + i.size).contains(&addr))?;
+    let at = addr - image.base;
+    let near = cat
+        .by_address
+        .range(..=addr)
+        .next_back()
+        .filter(|(&a, (i, _))| addr - a < FUNCTION_STRIDE && cat.images[*i].base == image.base);
+    let lib = image.path.rsplit('/').next().unwrap_or(&image.path);
+    Some(match near {
+        Some((a, (_, name))) => format!("{lib}+0x{at:x} ({name}+0x{:x})", addr - a),
+        None => format!("{lib}+0x{at:x}"),
+    })
+}
+
+const BOOT_OAT: &str = "/system/framework/arm64/boot.oat";
+const BOOT_OAT_SIZE: u64 = 0x00cc_a000;
+
+/// What an app process has mapped besides its libraries, and nobody models the content of. Sizes
+/// and order follow ART's maps on a Pixel 8.
+fn unmodelled_regions() -> Vec<SparseRegion> {
+    let rw = Prot::READ | Prot::WRITE;
+    let anon = |start: u64, end: u64, perms: Prot, name: &str| {
+        SparseRegion::unmodelled(start, end, perms, name, 0, false)
+    };
+    let file = |start: u64, end: u64, perms: Prot, name: &str, at: u64, shared: bool| {
+        SparseRegion::unmodelled(start, end, perms, name, at, shared)
+    };
+    let jit = "/memfd:jit-cache (deleted)";
+    let zygote_jit = "/memfd:jit-zygote-cache (deleted)";
+    let non_moving = "[anon:dalvik-non moving space]";
+    let r = Prot::READ;
+    let rx = Prot::READ | Prot::EXEC;
+    vec![
+        anon(0x12c0_0000, 0x32c0_0000, rw, "[anon:dalvik-main space (region space)]"),
+        anon(0x4200_0000, 0x4202_0000, rw, "[anon:dalvik-Pre-zygote-LinearAlloc]"),
+        file(0x4202_0000, 0x4402_0000, r, zygote_jit, 0, true),
+        file(0x4402_0000, 0x4602_0000, rx, zygote_jit, 0x0200_0000, true),
+        anon(0x4602_0000, 0x4616_0000, rw, "[anon:dalvik-Pre-zygote-LinearAlloc]"),
+        anon(0x4620_0000, 0x4820_0000, rw, "[anon:dalvik-LinearAlloc]"),
+        file(0x4836_3000, 0x4a36_3000, r, jit, 0, true),
+        file(0x4a36_3000, 0x4c36_3000, rx, jit, 0x0200_0000, true),
+        anon(0x6ffe_8000, 0x714c_0000, rw, "[anon:dalvik-/system/framework/boot.art]"),
+        file(0x714c_0000, 0x717c_0000, r, BOOT_OAT, 0, false),
+        file(0x717c_0000, 0x7218_a000, rx, BOOT_OAT, 0x0030_0000, false),
+        anon(0x7237_4000, 0x727e_2000, rw, "[anon:dalvik-zygote space]"),
+        anon(0x727e_2000, 0x7281_8000, rw, non_moving),
+        anon(0x7281_8000, 0x7537_5000, Prot::NONE, non_moving),
+        anon(0x7537_5000, 0x7637_4000, rw, non_moving),
+        anon(0xebad_6000, 0xebad_7000, Prot::NONE, "[anon:dalvik-Sentinel fault page]"),
+        anon(layout::VVAR_BASE, layout::VDSO_BASE, r, "[vvar]"),
+    ]
+}
+
+/// Maps the system files into the process, as the linker leaves them, and registers them with the
+/// library functions. A library found in `sysroot_dirs` is left out: the real
+/// one is loaded when needed. Without libc's image the slots keep an unnamed mapping of their own.
 pub fn install_system_stub_elfs<B: CpuBackend + ?Sized>(
     uc: &mut B,
     mem: &mut MemoryManager,
     trampolines: &mut TrampolineTable,
-    vfs: &mut VirtualFs,
+    vfs: &VirtualFs,
     sysroot_dirs: &[PathBuf],
-    errno_addr: u64,
     oat_version: Option<[u8; 4]>,
 ) -> EmuResult<()> {
-    const NO_FUNC_SYMS: &[&str] = &[];
-
-    struct BuildSpec<'a> {
-        soname: &'a str,
-        guest_path: &'a str,
-        symbols: &'a [&'a str],
-        data: Vec<(&'a str, Vec<u8>)>,
-    }
-
-    let mut build_specs: Vec<BuildSpec> = STUB_LIBS
-        .iter()
-        .map(|s| BuildSpec {
-            soname: s.soname,
-            guest_path: s.guest_path,
-            symbols: s.symbols,
-            data: Vec::new(),
-        })
-        .collect();
-
-    // `libart.so` is synthesized only when the active device profile pins a verified OAT version
-    // (see `DeviceProfile::oat_version`); otherwise it is omitted rather than guessed.
-    if let Some(oat) = oat_version {
-        build_specs.push(BuildSpec {
-            soname: "libart.so",
-            guest_path: "/apex/com.android.art/lib64/libart.so",
-            symbols: NO_FUNC_SYMS,
-            data: vec![("_ZN3art9OatHeader11kOatVersionE", oat.to_vec())],
-        });
-    }
-
-    let mut next_base = SYS_STUB_BASE;
-    for spec in &build_specs {
-        // Respect any real sysroot library provided by the caller.
-        if sysroot_dirs.iter().any(|dir| dir.join(spec.soname).is_file()) {
+    debug_assert_eq!(r_debug_address(), layout::LINKER_BASE + LINKER_DATA);
+    for image in images(oat_version) {
+        if sysroot_dirs.iter().any(|dir| dir.join(&image.soname).is_file()) {
             continue;
         }
-        if next_base >= SYS_STUB_LIMIT {
-            break;
-        }
-
-        let mut func_syms: Vec<(&str, u64, StubSymBody)> = Vec::with_capacity(spec.symbols.len());
-        for &sym in spec.symbols {
-            if let Some(builtin) = HleBuiltin::from_symbol(sym) {
-                let slot_addr = trampolines.register(uc, mem, sym, builtin)?;
-                let body = match libc_syscall_nr(sym) {
-                    Some(nr) => StubSymBody::SyscallWrapper(nr),
-                    None => StubSymBody::Dispatcher,
-                };
-                func_syms.push((sym, slot_addr, body));
-            }
-        }
-        let data_syms: Vec<(&str, &[u8])> =
-            spec.data.iter().map(|(n, b)| (*n, b.as_slice())).collect();
-        if func_syms.is_empty() && data_syms.is_empty() {
-            continue;
-        }
-
-        let (elf_bytes, phdr_addr, phnum, symbols_map, svc_slots) =
-            build_stub_elf64(spec.soname, next_base, &func_syms, &data_syms, errno_addr);
-        let image_size = align_up((elf_bytes.len() as u64).max(PAGE_SIZE), PAGE_SIZE);
-
-        mem.map_labeled(
-            uc,
-            next_base,
-            image_size,
-            Prot::READ | Prot::EXEC,
-            spec.guest_path,
-            0,
-        )?;
-        mem.write(uc, next_base, &elf_bytes)?;
-        let _ = uc.flush_cache(next_base, next_base + image_size);
-
-        // Each syscall-wrapper's in-image `svc #0` dispatches to its HLE slot (identical result to
-        // the dispatcher body); `svc #0` anywhere else stays a real Linux syscall.
-        for (svc_addr, slot_idx) in svc_slots {
-            mem.record_stub_svc_slot(svc_addr, slot_idx);
-        }
-
-        vfs.add_overlay_file(spec.guest_path, elf_bytes);
-
-        trampolines.register_loaded_module(DlModuleEntry {
-            name: spec.guest_path.to_string(),
-            base_addr: next_base,
-            image_size,
-            phdr_addr,
-            phnum,
-            symbols: symbols_map,
-        });
-
-        next_base = align_up(next_base + image_size + PAGE_SIZE, SYS_STUB_STRIDE);
+        install_image(uc, mem, trampolines, image)?;
     }
+    for region in unmodelled_regions() {
+        mem.add_sparse(region);
+    }
+    process_image::map_linker_memory(uc, mem)?;
+    process_image::sync_link_map(uc, trampolines)?;
+    trampolines.set_environment(uc, mem, vfs)?;
+    process_image::write_initial_stack(uc, mem, vfs)
+}
+
+/// Maps one image, or maps it again after its content changed.
+pub(crate) fn install_image<B: CpuBackend + ?Sized>(
+    uc: &mut B,
+    mem: &mut MemoryManager,
+    trampolines: &mut TrampolineTable,
+    image: &'static SystemImage,
+) -> EmuResult<()> {
+    for s in &image.segments {
+        let (start, end) = (image.base + s.start, image.base + s.end);
+        let bytes = &image.memory[s.start as usize..s.end as usize];
+        // What the emulator itself works with has memory at once, the rest when it is touched.
+        let writes = s.perms.0 & Prot::WRITE.0 != 0;
+        if matches!(image.soname.as_str(), "libc.so" | "libart.so") || (writes && image.path == LINKER) {
+            mem.map_over(uc, start, end, s.perms, &image.path, s.start)?;
+            mem.write(uc, start, bytes)?;
+        } else {
+            mem.add_sparse(SparseRegion {
+                start,
+                end,
+                perms: s.perms,
+                label: image.path.clone(),
+                file_offset: s.start,
+                shared: false,
+                unmodelled: false,
+                content: Some(bytes),
+            });
+        }
+    }
+    if image.soname == "libc.so" {
+        trampolines.enter_libc(uc, mem)?;
+    } else if image.soname == "libart.so" {
+        enter_libart(uc, mem, image)?;
+    }
+    for &(svc, slot) in &image.svc_slots {
+        mem.record_stub_svc_slot(svc, slot);
+    }
+    trampolines.register_loaded_module(DlModuleEntry {
+        name: image.link_name.clone(),
+        base_addr: image.base,
+        image_size: image.size,
+        phdr_addr: image.phdr(),
+        phnum: image.phnum,
+        symbols: image.symbols.clone(),
+    });
+    trampolines.set_module_identity(
+        image.base,
+        ModuleIdentity {
+            soname: Some(image.soname.clone()),
+            guest_path: Some(image.link_name.clone()),
+            shown_path: image.link_name.clone(),
+            content: image.content,
+        },
+    );
     Ok(())
+}
+
+/// Lets the `JNIEnv` and `JavaVM` objects use the function tables in `libart.so`.
+fn enter_libart<B: CpuBackend + ?Sized>(
+    uc: &mut B,
+    mem: &mut MemoryManager,
+    image: &SystemImage,
+) -> EmuResult<()> {
+    let tables = image.base + image.pointers;
+    for (object, table) in [
+        (layout::JNI_VM_BASE, tables),
+        (layout::JNI_ENV_BASE, tables + JNI_VM_FUNCTIONS * 8),
+    ] {
+        mem.write(uc, object, &[0; PAGE])?;
+        mem.write_u64(uc, object, table)?;
+    }
+    crate::jni::env::write_slots(uc, mem)?;
+    crate::cpu::CpuContext::rewrite_ret_magic(uc, mem)
 }

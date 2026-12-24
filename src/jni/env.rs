@@ -21,12 +21,13 @@ use crate::memory::{read_guest_cstr, read_guest_u64, MemoryManager, PAGE_SIZE};
 use crate::os::DeviceProfile;
 
 /// `JavaVM` 指针与 `JNIInvokeInterface` 虚函数表基址
-pub const JNI_VM_BASE: u64 = 0x1800_0000;
+pub use crate::loader::layout::JNI_VM_BASE;
 /// `JNIEnv` 指针与 `JNINativeInterface` 虚函数表基址
-pub const JNI_ENV_BASE: u64 = 0x1800_1000;
+pub use crate::loader::layout::JNI_ENV_BASE;
 /// JNI 跳板区基址与大小（所有 JNI 函数指针均指向此处 4 字节 `RET` 槽位）
-pub const JNI_TRAMPOLINE_BASE: u64 = 0x1801_0000;
-pub const JNI_TRAMPOLINE_SIZE: u64 = 0x0001_0000;
+pub const JNI_TRAMPOLINE_BASE: u64 =
+    crate::loader::layout::LIBART_BASE + crate::loader::layout::LIBART_JNI_SLOTS;
+pub const JNI_TRAMPOLINE_SIZE: u64 = PAGE_SIZE;
 
 /// `JNIInvokeInterface` 槽位数（标准 8 项）
 const VM_SLOT_COUNT: usize = 8;
@@ -41,6 +42,15 @@ const ARM64_RET_INSN: u32 = 0xD65F_03C0;
 // 线程局部记录最近一次 JNI 回调是否命中已注册 JS Hook 及其唯一 ID（零分配、关闭 trace 时零开销）
 thread_local! {
     static LAST_JNI_HOOK_ID: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Writes the instruction every JNI slot consists of: `RET`, or the trap of other backends.
+pub(crate) fn write_slots<B: CpuBackend + ?Sized>(uc: &mut B, mem: &MemoryManager) -> EmuResult<()> {
+    let insn = if uc.uses_svc_trampolines() { ARM64_SVC_JNI_INSN } else { ARM64_RET_INSN };
+    for slot in (0..VM_SLOT_COUNT).chain(ENV_TRAMPOLINE_SLOT_OFFSET..ENV_TRAMPOLINE_SLOT_OFFSET + ENV_SLOT_COUNT) {
+        mem.write_u32(uc, JNI_TRAMPOLINE_BASE + slot as u64 * 4, insn)?;
+    }
+    Ok(())
 }
 
 /// 由 `JniHandler` 实现（如 `JsJniHandler`）在回调结束时写入命中的 Hook ID（未命中写入 `None`）
@@ -562,13 +572,13 @@ impl JniVm {
             return Ok(());
         }
 
-        // 1. 映射 vtable 页（JavaVM + JNIEnv 共 2 页，只读）
+        // 1. 映射 JavaVM 与 JNIEnv 对象页（共 2 页，与真机一样位于堆中）
         mem.map_labeled(
             uc,
             JNI_VM_BASE,
             PAGE_SIZE * 2,
-            Prot::READ,
-            "[emu:jni_vtables]",
+            Prot::READ | Prot::WRITE,
+            "[anon:scudo:primary]",
             0,
         )?;
 
@@ -582,18 +592,13 @@ impl JniVm {
             0,
         )?;
 
-        let tramp_insn = if uc.uses_svc_trampolines() {
-            ARM64_SVC_JNI_INSN
-        } else {
-            ARM64_RET_INSN
-        };
+        write_slots(uc, mem)?;
 
         // 3. 写入 JavaVM 实例及 JNIInvokeInterface 虚表
         let vm_vtable_addr = JNI_VM_BASE + 0x10;
         mem.write_u64(uc, JNI_VM_BASE, vm_vtable_addr)?;
         for slot in 0..VM_SLOT_COUNT {
             let tramp = JNI_TRAMPOLINE_BASE + (slot as u64) * 4;
-            mem.write_u32(uc, tramp, tramp_insn)?;
             mem.write_u64(uc, vm_vtable_addr + (slot as u64) * 8, tramp)?;
         }
 
@@ -602,7 +607,6 @@ impl JniVm {
         mem.write_u64(uc, JNI_ENV_BASE, env_vtable_addr)?;
         for slot in 0..ENV_SLOT_COUNT {
             let tramp = JNI_TRAMPOLINE_BASE + ((ENV_TRAMPOLINE_SLOT_OFFSET + slot) as u64) * 4;
-            mem.write_u32(uc, tramp, tramp_insn)?;
             mem.write_u64(uc, env_vtable_addr + (slot as u64) * 8, tramp)?;
         }
 
@@ -616,20 +620,7 @@ impl JniVm {
         uc: &mut B,
         mem: &MemoryManager,
     ) -> EmuResult<()> {
-        let tramp_insn = if uc.uses_svc_trampolines() {
-            ARM64_SVC_JNI_INSN
-        } else {
-            ARM64_RET_INSN
-        };
-        for slot in 0..VM_SLOT_COUNT {
-            let tramp = JNI_TRAMPOLINE_BASE + (slot as u64) * 4;
-            mem.write_u32(uc, tramp, tramp_insn)?;
-        }
-        for slot in 0..ENV_SLOT_COUNT {
-            let tramp = JNI_TRAMPOLINE_BASE + ((ENV_TRAMPOLINE_SLOT_OFFSET + slot) as u64) * 4;
-            mem.write_u32(uc, tramp, tramp_insn)?;
-        }
-        Ok(())
+        write_slots(uc, mem)
     }
 
     pub(crate) fn export_tape_state(&self) -> JniTapeState {
@@ -3086,7 +3077,12 @@ fn resolve_builtin_build_object_field(
         ("android/os/Build", "FINGERPRINT") => objects.add_string(&dp.fingerprint),
         ("android/os/Build", "ID") => objects.add_string(&dp.build_id),
         ("android/os/Build", "DISPLAY") => objects.add_string(&dp.build_display),
-        ("android/os/Build", "SERIAL") => objects.add_string(&dp.serial_no),
+        // Only `Build.getSerial()` has the number, for apps with a privileged permission.
+        ("android/os/Build", "SERIAL") => objects.add_string("unknown"),
+        ("android/os/Build", "BOOTLOADER") => objects.add_string(&dp.bootloader),
+        ("android/os/Build", "RADIO") => objects.add_string("unknown"),
+        ("android/os/Build", "HOST") => objects.add_string(&dp.build_host),
+        ("android/os/Build", "USER") => objects.add_string(&dp.build_user),
         ("android/os/Build", "CPU_ABI") => objects.add_string(&dp.abi),
         ("android/os/Build", "CPU_ABI2") => {
             let second = dp
@@ -3097,14 +3093,9 @@ fn resolve_builtin_build_object_field(
                 .unwrap_or("");
             objects.add_string(second)
         }
-        ("android/os/Build", "SOC_MODEL") => objects.add_string(&dp.soc_platform),
-        ("android/os/Build", "SOC_MANUFACTURER") => {
-            let mfr = if dp.soc_platform == "zuma" {
-                "Google"
-            } else {
-                "Qualcomm"
-            };
-            objects.add_string(mfr)
+        ("android/os/Build", "SOC_MODEL" | "SOC_MANUFACTURER") => {
+            let key = format!("ro.soc.{}", field.name.trim_start_matches("SOC_").to_lowercase());
+            objects.add_string(dp.properties.get(&key).map_or("unknown", String::as_str))
         }
         ("android/os/Build", "TYPE") => objects.add_string("user"),
         ("android/os/Build", "TAGS") => objects.add_string("release-keys"),

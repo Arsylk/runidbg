@@ -2,7 +2,10 @@
 pub mod apk;
 pub mod dex;
 pub mod elf;
+pub mod layout;
 pub mod linker;
+pub(crate) mod pthread;
+pub mod process_image;
 pub(crate) mod stock_zlib;
 pub mod sys_stubs;
 pub mod trampoline;
