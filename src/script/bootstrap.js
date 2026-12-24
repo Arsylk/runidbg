@@ -1964,7 +1964,7 @@
   global.Emu = {
     // The contract with programs that drive runidbg through a script of their own, such as dexrs.
     // Raise it when something such a bridge uses is added, removed or behaves differently.
-    bridgeApi: 2,
+    bridgeApi: 3,
     backends() {
       return __native.emuCompiledBackends();
     },
