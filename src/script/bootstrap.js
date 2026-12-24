@@ -487,6 +487,9 @@
         setFreezeLayout(enabled) {
           __native.memSetFreezeLayout(emuId, Boolean(enabled));
         },
+        regions() {
+          return __native.memRegions(emuId);
+        },
         heapLayout(limit = 512) {
           return __native.memHeapLayout(emuId, Number(limit));
         },
@@ -965,7 +968,7 @@
           },
         },
         jni: {
-          envPtr: 0x18001000,
+          envPtr: __native.jniEnvPtr,
           hook(className, methods) {
             if (!methods || typeof methods !== "object") {
               throw new TypeError("jni.hook(className, methods) expects an object of functions");
@@ -1266,6 +1269,9 @@
           },
           exists(guestPath) {
             return Boolean(__native.vfsExists(emuId, String(guestPath)));
+          },
+          stat(guestPath, follow = true) {
+            return __native.vfsStat(emuId, String(guestPath), Boolean(follow));
           },
           listDir(guestPath) {
             return __native.vfsListDir(emuId, String(guestPath)) ?? null;

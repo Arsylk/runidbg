@@ -33,8 +33,9 @@ use crate::jni::types::{
 use crate::loader::dex::{DexClassInfo, DexFieldInfo, DexMethodInfo, DexValue};
 use crate::loader::elf::LoadedModule;
 use crate::loader::linker::LinkerTapeState;
+use crate::os::syscall::MmapFileBacking;
 use crate::loader::trampoline::{
-    AssetDirStream, AssetStream, DirStream, DlModuleEntry, MmapFileBacking, PropInfoEntry,
+    AssetDirStream, AssetStream, DirStream, DlModuleEntry, PropInfoEntry,
     StdioStream, TrampolineTapeState, TRAMPOLINE_SIZE,
 };
 use crate::memory::{BumpAllocator, VmaRegion, PAGE_SIZE};
@@ -44,7 +45,7 @@ use crate::os::vfs::{OpenFile, OpenFileKind, VfsTapeState};
 
 /// 磁带文件魔数与版本号
 pub const TAPE_MAGIC: &[u8; 8] = b"RTAPE001";
-pub const TAPE_VERSION: u32 = 2;
+pub const TAPE_VERSION: u32 = 3;
 const TAPE_FLAG_ZLIB: u32 = 1 << 0;
 
 const CHUNK_BASE_CHECKPOINT: u32 = 1;
@@ -1233,14 +1234,14 @@ fn encode_chunk_payload(out: &mut Vec<u8>, c: &TapeCheckpointChunk) -> EmuResult
         w.u64(a);
         w.u64(b);
     }
-    w.len_u32(c.trampolines.sigactions.len())?;
-    for &(sig, ref act) in &c.trampolines.sigactions {
+    w.len_u32(c.vfs.sigactions.len())?;
+    for &(sig, ref act) in &c.vfs.sigactions {
         w.i32(sig);
         w.raw_fixed(act);
     }
-    w.u64(c.trampolines.sigmask);
-    w.len_u32(c.trampolines.mmap_backings.len())?;
-    for (addr, mb) in &c.trampolines.mmap_backings {
+    w.u64(c.vfs.sigmask);
+    w.len_u32(c.vfs.mmap_backings.len())?;
+    for (addr, mb) in &c.vfs.mmap_backings {
         w.u64(*addr);
         w.str(&mb.path)?;
         w.u64(mb.offset as u64);
@@ -1478,6 +1479,54 @@ fn encode_chunk_payload(out: &mut Vec<u8>, c: &TapeCheckpointChunk) -> EmuResult
         w.u32(0x5843_4C4B);
         w.u8(u8::from(c.vfs.boot_clock_explicit));
         w.u64(c.vfs.real_clock_advance_ns);
+    }
+    // Trailing block "PROC": the rest of the device profile, the process identity, file attributes.
+    {
+        let (d, x) = (&c.vfs.device, &c.vfs.extra);
+        w.u32(TAG_PROC);
+        for text in [&d.bootloader, &d.radio, &d.build_host, &d.build_user, &d.boot_id] {
+            w.str(text)?;
+        }
+        w.u64(d.build_time_ms);
+        w.len_u32(d.properties.len())?;
+        for (k, v) in &d.properties {
+            w.str(k)?;
+            w.str(v)?;
+        }
+        for text in [&x.process_name, &x.native_lib_dir, &x.apk_path] {
+            w.bool(text.is_some());
+            w.str(text.as_deref().unwrap_or(""))?;
+        }
+        w.bool(x.environment.is_some());
+        let environment = x.environment.as_deref().unwrap_or(&[]);
+        w.len_u32(environment.len())?;
+        for entry in environment {
+            w.str(entry)?;
+        }
+        w.u64(x.process_start_ns.unwrap_or(c.vfs.mono_clock_ns));
+        w.u32(x.dumpable);
+        for n in x.io {
+            w.u64(n);
+        }
+        w.len_u32(x.whiteouts.len())?;
+        for path in &x.whiteouts {
+            w.str(path)?;
+        }
+        w.len_u32(x.modes.len())?;
+        for (path, mode) in &x.modes {
+            w.str(path)?;
+            w.u32(*mode);
+        }
+        w.len_u32(x.mtimes.len())?;
+        for (path, ns) in &x.mtimes {
+            w.str(path)?;
+            w.u64(*ns);
+        }
+        w.len_u32(c.vfs.fds.len())?;
+        for (fd, file) in &c.vfs.fds {
+            w.i32(*fd);
+            w.u32(file.flags);
+        }
     }
     // 15. 可选尾部扩展块（魔数 "OACN" = 0x4F41_434E，仅在存在类型化 ObjectArray 类名如 `[[C` 时写入）：
     //     持久化 `ObjectTable::array_class_names`，完全向后兼容旧版 .rtape
@@ -1803,6 +1852,7 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
                 entries,
                 cursor,
                 dirent_buf,
+                path: String::new(),
             },
         ));
     }
@@ -1887,9 +1937,6 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
         next_pthread_tid,
         pending_threads,
         pthread_exit_stack,
-        sigactions,
-        sigmask,
-        mmap_backings,
         stdio_streams,
         dir_streams,
         asset_streams,
@@ -2033,6 +2080,9 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
         auxv_overrides.push((r.u64()?, r.u64()?));
     }
     let mut vfs = VfsTapeState {
+        sigactions,
+        sigmask,
+        mmap_backings,
         package_name: vfs_pkg,
         pid,
         ppid,
@@ -2057,8 +2107,10 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
         net,
         popen_outputs,
         auxv_overrides,
+        extra: Default::default(),
     };
 
+    let mut seen_proc = false;
     let mut host_scratch = None;
     let mut freeze_layout = None;
     let mut seen_scrt = false;
@@ -2168,6 +2220,52 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
                 vfs.boot_clock_explicit = (flags & 1) != 0;
                 vfs.real_clock_advance_ns = r.u64()?;
             }
+            TAG_PROC if !seen_proc => {
+                seen_proc = true;
+                let d = &mut vfs.device;
+                d.bootloader = r.str()?;
+                d.radio = r.str()?;
+                d.build_host = r.str()?;
+                d.build_user = r.str()?;
+                d.boot_id = r.str()?;
+                d.build_time_ms = r.u64()?;
+                for _ in 0..r.read_count(8)?.0 {
+                    let key = r.str()?;
+                    d.properties.insert(key, r.str()?);
+                }
+                let x = &mut vfs.extra;
+                for slot in [&mut x.process_name, &mut x.native_lib_dir, &mut x.apk_path] {
+                    let known = r.bool()?;
+                    let text = r.str()?;
+                    *slot = known.then_some(text);
+                }
+                let known = r.bool()?;
+                let mut environment = Vec::new();
+                for _ in 0..r.read_count(4)?.0 {
+                    environment.push(r.str()?);
+                }
+                x.environment = known.then_some(environment);
+                x.process_start_ns = Some(r.u64()?);
+                x.dumpable = r.u32()?;
+                for n in &mut x.io {
+                    *n = r.u64()?;
+                }
+                for _ in 0..r.read_count(4)?.0 {
+                    x.whiteouts.push(r.str()?);
+                }
+                for _ in 0..r.read_count(8)?.0 {
+                    x.modes.push((r.str()?, r.u32()?));
+                }
+                for _ in 0..r.read_count(12)?.0 {
+                    x.mtimes.push((r.str()?, r.u64()?));
+                }
+                for _ in 0..r.read_count(8)?.0 {
+                    let (fd, flags) = (r.i32()?, r.u32()?);
+                    if let Some((_, file)) = vfs.fds.iter_mut().find(|(n, _)| *n == fd) {
+                        file.flags = flags;
+                    }
+                }
+            }
             0x4F41_434E if !seen_oacn => {
                 seen_oacn = true;
                 let (cnt, cap) = r.read_count(12)?;
@@ -2185,6 +2283,9 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
     }
 
     let mut jni = jni;
+    if seen_proc {
+        jni.device_profile = vfs.device.clone();
+    }
     if seen_oacn {
         jni.objects.array_class_names = oacn_entries;
     }
@@ -2211,6 +2312,9 @@ fn decode_chunk_payload(r: &mut BinReader<'_>, is_delta: bool) -> EmuResult<Tape
         uncompressed_bytes: 0,
     })
 }
+
+/// `"PROC"`.
+const TAG_PROC: u32 = 0x5052_4F43;
 
 fn encode_device_profile(w: &mut BinWriter<'_>, d: &DeviceProfile) -> EmuResult<()> {
     w.str(&d.brand)?;
@@ -2282,6 +2386,8 @@ fn decode_device_profile(r: &mut BinReader<'_>) -> EmuResult<DeviceProfile> {
         carrier_mcc_mnc: r.str()?,
         serial_no: r.str()?,
         android_id: r.str()?,
+        // The trailing block "PROC" has the rest.
+        ..DeviceProfile::default()
     })
 }
 
@@ -2908,6 +3014,16 @@ fn encode_open_file(w: &mut BinWriter<'_>, f: &OpenFile) -> EmuResult<()> {
             }
             w.u64(*cursor as u64);
         }
+        OpenFileKind::Zero => w.u8(5),
+        OpenFileKind::Mem { cursor } => {
+            w.u8(6);
+            w.u64(*cursor);
+        }
+        OpenFileKind::Opaque { size, cursor } => {
+            w.u8(7);
+            w.u64(*size);
+            w.u64(*cursor);
+        }
     }
     Ok(())
 }
@@ -2935,9 +3051,12 @@ fn decode_open_file(r: &mut BinReader<'_>) -> EmuResult<OpenFile> {
             let cursor = r.usize_from_u64()?;
             OpenFileKind::Directory { entries, cursor }
         }
+        5 => OpenFileKind::Zero,
+        6 => OpenFileKind::Mem { cursor: r.u64()? },
+        7 => OpenFileKind::Opaque { size: r.u64()?, cursor: r.u64()? },
         other => return Err(EmuError::Backend(format!("未知的 OpenFileKind tag: {other}"))),
     };
-    Ok(OpenFile { path, kind })
+    Ok(OpenFile { path, kind, flags: 2 })
 }
 
 fn encode_net_state(w: &mut BinWriter<'_>, n: &NetTapeState) -> EmuResult<()> {

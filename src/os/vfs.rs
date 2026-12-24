@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use crate::crash::BreadcrumbRing;
 use crate::diag::EnvDiag;
 use crate::memory::MemoryManager;
-use crate::os::device::DeviceProfile;
+use crate::os::device::{DeviceProfile, ProcessIdentity};
 use crate::os::net::NetManager;
 
 /// 标准 Linux 负错误码
@@ -37,6 +37,12 @@ pub(crate) enum OpenFileKind {
         entries: Vec<(String, u8)>,
         cursor: usize,
     },
+    /// `/dev/zero` and `/dev/full`.
+    Zero,
+    /// `/proc/<pid>/mem`: the cursor is a guest address.
+    Mem { cursor: u64 },
+    /// A system file whose bytes are not modelled: reading it fails.
+    Opaque { size: u64, cursor: u64 },
 }
 
 /// VFS 打开文件描述符表与虚拟时钟状态的轻量快照（供 `EmuSnapshot` 同步回滚）
@@ -51,12 +57,33 @@ pub(crate) struct VfsFdSnapshot {
     real_clock_advance_ns: u64,
     boot_clock_explicit: bool,
     use_real_clock: bool,
+    process: super::process::ProcessState,
+    process_start_ns: u64,
+    dumpable: u32,
+    io: [u64; 4],
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct OpenFile {
     pub path: String,
     pub kind: OpenFileKind,
+    /// The flags of `open`.
+    pub flags: u32,
+}
+
+/// Identity of the process and attributes of its files, in the trailing block `"PROC"` of a tape.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct VfsTapeExtra {
+    pub process_name: Option<String>,
+    pub native_lib_dir: Option<String>,
+    pub apk_path: Option<String>,
+    pub environment: Option<Vec<String>>,
+    pub process_start_ns: Option<u64>,
+    pub dumpable: u32,
+    pub io: [u64; 4],
+    pub whiteouts: Vec<String>,
+    pub modes: Vec<(String, u32)>,
+    pub mtimes: Vec<(String, u64)>,
 }
 
 /// `VirtualFs` 可序列化状态（供 `.rtape` 磁带持久化）
@@ -92,6 +119,12 @@ pub(crate) struct VfsTapeState {
     pub net: crate::os::net::NetTapeState,
     pub popen_outputs: Vec<(String, Vec<u8>)>,
     pub auxv_overrides: Vec<(u64, u64)>,
+    pub extra: VfsTapeExtra,
+    /// `struct sigaction` of the kernel, by signal number.
+    pub sigactions: Vec<(i32, [u8; 32])>,
+    pub sigmask: u64,
+    /// Shared file mappings, by address.
+    pub mmap_backings: Vec<(u64, super::syscall::MmapFileBacking)>,
 }
 
 /// Overlay 虚拟文件系统与进程/设备属性上下文
@@ -111,18 +144,34 @@ pub struct VirtualFs {
     pub properties: HashMap<String, String>,
     /// 当前设备参数画像（与系统属性、`/proc/*`、`uname` 保持同步）
     device: DeviceProfile,
+    /// Name of the process when it differs from the package name (`android:process`).
+    process_name: Option<String>,
+    /// `ApplicationInfo.nativeLibraryDir` and `sourceDir` of the app, when the host set them.
+    native_lib_dir: Option<String>,
+    apk_path: Option<String>,
+    environment: Option<Vec<String>>,
+    /// When the process started, on the scale of `mono_clock_ns`.
+    process_start_ns: u64,
     /// 只读宿主机目录挂载点：(虚拟前缀, 宿主机路径)
-    sysroot_mounts: Vec<(String, PathBuf)>,
+    pub(crate) sysroot_mounts: Vec<(String, PathBuf)>,
     /// 可读写统一根挂载目录（如与 dexrs-vm 共享的 0700 tmpfs rootfs）
     rw_root: Option<PathBuf>,
     /// 负项白名单（whiteouts）：命中时隐藏内置/sysroot 路径直到被重新创建
-    whiteouts: HashSet<String>,
+    pub(crate) whiteouts: HashSet<String>,
     /// 内存 Overlay 文件表：虚拟绝对路径 -> 字节内容
-    overlay_files: HashMap<String, Vec<u8>>,
+    pub(crate) overlay_files: HashMap<String, Vec<u8>>,
     /// 虚拟目录集合
-    overlay_dirs: HashSet<String>,
+    pub(crate) overlay_dirs: HashSet<String>,
+    /// Permission bits set by `open`, `mkdir` or `chmod`, and modification times, by path.
+    pub(crate) modes: HashMap<String, u32>,
+    pub(crate) mtimes: HashMap<String, u64>,
+    /// `PR_GET_DUMPABLE`. Zygote's `setresuid` clears it; `/proc/<pid>` belongs to root until the app
+    /// sets it to 1.
+    pub dumpable: u32,
+    /// `rchar`, `wchar`, `syscr` and `syscw` of `/proc/<pid>/io`.
+    io: [u64; 4],
     /// 进程 FD 表
-    fds: BTreeMap<i32, OpenFile>,
+    pub(crate) fds: BTreeMap<i32, OpenFile>,
     next_fd: i32,
     /// OS 熵源确定性伪随机数状态（专供 `/dev/urandom`、`getrandom`、`arc4random*`，不受 `srand`/`rand` 干扰）
     rng_state: u64,
@@ -153,14 +202,11 @@ pub struct VirtualFs {
     /// 可选 `getauxval(type)` 覆写表（如 `AT_HWCAP=16`, `AT_HWCAP2=26`）
     auxv_overrides: HashMap<u64, u64>,
     /// 可选二期时间旅行确定性事件总线（关闭时为 `None`，零开销）
-    tt_bus: Option<std::sync::Arc<crate::timetravel::EventLogBus>>,
+    pub(crate) tt_bus: Option<std::sync::Arc<crate::timetravel::EventLogBus>>,
     /// 二期时间旅行离线回放专用只读宿主机文件映射（与 `overlay_files` 隔离，保持只读语义）
-    replay_host_files: HashMap<String, Vec<u8>>,
-    /// `/proc/<pid>/status` 信号掩码镜像（SigBlk/SigIgn/SigCgt），由 `sigaction`/`signal`/`sigprocmask`
-    /// HLE 处理器以及快照/磁带恢复时从 `TrampolineTable` 同步而来（派生状态，不单独持久化）。
-    sig_blocked: u64,
-    sig_ignored: u64,
-    sig_caught: u64,
+    pub(crate) replay_host_files: HashMap<String, Vec<u8>>,
+    /// Thread names, limits, affinity and signal state.
+    pub process: super::process::ProcessState,
 }
 
 impl Default for VirtualFs {
@@ -176,25 +222,11 @@ impl VirtualFs {
         let properties = device.to_properties();
 
         let mut overlay_dirs = HashSet::new();
-        for dir in [
-            "/",
-            "/data",
-            "/data/user",
-            "/data/user/0",
-            "/data/data",
-            "/tmp",
-            "/proc",
-            "/proc/self",
-            "/dev",
-            "/system",
-        ] {
-            overlay_dirs.insert(dir.to_string());
-        }
         overlay_dirs.insert(format!("/data/user/0/{pkg}"));
         overlay_dirs.insert(format!("/data/user/0/{pkg}/files"));
         overlay_dirs.insert(format!("/data/user/0/{pkg}/cache"));
-        overlay_dirs.insert(format!("/data/data/{pkg}"));
-        overlay_dirs.insert(format!("/data/data/{pkg}/files"));
+        overlay_dirs.insert(format!("/data/user/0/{pkg}/code_cache"));
+        overlay_dirs.insert(format!("/data/user_de/0/{pkg}"));
 
         let mut fds = BTreeMap::new();
         fds.insert(
@@ -205,6 +237,7 @@ impl VirtualFs {
                     data: Vec::new(),
                     cursor: 0,
                 },
+                flags: 2,
             },
         );
         fds.insert(
@@ -212,6 +245,7 @@ impl VirtualFs {
             OpenFile {
                 path: "/dev/stdout".into(),
                 kind: OpenFileKind::StdStream { is_stderr: false },
+                flags: 2,
             },
         );
         fds.insert(
@@ -219,6 +253,7 @@ impl VirtualFs {
             OpenFile {
                 path: "/dev/stderr".into(),
                 kind: OpenFileKind::StdStream { is_stderr: true },
+                flags: 2,
             },
         );
 
@@ -230,11 +265,20 @@ impl VirtualFs {
             tid: 10420,
             properties,
             device,
+            process_name: None,
+            native_lib_dir: None,
+            apk_path: None,
+            environment: None,
+            process_start_ns: 1_700_000_000_000_000_000,
             sysroot_mounts: Vec::new(),
             rw_root: None,
             whiteouts: HashSet::new(),
             overlay_files: HashMap::new(),
             overlay_dirs,
+            modes: HashMap::new(),
+            mtimes: HashMap::new(),
+            dumpable: 0,
+            io: [0; 4],
             fds,
             next_fd: 3,
             rng_state: 0x2026_1119_CAFE_BABE,
@@ -253,19 +297,8 @@ impl VirtualFs {
             auxv_overrides: HashMap::new(),
             tt_bus: None,
             replay_host_files: HashMap::new(),
-            sig_blocked: 0,
-            sig_ignored: 0,
-            sig_caught: 0,
+            process: Default::default(),
         }
-    }
-
-    /// 更新 `/proc/<pid>/status` 的信号掩码镜像（SigBlk/SigIgn/SigCgt）。
-    /// 由 `sigaction`/`signal`/`sigprocmask` HLE 处理器及快照/磁带恢复后从 `TrampolineTable` 推导调用，
-    /// 确保访客安装信号处理器后再读取 `/proc/self/status` 时 `SigCgt`/`SigIgn`/`SigBlk` 与之一致。
-    pub fn set_signal_summary(&mut self, blocked: u64, ignored: u64, caught: u64) {
-        self.sig_blocked = blocked;
-        self.sig_ignored = ignored;
-        self.sig_caught = caught;
     }
 
     /// 注册 `popen(cmd, ...)` 的自定义命令输出（用于按需模拟 shell 命令返回）
@@ -289,20 +322,8 @@ impl VirtualFs {
     /// The auxiliary vector of the process, as `getauxval`, the initial stack and
     /// `/proc/self/auxv` show it: `(type, value)` without the closing `AT_NULL`.
     pub fn auxv(&self) -> Vec<(u64, u64)> {
-        let cpu = self.device.cpu_spec();
-        let id = u64::from(self.uid);
-        let mut out = vec![
-            (16, cpu.hwcap),
-            (6, crate::memory::PAGE_SIZE),
-            (17, 100),
-            (8, 0),
-            (11, id),
-            (12, id),
-            (13, id),
-            (14, id),
-            (23, 0),
-            (26, cpu.hwcap2),
-        ];
+        let cpu = self.cpu_spec();
+        let mut out = crate::loader::process_image::auxv(cpu.hwcap, cpu.hwcap2, &self.initial_stack());
         for (&kind, &value) in &self.auxv_overrides {
             match out.iter_mut().find(|(k, _)| *k == kind) {
                 Some(entry) => entry.1 = value,
@@ -334,7 +355,7 @@ impl VirtualFs {
     }
 
     #[inline]
-    fn is_tt_replaying(&self) -> bool {
+    pub(crate) fn is_tt_replaying(&self) -> bool {
         self.tt_bus.as_ref().is_some_and(|b| b.is_replaying())
     }
 
@@ -365,6 +386,10 @@ impl VirtualFs {
             real_clock_advance_ns: self.real_clock_advance_ns,
             boot_clock_explicit: self.boot_clock_explicit,
             use_real_clock: self.use_real_clock,
+            process: self.process.clone(),
+            process_start_ns: self.process_start_ns,
+            dumpable: self.dumpable,
+            io: self.io,
         }
     }
 
@@ -379,6 +404,10 @@ impl VirtualFs {
         self.real_clock_advance_ns = snap.real_clock_advance_ns;
         self.boot_clock_explicit = snap.boot_clock_explicit;
         self.use_real_clock = snap.use_real_clock;
+        self.process = snap.process.clone();
+        self.process_start_ns = snap.process_start_ns;
+        self.dumpable = snap.dumpable;
+        self.io = snap.io;
     }
 
     pub(crate) fn export_tape_state(&self) -> VfsTapeState {
@@ -423,6 +452,21 @@ impl VirtualFs {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             auxv_overrides: self.auxv_overrides.iter().map(|(&k, &v)| (k, v)).collect(),
+            extra: VfsTapeExtra {
+                process_name: self.process_name.clone(),
+                native_lib_dir: self.native_lib_dir.clone(),
+                apk_path: self.apk_path.clone(),
+                environment: self.environment.clone(),
+                process_start_ns: Some(self.process_start_ns),
+                dumpable: self.dumpable,
+                io: self.io,
+                whiteouts: self.whiteouts.iter().cloned().collect(),
+                modes: self.modes.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+                mtimes: self.mtimes.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+            },
+            sigactions: self.process.sigactions.iter().map(|(&k, v)| (k, v.to_bytes())).collect(),
+            sigmask: self.process.sigmask,
+            mmap_backings: self.process.mmap_backings.iter().map(|(&a, b)| (a, b.clone())).collect(),
         }
     }
 
@@ -452,8 +496,19 @@ impl VirtualFs {
                 }
             }
         }
-        self.overlay_files = state.overlay_files.into_iter().collect();
-        self.overlay_dirs = state.overlay_dirs.into_iter().collect();
+        let own_key = |path: String| if Self::is_nameless(&path) { path } else { self.normalize_path(&path) };
+        self.overlay_files = state.overlay_files.into_iter().map(|(k, v)| (own_key(k), v)).collect();
+        let own_key = |path: String| self.normalize_path(&path);
+        self.overlay_dirs = state.overlay_dirs.into_iter().map(own_key).collect();
+        self.whiteouts = state.extra.whiteouts.into_iter().collect();
+        self.modes = state.extra.modes.into_iter().collect();
+        self.mtimes = state.extra.mtimes.into_iter().collect();
+        self.process_name = state.extra.process_name;
+        self.native_lib_dir = state.extra.native_lib_dir;
+        self.apk_path = state.extra.apk_path;
+        self.environment = state.extra.environment;
+        self.dumpable = state.extra.dumpable;
+        self.io = state.extra.io;
         self.fds = state.fds.into_iter().collect();
         self.next_fd = state.next_fd.max(3);
         self.rng_state = state.rng_state;
@@ -484,9 +539,16 @@ impl VirtualFs {
                 .boot_clock_ns
                 .unwrap_or_else(|| state.mono_clock_ns.saturating_sub(3600 * 1_000_000_000));
         }
+        self.process_start_ns = state.extra.process_start_ns.unwrap_or(self.mono_clock_ns);
         self.net.restore_tape_state(state.net);
         self.popen_outputs = state.popen_outputs.into_iter().collect();
         self.auxv_overrides = state.auxv_overrides.into_iter().collect();
+        self.process = super::process::ProcessState::from_tape(
+            self.process.backend,
+            &state.sigactions,
+            state.sigmask,
+            state.mmap_backings,
+        );
     }
 
     pub fn breadcrumbs(&self) -> &BreadcrumbRing {
@@ -500,10 +562,108 @@ impl VirtualFs {
 
     /// 应用新的设备参数画像，并同步更新系统属性表
     pub fn apply_device_profile(&mut self, profile: DeviceProfile) {
-        for (k, v) in profile.to_properties() {
-            self.properties.insert(k, v);
+        let new = profile.to_properties();
+        // Properties only the previous device has; those the user set stay.
+        for (k, v) in self.device.to_properties() {
+            if !new.contains_key(&k) && self.properties.get(&k) == Some(&v) {
+                self.properties.remove(&k);
+            }
         }
+        self.properties.extend(new);
         self.device = profile;
+    }
+
+    /// Takes over the ids, paths and clocks of the emulated process.
+    pub fn apply_process_identity(&mut self, id: &ProcessIdentity) {
+        if let Some(pid) = id.pid {
+            if self.tid == self.pid {
+                self.tid = pid;
+            }
+            self.pid = pid;
+        }
+        self.ppid = id.ppid.unwrap_or(self.ppid);
+        self.uid = id.uid.unwrap_or(self.uid);
+        for (value, slot) in [
+            (&id.process_name, &mut self.process_name),
+            (&id.native_lib_dir, &mut self.native_lib_dir),
+            (&id.apk_path, &mut self.apk_path),
+        ] {
+            if value.is_some() {
+                *slot = value.clone();
+            }
+        }
+        if id.environment.is_some() {
+            self.environment = id.environment.clone();
+        }
+        // The installer made these directories.
+        for path in [self.native_lib_dir.clone().map(|d| d + "/"), self.apk_path.clone()] {
+            if let Some(path) = path {
+                self.ensure_parent_dirs(&path);
+            }
+        }
+        if let Some(ms) = id.time_ms {
+            let wall = i128::from(ms) * 1_000_000 - i128::from(self.realtime_offset_ns);
+            let up = self.uptime_nanos();
+            self.set_clock_nanos(wall.clamp(0, i128::from(u64::MAX)) as u64);
+            self.boot_clock_ns = self.mono_clock_ns.saturating_sub(up);
+        }
+        if let Some(ms) = id.uptime_ms {
+            let now = self.clock_nanos();
+            self.set_boot_clock_nanos(now.saturating_sub(ms.saturating_mul(1_000_000)));
+        }
+        if id.time_ms.is_some() || id.uptime_ms.is_some() {
+            self.process_start_ns = self.clock_nanos();
+        }
+    }
+
+    /// Name of the process: `argv[0]`, the package name unless `android:process` says otherwise.
+    pub fn process_name(&self) -> &str {
+        self.process_name.as_deref().unwrap_or(&self.package_name)
+    }
+
+    /// Directory of the app's native libraries, when the host set it.
+    pub fn native_lib_dir(&self) -> Option<&str> {
+        self.native_lib_dir.as_deref()
+    }
+
+    /// Path of the app's `base.apk`, when the host set it.
+    pub fn apk_path(&self) -> Option<&str> {
+        self.apk_path.as_deref()
+    }
+
+    /// The environment of the process, `NAME=value`.
+    pub fn environment(&self) -> Vec<String> {
+        match &self.environment {
+            Some(env) => env.clone(),
+            None => crate::loader::process_image::initial_env().iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// The part of the environment that was there when the process started. `TMPDIR` is not:
+    /// `ActivityThread` sets it later.
+    pub fn initial_environment(&self) -> Vec<String> {
+        let mut env = self.environment();
+        env.retain(|e| !e.starts_with("TMPDIR="));
+        crate::loader::process_image::fitting_environment(env)
+    }
+
+    /// Where the kernel put arguments, environment and auxiliary vector.
+    pub fn initial_stack(&self) -> crate::loader::process_image::InitialStack {
+        crate::loader::process_image::initial_stack(&self.initial_environment())
+    }
+
+    /// Time since boot at which the process started, in nanoseconds.
+    pub fn process_start_uptime_nanos(&self) -> u64 {
+        self.process_start_ns.saturating_sub(self.boot_clock_ns)
+    }
+
+    /// Re-anchors the start of the process after the clocks were set.
+    fn clamp_process_start(&mut self) {
+        let now = self.clock_nanos();
+        if self.boot_clock_explicit && (self.boot_clock_ns..=now).contains(&self.process_start_ns) {
+            return;
+        }
+        self.process_start_ns = now;
     }
 
     fn host_now_ns(&self) -> u64 {
@@ -544,6 +704,7 @@ impl VirtualFs {
             if !self.boot_clock_explicit || self.boot_clock_ns > self.mono_clock_ns {
                 self.boot_clock_ns = now_ns.saturating_sub(3600 * 1_000_000_000);
             }
+            self.clamp_process_start();
         }
     }
 
@@ -565,6 +726,7 @@ impl VirtualFs {
         if !self.boot_clock_explicit || self.boot_clock_ns > self.mono_clock_ns {
             self.boot_clock_ns = self.mono_clock_ns.saturating_sub(3600 * 1_000_000_000);
         }
+        self.clamp_process_start();
     }
 
     /// 按 `(secs, nanos)` 精确设置虚拟时钟基准（`nanos >= 1e9` 自动向秒进位，不丢弃进位秒）
@@ -589,6 +751,7 @@ impl VirtualFs {
     pub fn set_boot_clock_nanos(&mut self, boot_ns: u64) {
         self.boot_clock_ns = boot_ns;
         self.boot_clock_explicit = true;
+        self.clamp_process_start();
     }
 
     /// 设置 `CLOCK_REALTIME` 相对单调时钟的有符号纳秒偏移（默认 0）
@@ -642,7 +805,8 @@ impl VirtualFs {
         let mono_ns = self.current_clock_ns();
         let realtime_ns = self.apply_realtime_offset(mono_ns);
         let uptime_ns = mono_ns.saturating_sub(self.boot_clock_ns).max(1);
-        (mono_ns, realtime_ns, uptime_ns)
+        // `System.nanoTime()` is CLOCK_MONOTONIC.
+        (uptime_ns, realtime_ns, uptime_ns)
     }
 
     /// 返回相对虚拟开机时刻的运行纳秒数（只读查询）
@@ -691,23 +855,26 @@ impl VirtualFs {
         }
     }
 
-    /// 按 Linux `clockid_t` 读取当前纳秒时间：
-    /// - `0` (`CLOCK_REALTIME`) / `5` (`CLOCK_REALTIME_COARSE`) / `8` (`CLOCK_REALTIME_ALARM`) / `11` (`CLOCK_TAI`)
-    /// - `1` (`CLOCK_MONOTONIC`) / `4` (`CLOCK_MONOTONIC_RAW`) / `6` (`CLOCK_MONOTONIC_COARSE`)
-    /// - `7` (`CLOCK_BOOTTIME`) / `9` (`CLOCK_BOOTTIME_ALARM`) / `2` (`CLOCK_PROCESS_CPUTIME_ID`) / `3` (`CLOCK_THREAD_CPUTIME_ID`)：返回相对开机时刻的纳秒时间
+    /// Reads a Linux `clockid_t` in nanoseconds:
+    /// - `0` REALTIME, `5` REALTIME_COARSE, `8` REALTIME_ALARM, `11` TAI: Unix time;
+    /// - `1` MONOTONIC, `4` MONOTONIC_RAW, `6` MONOTONIC_COARSE, `7` BOOTTIME, `9` BOOTTIME_ALARM:
+    ///   time since boot (the device never slept);
+    /// - `2` PROCESS_CPUTIME_ID, `3` THREAD_CPUTIME_ID: time since the process started.
     pub fn current_clock_ns_for_id(&mut self, clk_id: i32) -> Result<u64, i64> {
-        match clk_id {
-            0 | 5 | 8 | 11 => {
-                let base = self.current_clock_ns();
-                Ok(self.apply_realtime_offset(base))
-            }
-            1 | 4 | 6 => Ok(self.current_clock_ns()),
-            2 | 3 | 7 | 9 => {
-                let now = self.current_clock_ns();
-                Ok(now.saturating_sub(self.boot_clock_ns))
-            }
-            _ => Err(EINVAL),
+        if !matches!(clk_id, 0..=9 | 11) {
+            return Err(EINVAL);
         }
+        let now = self.current_clock_ns();
+        Ok(match clk_id {
+            0 | 5 | 8 | 11 => self.apply_realtime_offset(now),
+            2 | 3 => now.saturating_sub(self.process_start_ns),
+            _ => now.saturating_sub(self.boot_clock_ns),
+        })
+    }
+
+    /// CPU time the process has used, in nanoseconds: it runs all the time since its start.
+    pub fn process_cpu_nanos(&self) -> u64 {
+        self.clock_nanos().saturating_sub(self.process_start_ns)
     }
 
     /// 校验 `clock_nanosleep` 的 `clk_id` 合法性（与 Linux `clockid_to_kclock` 顺序一致，先于读取 `req`）
@@ -731,8 +898,8 @@ impl VirtualFs {
             let base = i128::from(self.clock_nanos());
             let cur_i128: i128 = match clk_id {
                 0 | 8 | 11 => base + i128::from(self.realtime_offset_ns),
-                1 => base,
-                2 | 7 | 9 => base - i128::from(self.boot_clock_ns),
+                2 => base - i128::from(self.process_start_ns),
+                1 | 7 | 9 => base - i128::from(self.boot_clock_ns),
                 _ => return Err(EINVAL),
             };
             let diff = i128::from(req_ns) - cur_i128;
@@ -834,7 +1001,7 @@ impl VirtualFs {
         self.whiteouts.insert(path);
     }
 
-    fn is_whiteout(&self, norm_path: &str) -> bool {
+    pub(crate) fn is_whiteout(&self, norm_path: &str) -> bool {
         if self.whiteouts.is_empty() {
             return false;
         }
@@ -854,8 +1021,22 @@ impl VirtualFs {
         false
     }
 
-    /// 将规范化虚拟路径严格限定映射到 `rw_root` 下的宿主机路径（拒绝 `..`、NUL 与符号链接逃逸）
-    fn resolve_rw_host(&self, norm_path: &str) -> Option<PathBuf> {
+    /// Host path of a normalized guest path below `rw_root`. The shared storage lies in `sdcard`
+    /// there. `None` for `..`, NUL, symbolic links on the way, and content without a name.
+    pub(crate) fn resolve_rw_host(&self, norm_path: &str) -> Option<PathBuf> {
+        if Self::is_nameless(norm_path) {
+            return None;
+        }
+        match norm_path.strip_prefix("/storage/emulated/0") {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+                self.rw_host_literal(&format!("/sdcard{rest}"))
+            }
+            _ if norm_path == "/sdcard" => None,
+            _ => self.rw_host_literal(norm_path),
+        }
+    }
+
+    pub(crate) fn rw_host_literal(&self, norm_path: &str) -> Option<PathBuf> {
         if self.is_tt_replaying() {
             return None;
         }
@@ -912,7 +1093,7 @@ impl VirtualFs {
     }
 
     /// 记录路径的所有父目录到虚拟目录集合
-    fn ensure_parent_dirs(&mut self, path: &str) {
+    pub(crate) fn ensure_parent_dirs(&mut self, path: &str) {
         let mut cur = path;
         while let Some(pos) = cur.rfind('/') {
             if pos == 0 {
@@ -972,11 +1153,15 @@ impl VirtualFs {
 
     /// 读取 Android 系统属性（未命中时自动记入缺环境诊断器）
     pub fn get_property(&self, key: &str) -> Option<&str> {
-        let res = self.properties.get(key).map(String::as_str);
-        if res.is_none() {
-            self.diag.record_missing_property(key);
+        match self.properties.get(key) {
+            // Known not to exist for an app.
+            Some(v) if v.is_empty() => None,
+            Some(v) => Some(v),
+            None => {
+                self.diag.record_missing_property(key);
+                None
+            }
         }
-        res
     }
 
     /// 重置 libc `rand()`/`random()` 用户态 PRNG 种子（与 `/dev/urandom`/`getrandom` 完全隔离）
@@ -1001,6 +1186,17 @@ impl VirtualFs {
             *byte = (x & 0xFF) as u8;
         }
         u32::from_le_bytes(b) & 0x7FFF_FFFF
+    }
+
+    /// The next 16 bytes of [`Self::fill_random`], without taking them.
+    pub(crate) fn peek_random(&self) -> [u8; 16] {
+        let mut x = self.rng_state;
+        std::array::from_fn(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x & 0xff) as u8
+        })
     }
 
     /// 生成确定性 OS 熵源随机字节（专供 `/dev/urandom`、`getrandom`、`arc4random*`，不受 `srand`/`rand` 影响）
@@ -1046,7 +1242,7 @@ impl VirtualFs {
     }
 
     /// 严格按路径组件边界剥离只读挂载前缀（要求绝对路径、禁止 `..` 组件、避免 `/system` 误匹配 `/system2`）
-    fn strip_mount_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    pub(crate) fn strip_mount_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
         if !path.starts_with('/') {
             return None;
         }
@@ -1065,61 +1261,75 @@ impl VirtualFs {
         Some(rel)
     }
 
-    /// 规范化 `/proc/<pid>` 与 `/proc/<pid>/...` 为 `/proc/self...` 并清理斜杠（非空相对路径统一锚定至 `/` 防 `..` 逃逸）
+    /// The internal form of a path: no `.`, `..` or double slashes, the process directory as
+    /// `/proc/self`, the app's data as `/data/user/0/<package>` and the shared storage as
+    /// `/storage/emulated/0`. Works on the text alone; [`Self::resolve`] walks the file system.
     pub(crate) fn normalize_path(&self, raw: &str) -> String {
         if raw.is_empty() {
             return String::new();
         }
+        let cleaned = self.proc_key(raw);
+        for (link, target) in [
+            ("/sdcard", "/storage/emulated/0"),
+            ("/storage/self/primary", "/storage/emulated/0"),
+            ("/mnt/sdcard", "/storage/emulated/0"),
+            ("/etc", "/system/etc"),
+        ] {
+            if let Some(rest) = cleaned.strip_prefix(link) {
+                if rest.is_empty() || rest.starts_with('/') {
+                    return format!("{target}{rest}");
+                }
+            }
+        }
+        // `/data/user/0` is a bind mount of `/data/data`.
+        match cleaned.strip_prefix("/data/data/") {
+            Some(rest) if super::procfs::is_below(rest, &self.package_name) => {
+                format!("/data/user/0/{rest}")
+            }
+            _ => cleaned,
+        }
+    }
+
+    /// [`Self::normalize_path`] without following links: only the process directory gets one name.
+    pub(crate) fn proc_key(&self, raw: &str) -> String {
         let cleaned = if raw.starts_with('/') {
             Self::clean_path(raw)
         } else {
             Self::clean_path(&format!("/{raw}"))
         };
-        let pid_exact = format!("/proc/{}", self.pid);
-        if cleaned == pid_exact {
-            return "/proc/self".to_string();
-        }
-        let pid_prefix = format!("{pid_exact}/");
-        let cleaned = match cleaned.strip_prefix(&pid_prefix) {
-            Some(rest) => format!("/proc/self/{rest}"),
-            None => cleaned,
+        let own = format!("/proc/{}", self.pid);
+        let cleaned = match cleaned.strip_prefix(&own) {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("/proc/self{rest}"),
+            _ => cleaned,
         };
-        // Threads share the process fd table: `/proc/self/task/<own tid>/fd[/...]` is
-        // `/proc/self/fd[/...]` (anti-tamper code walks the per-thread view).
-        for id in [self.pid, self.tid] {
-            let task_fd = format!("/proc/self/task/{id}/fd");
-            if cleaned == task_fd {
-                return "/proc/self/fd".to_string();
-            }
-            if let Some(rest) = cleaned.strip_prefix(&format!("{task_fd}/")) {
-                return format!("/proc/self/fd/{rest}");
-            }
-        }
-        // Android `/data/data/<pkg>` 规范化映射到 `/data/user/0/<pkg>`（与 dexrs-vm 保持完全一致）
-        let legacy_prefix = format!("/data/data/{}", self.package_name);
-        if cleaned == legacy_prefix {
-            return format!("/data/user/0/{}", self.package_name);
-        }
-        if let Some(rest) = cleaned.strip_prefix(&legacy_prefix) {
-            if rest.starts_with('/') {
-                return format!("/data/user/0/{}{rest}", self.package_name);
+        // Threads share the descriptor table.
+        if let Some((tid, rest)) = cleaned
+            .strip_prefix("/proc/self/task/")
+            .and_then(|rest| rest.split_once('/'))
+        {
+            let in_table = ["fd", "fdinfo"].iter().any(|d| super::procfs::is_below(rest, d));
+            if in_table && tid.parse().is_ok_and(|t| self.thread_ids().contains(&t)) {
+                return format!("/proc/self/{rest}");
             }
         }
         cleaned
     }
 
-    /// 将 `*at(dirfd, path, ...)` 相对路径结合 `dirfd` 规范化为绝对路径（`AT_FDCWD = -100`）
+    /// The absolute path that `*at(dirfd, path)` means.
     pub fn resolve_at_path(&self, dirfd: i32, raw_path: &str) -> Result<String, i64> {
+        self.join_at(dirfd, raw_path)
+    }
+
+    pub(crate) fn join_at(&self, dirfd: i32, raw_path: &str) -> Result<String, i64> {
+        const AT_FDCWD: i32 = -100;
         if raw_path.is_empty() {
             return Err(ENOENT);
         }
         if raw_path.starts_with('/') {
-            return Ok(self.normalize_path(raw_path));
+            return Ok(raw_path.to_string());
         }
-        const AT_FDCWD: i32 = -100;
         if dirfd == AT_FDCWD {
-            let abs = format!("/{raw_path}");
-            return Ok(self.normalize_path(&abs));
+            return Ok(format!("/{raw_path}"));
         }
         if self.net.contains_fd(dirfd) {
             return Err(ENOTDIR);
@@ -1128,18 +1338,18 @@ impl VirtualFs {
         if !matches!(base.kind, OpenFileKind::Directory { .. }) {
             return Err(ENOTDIR);
         }
-        let joined = if base.path == "/" {
-            format!("/{raw_path}")
-        } else {
-            format!("{}/{raw_path}", base.path.trim_end_matches('/'))
-        };
-        Ok(self.normalize_path(&joined))
+        Ok(format!("{}/{raw_path}", base.path.trim_end_matches('/')))
+    }
+
+    /// `rchar`, `wchar`, `syscr` and `syscw` so far.
+    pub fn io_counters(&self) -> [u64; 4] {
+        self.io
     }
 
     /// 返回符合 Linux `TASK_COMM_LEN=16`（最多 15 字节）的线程名（Android 按包名尾 15 字节截断）
-    fn task_comm(&self) -> &str {
+    pub(crate) fn task_comm(&self) -> &str {
         const MAX_COMM: usize = 15;
-        let s = self.package_name.as_str();
+        let s = self.process_name();
         if s.len() <= MAX_COMM {
             return s;
         }
@@ -1155,443 +1365,183 @@ impl VirtualFs {
         self.render_proc_status(mem, self.pid)
     }
 
-    /// 从 `device.kernel_release`（如 `6.1.75-android14-11-...`）解析 `(major, minor)` 内核版本号，
-    /// 用于按内核版本裁剪 `/proc/<pid>/status` 字段集（与 `uname`/`/proc/version` 保持一致）。
-    fn kernel_version_tuple(&self) -> (u32, u32) {
-        let rel = self.device.kernel_release.as_str();
-        let mut it = rel.split(|c: char| !c.is_ascii_digit());
-        let major = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-        let minor = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
-        (major, minor)
-    }
-
-    /// 合成设备级真实的 `/proc/<pid>/status` / `/proc/<pid>/task/<tid>/status` 内容。
-    ///
-    /// 字段顺序与集合精确复刻目标内核 `fs/proc/array.c:proc_pid_status`（及 `task_mem`/`task_sig`/
-    /// `task_cap`/`task_seccomp`/`cpuset_task_status_allowed`），并按 `kernel_version_tuple()` 裁剪
-    /// 随版本引入的字段（`Seccomp_filters` >= 5.9，`SpeculationIndirectBranch` >= 5.15）。
-    /// 取值来自模拟器现有状态（pid/uid、FD 表、线程表、信号表、VMA 布局、设备画像），常量均附公开来源。
-    fn render_proc_status(&self, mem: &MemoryManager, reported_pid: u32) -> String {
+    /// `/proc/<pid>/status` of thread `tid`, as `proc_pid_status` of `fs/proc/array.c` prints it for the
+    /// kernel version of the device. GKI kernels have no PID namespaces, so there are no `NS*` lines.
+    pub(crate) fn render_proc_status(&self, mem: &MemoryManager, tid: u32) -> String {
         use std::fmt::Write as _;
-        let (kmaj, kmin) = self.kernel_version_tuple();
-        let kver = kmaj * 1000 + kmin;
+        let kernel = self.device.kernel();
         let uid = self.uid;
-        let gid = self.uid; // Android 应用进程主 GID 数值与 UID 相同（u0_aNNN -> uid==gid）
-        // 线程数与 `/proc/self/task` 目录项数严格一致（主线程 + 可选第二线程）。
-        let threads = 1 + u32::from(self.tid != self.pid);
-
-        // FDSize：fdtable 容量（2 的幂，最小 NR_OPEN_DEFAULT=64；见 Linux fs/file.h、fs/file.c alloc_fdtable）。
-        let highest_fd = self
-            .fds
-            .keys()
-            .copied()
-            .chain(self.net.active_fds())
-            .max()
-            .unwrap_or(0)
-            .max(self.next_fd - 1);
-        let fdsize = ((highest_fd.max(0) as u32 + 1).next_power_of_two()).max(64);
-
-        // Groups：按 AOSP AID 常量从应用 UID 推导的每应用补充组（cache gid、shared gid）。
-        // 权限相关组（AID_INET=3003、AID_EVERYBODY=9997 等）依赖清单权限，不可凭空推导，故省略。
-        // 见 aosp platform_system_core libcutils android_filesystem_config.h。
-        const AID_APP_START: u32 = 10000;
-        const AID_APP_END: u32 = 19999;
-        const AID_CACHE_GID_START: u32 = 20000;
-        const AID_SHARED_GID_START: u32 = 50000;
-        let mut groups = String::new();
-        if (AID_APP_START..=AID_APP_END).contains(&uid) {
-            let off = uid - AID_APP_START;
-            let _ = write!(groups, "{} {}", AID_CACHE_GID_START + off, AID_SHARED_GID_START + off);
-        }
-
-        // --- task_mem：Vm*/Rss* 从真实 VMA 布局派生（单位 kB，右对齐宽 8，见 task_mmu.c SEQ_PUT_DEC） ---
-        let (mut total_vm, mut rss_anon, mut rss_file, mut exec_vm, mut stack_vm, mut data_vm) =
-            (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
-        let mut first_exe_bytes = 0u64; // 最低地址的文件支持可执行区间 -> 近似 VmExe（主镜像 text）
-        for r in mem.regions() {
-            let size = r.end.saturating_sub(r.start);
-            let is_none = r.perms.0 == 0;
-            let is_exec = (r.perms.0 & unicorn_engine::unicorn_const::Prot::EXEC.0) != 0;
-            let is_write = (r.perms.0 & unicorn_engine::unicorn_const::Prot::WRITE.0) != 0;
-            let label = r.internal_label();
-            let is_stack = label == "[stack]" || label.starts_with("[stack:");
-            total_vm += size;
-            if !is_none {
-                if r.is_file_backed() {
-                    rss_file += size;
-                    if is_exec && first_exe_bytes == 0 {
-                        first_exe_bytes = size;
-                    }
-                } else {
-                    rss_anon += size;
-                }
-                if is_exec {
-                    exec_vm += size;
-                }
-                if is_stack {
-                    stack_vm += size;
-                } else if is_write {
-                    data_vm += size;
-                }
-            }
-        }
-        let rss_total = rss_anon + rss_file; // rss_shmem 恒为 0（不建模共享内存）
+        let vm = super::procfs::vm_stats(mem);
         let kb = |b: u64| b >> 10;
-        // VmExe/VmLib 结构性拆分（内核 text = 主镜像代码，lib = exec_vm - text）；模拟器无内核 mm 统计，
-        // 以最低地址文件支持可执行区间近似 text，其余可执行页归入 lib；二者之和恒等于 exec_vm。
-        let vmexe = kb(first_exe_bytes.min(exec_vm));
-        let vmlib = kb(exec_vm.saturating_sub(first_exe_bytes));
-        // VmPTE：页表字节估算（PTE/PMD/PUD 各级，4kB/级），内核 VmPTE = mm_pgtables_bytes>>10。
-        let pages = total_vm / crate::memory::PAGE_SIZE;
-        let pte_pages = pages.div_ceil(512);
-        let pmd_pages = pte_pages.div_ceil(512);
-        let vmpte = (pte_pages + pmd_pages + 1) * 4;
+        let rss = kb(vm.rss_anon + vm.rss_file);
+        // Page tables: a page per 2 MB in use, and the levels above.
+        let tables = (vm.rss_anon + vm.rss_file).div_ceil(2 << 20) + 3;
+        // The table of descriptors grows in powers of two.
+        let highest = self.fds.keys().copied().chain(self.net.active_fds()).max().unwrap_or(0);
+        let fd_size = (highest.max(self.next_fd - 1).max(0) as u32 + 1).next_power_of_two().max(64);
+        let groups: String = self.groups().iter().map(|g| format!("{g} ")).collect();
+        let (blocked, ignored, caught) = self.process.signal_masks();
+        let cores = self.cpu_spec().cores.len() as u32;
+        let affinity = self.affinity(tid);
+        let sleeps = self.process_cpu_nanos() / 4_000_000;
 
-        // SigQ 上限 = RLIMIT_SIGPENDING 默认值 = max_threads（kernel/fork.c set_max_threads：
-        // totalram_pages / (8 * THREAD_SIZE/PAGE_SIZE)，arm64 16kB 栈 / 4kB 页 -> /32）。
-        let sigq_limit = (self.device.ram_total_kb * 1024 / crate::memory::PAGE_SIZE) / 32;
-
-        // Cpus_allowed：按设备 CPU 核数的在线掩码（%*pb，见 fs/proc/array.c task_cpus_allowed）。
-        let cores = self.device.cpu_cores.clamp(1, 64);
-        let (cpus_mask, cpus_list) = Self::format_cpu_mask(cores);
-
-        let comm = self.task_comm().to_string();
         let mut s = String::new();
-        let _ = write!(s, "Name:\t{comm}\n");
-        let _ = write!(s, "Umask:\t0077\n");
-        let _ = write!(s, "State:\tR (running)\n");
-        let _ = write!(s, "Tgid:\t{}\n", self.pid);
-        let _ = write!(s, "Ngid:\t0\n");
-        let _ = write!(s, "Pid:\t{reported_pid}\n");
-        let _ = write!(s, "PPid:\t{}\n", self.ppid);
-        let _ = write!(s, "TracerPid:\t0\n");
-        let _ = write!(s, "Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n");
-        let _ = write!(s, "Gid:\t{gid}\t{gid}\t{gid}\t{gid}\n");
-        let _ = write!(s, "FDSize:\t{fdsize}\n");
-        // 内核始终输出 Groups 行，并带一个尾随空格。
-        let _ = write!(s, "Groups:\t{groups} \n");
-        // CONFIG_PID_NS 在 Android 上启用，命名空间层级 0 时各 NS* 行为单值；进程组/会话 id 未单独建模，取 pid。
-        let _ = write!(s, "NStgid:\t{}\n", self.pid);
-        let _ = write!(s, "NSpid:\t{reported_pid}\n");
-        let _ = write!(s, "NSpgid:\t{}\n", self.pid);
-        let _ = write!(s, "NSsid:\t{}\n", self.pid);
-        // --- mm 存在时的 task_mem + task_core_dumping + task_thp_status ---
-        let _ = write!(s, "VmPeak:\t{:>8} kB\n", kb(total_vm));
-        let _ = write!(s, "VmSize:\t{:>8} kB\n", kb(total_vm));
-        let _ = write!(s, "VmLck:\t{:>8} kB\n", 0);
-        let _ = write!(s, "VmPin:\t{:>8} kB\n", 0);
-        let _ = write!(s, "VmHWM:\t{:>8} kB\n", kb(rss_total));
-        let _ = write!(s, "VmRSS:\t{:>8} kB\n", kb(rss_total));
-        let _ = write!(s, "RssAnon:\t{:>8} kB\n", kb(rss_anon));
-        let _ = write!(s, "RssFile:\t{:>8} kB\n", kb(rss_file));
-        let _ = write!(s, "RssShmem:\t{:>8} kB\n", 0);
-        let _ = write!(s, "VmData:\t{:>8} kB\n", kb(data_vm));
-        let _ = write!(s, "VmStk:\t{:>8} kB\n", kb(stack_vm));
-        let _ = write!(s, "VmExe:\t{vmexe:>8} kB\n");
-        let _ = write!(s, "VmLib:\t{vmlib:>8} kB\n");
-        let _ = write!(s, "VmPTE:\t{vmpte:>8} kB\n");
-        let _ = write!(s, "VmSwap:\t{:>8} kB\n", 0);
-        let _ = write!(s, "CoreDumping:\t0\n");
-        let _ = write!(s, "THP_enabled:\t1\n");
-        // --- task_sig ---
-        let _ = write!(s, "Threads:\t{threads}\n");
-        let _ = write!(s, "SigQ:\t0/{sigq_limit}\n");
-        let _ = write!(s, "SigPnd:\t{:016x}\n", 0);
-        let _ = write!(s, "ShdPnd:\t{:016x}\n", 0);
-        let _ = write!(s, "SigBlk:\t{:016x}\n", self.sig_blocked);
-        let _ = write!(s, "SigIgn:\t{:016x}\n", self.sig_ignored);
-        let _ = write!(s, "SigCgt:\t{:016x}\n", self.sig_caught);
-        // --- task_cap：Android 普通应用进程全部 capability 掩码为 0 ---
-        //     (aosp Zygote.cpp：DropCapabilitiesBoundingSet 丢弃全部 bounding；SetCapabilities(0,0,0)) ---
-        let _ = write!(s, "CapInh:\t{:016x}\n", 0);
-        let _ = write!(s, "CapPrm:\t{:016x}\n", 0);
-        let _ = write!(s, "CapEff:\t{:016x}\n", 0);
-        let _ = write!(s, "CapBnd:\t{:016x}\n", 0);
-        let _ = write!(s, "CapAmb:\t{:016x}\n", 0);
-        // --- task_seccomp ---
-        // An app process running a seccomp-bpf filter (Seccomp:2 = SECCOMP_MODE_FILTER) must have
-        // no_new_privs set: the kernel refuses PR_SET_SECCOMP/seccomp(2) filter installs without it
-        // unless the caller has CAP_SYS_ADMIN, and Zygote drops bounding caps before SetUpSeccompFilter.
-        // So NoNewPrivs:1 is the only value consistent with Seccomp:2 on a real Android app.
-        let _ = write!(s, "NoNewPrivs:\t1\n");
-        let _ = write!(s, "Seccomp:\t2\n");
-        if kver >= 5009 {
-            // Zygote SetUpSeccompFilter 安装单个应用 seccomp-bpf 过滤器。
-            let _ = write!(s, "Seccomp_filters:\t1\n");
+        let state = if tid == self.tid { "R (running)" } else { "S (sleeping)" };
+        let _ = write!(
+            s,
+            "Name:\t{}\nUmask:\t{:04o}\nState:\t{state}\nTgid:\t{}\nNgid:\t0\nPid:\t{tid}\nPPid:\t{}\n\
+             TracerPid:\t0\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{uid}\t{uid}\t{uid}\t{uid}\n\
+             FDSize:\t{fd_size}\nGroups:\t{groups}\n",
+            self.thread_comm(tid),
+            self.process.umask,
+            self.pid,
+            self.ppid,
+        );
+        for (name, value) in [
+            ("VmPeak", kb(vm.total)),
+            ("VmSize", kb(vm.total)),
+            ("VmLck", 0),
+            ("VmPin", 0),
+            ("VmHWM", rss),
+            ("VmRSS", rss),
+            ("RssAnon", kb(vm.rss_anon)),
+            ("RssFile", rss - kb(vm.rss_anon)),
+            ("RssShmem", 0),
+            ("VmData", kb(vm.data)),
+            ("VmStk", kb(vm.stack)),
+            ("VmExe", kb(vm.text)),
+            ("VmLib", kb(vm.exec - vm.text)),
+            ("VmPTE", tables * 4),
+            ("VmSwap", 0),
+        ] {
+            let _ = writeln!(s, "{name}:\t{value:>8} kB");
         }
-        // arm64：应用线程从不设置该 prctl，现代核心 Spectre-v4 动态缓解 -> PR_SPEC_PRCTL|PR_SPEC_ENABLE。
-        let _ = write!(s, "Speculation_Store_Bypass:\tthread vulnerable\n");
-        if kver >= 5015 {
-            // arm64 arch_prctl_spec_ctrl_get(PR_SPEC_INDIRECT_BRANCH) -> -ENODEV -> "unknown"。
-            let _ = write!(s, "SpeculationIndirectBranch:\tunknown\n");
+        let _ = write!(
+            s,
+            "CoreDumping:\t0\n{}Threads:\t{}\nSigQ:\t0/{}\n",
+            if kernel >= (5, 0) { "THP_enabled:\t1\n" } else { "" },
+            self.thread_ids().len(),
+            self.rlimit(11).map_or(0, |(soft, _)| soft),
+        );
+        // Zygote drops every capability.
+        for (name, mask) in [
+            ("SigPnd", 0),
+            ("ShdPnd", 0),
+            ("SigBlk", blocked),
+            ("SigIgn", ignored),
+            ("SigCgt", caught),
+            ("CapInh", 0),
+            ("CapPrm", 0),
+            ("CapEff", 0),
+            ("CapBnd", 0),
+            ("CapAmb", 0),
+        ] {
+            let _ = writeln!(s, "{name}:\t{mask:016x}");
         }
-        // --- task_cpus_allowed + cpuset_task_status_allowed ---
-        let _ = write!(s, "Cpus_allowed:\t{cpus_mask}\n");
-        let _ = write!(s, "Cpus_allowed_list:\t{cpus_list}\n");
-        // 单 NUMA 节点：mems_allowed 仅置位 node 0。
-        let _ = write!(s, "Mems_allowed:\t1\n");
-        let _ = write!(s, "Mems_allowed_list:\t0\n");
-        // --- task_context_switch_counts：模拟器不建模上下文切换计数，取 0（无运行时切换状态可派生） ---
-        let _ = write!(s, "voluntary_ctxt_switches:\t0\n");
-        let _ = write!(s, "nonvoluntary_ctxt_switches:\t0\n");
+        // Zygote installs its filter with CAP_SYS_ADMIN, so it needs no no_new_privs.
+        let _ = write!(s, "NoNewPrivs:\t{}\nSeccomp:\t2\n", u32::from(self.process.no_new_privs));
+        if kernel >= (5, 9) {
+            s.push_str("Seccomp_filters:\t1\n");
+        }
+        s.push_str("Speculation_Store_Bypass:\tthread vulnerable\n");
+        if kernel >= (5, 15) {
+            s.push_str("SpeculationIndirectBranch:\tunknown\n");
+        }
+        let _ = write!(
+            s,
+            "Cpus_allowed:\t{}\nCpus_allowed_list:\t{}\nMems_allowed:\t1\nMems_allowed_list:\t0\n\
+             voluntary_ctxt_switches:\t{}\nnonvoluntary_ctxt_switches:\t{}\n",
+            Self::format_cpu_mask(cores, affinity),
+            Self::format_cpu_list(affinity),
+            4 * sleeps / 5 + 1,
+            sleeps / 5,
+        );
         s
     }
 
-    /// 按在线 CPU 核数格式化内核 `%*pb` / `%*pbl`（Cpus_allowed / Cpus_allowed_list）。
-    /// `%*pb` 按 32 位分组从高到低逗号拼接，最高分组宽度为该分组位数的十六进制半字节数。
-    fn format_cpu_mask(cores: u32) -> (String, String) {
-        use std::fmt::Write as _;
-        let cores = cores.clamp(1, 64);
-        let list = if cores == 1 {
-            "0".to_string()
-        } else {
-            format!("0-{}", cores - 1)
-        };
-        let mask = if cores >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << cores) - 1
-        };
-        let mut hex = String::new();
+    /// `%*pb` of the first `cores` bits.
+    fn format_cpu_mask(cores: u32, mask: u64) -> String {
         if cores <= 32 {
-            let width = (cores as usize).div_ceil(4);
-            let _ = write!(hex, "{:0width$x}", mask & 0xffff_ffff, width = width);
-        } else {
-            let hi_bits = cores - 32;
-            let hi_width = (hi_bits as usize).div_ceil(4);
-            let _ = write!(
-                hex,
-                "{:0width$x},{:08x}",
-                (mask >> 32) & 0xffff_ffff,
-                mask & 0xffff_ffff,
-                width = hi_width
-            );
+            return format!("{:0width$x}", mask as u32, width = (cores as usize).div_ceil(4));
         }
-        (hex, list)
+        let width = (cores as usize - 32).div_ceil(4);
+        format!("{:0width$x},{:08x}", mask >> 32, mask as u32)
     }
 
-    /// 打开虚拟文件并返回 FD（只读模式便捷封装）
-    pub fn open(&mut self, raw_path: &str, mem: &MemoryManager) -> i64 {
-        self.open_with_flags(raw_path, 0, mem)
-    }
-
-    /// 按 Linux `flags` 打开或创建虚拟文件并返回 FD（失败返回负 Linux errno）
-    pub fn open_with_flags(&mut self, raw_path: &str, flags: u32, mem: &MemoryManager) -> i64 {
-        let path = self.normalize_path(raw_path);
-        if self.is_whiteout(&path) && (flags & O_CREAT) == 0 {
-            return ENOENT;
-        }
-
-        // 1. 设备文件
-        if path == "/dev/urandom" || path == "/dev/random" {
-            return self.alloc_fd(path, OpenFileKind::Urandom);
-        }
-        if path == "/dev/null"
-            || path == "/dev/ashmem"
-            || path.starts_with("/dev/log/")
-        {
-            return self.alloc_fd(
-                path,
-                OpenFileKind::Buffer {
-                    data: Vec::new(),
-                    cursor: 0,
-                },
-            );
-        }
-
-        // 2. 动态合成 `/proc/self/*`
-        if let Some(fd_str) = path.strip_prefix("/proc/self/fd/") {
-            if let Ok(src_fd) = fd_str.parse::<i32>() {
-                if let Some(cloned) = self.fds.get(&src_fd).cloned() {
-                    let mut kind = cloned.kind;
-                    match &mut kind {
-                        OpenFileKind::Buffer { cursor, .. }
-                        | OpenFileKind::Overlay { cursor }
-                        | OpenFileKind::Directory { cursor, .. } => *cursor = 0,
-                        _ => {}
-                    }
-                    return self.alloc_fd(cloned.path, kind);
-                }
+    /// `%*pbl`: runs of set bits.
+    fn format_cpu_list(mask: u64) -> String {
+        let mut runs: Vec<String> = Vec::new();
+        let mut bit = 0;
+        while bit < 64 {
+            if mask >> bit & 1 == 0 {
+                bit += 1;
+                continue;
             }
-            return ENOENT;
-        }
-        if path == "/proc/self/maps" {
-            let maps = mem.format_proc_maps().into_bytes();
-            return self.alloc_fd(path, OpenFileKind::Buffer { data: maps, cursor: 0 });
-        }
-        if path == "/proc/self/status"
-            || path == format!("/proc/self/task/{}/status", self.pid)
-            || path == format!("/proc/self/task/{}/status", self.tid)
-        {
-            let is_tid_path =
-                self.tid != self.pid && path == format!("/proc/self/task/{}/status", self.tid);
-            let reported_pid = if is_tid_path { self.tid } else { self.pid };
-            let status = self.render_proc_status(mem, reported_pid).into_bytes();
-            return self.alloc_fd(
-                path,
-                OpenFileKind::Buffer {
-                    data: status,
-                    cursor: 0,
-                },
-            );
-        }
-        if path == "/proc/self/comm"
-            || path == format!("/proc/self/task/{}/comm", self.pid)
-            || path == format!("/proc/self/task/{}/comm", self.tid)
-        {
-            let comm = format!("{}\n", self.task_comm()).into_bytes();
-            return self.alloc_fd(
-                path,
-                OpenFileKind::Buffer {
-                    data: comm,
-                    cursor: 0,
-                },
-            );
-        }
-        if path == "/proc/self/cmdline" {
-            let mut cmdline = self.package_name.as_bytes().to_vec();
-            cmdline.push(0);
-            return self.alloc_fd(
-                path,
-                OpenFileKind::Buffer {
-                    data: cmdline,
-                    cursor: 0,
-                },
-            );
-        }
-        if path == "/proc/cpuinfo" {
-            let data = self.device.render_proc_cpuinfo().into_bytes();
-            return self.alloc_fd(path, OpenFileKind::Buffer { data, cursor: 0 });
-        }
-        if path == "/proc/meminfo" {
-            let data = self.device.render_proc_meminfo().into_bytes();
-            return self.alloc_fd(path, OpenFileKind::Buffer { data, cursor: 0 });
-        }
-        if path == "/proc/version" {
-            let data = self.device.render_proc_version().into_bytes();
-            return self.alloc_fd(path, OpenFileKind::Buffer { data, cursor: 0 });
-        }
-        if path == "/sys/devices/system/cpu/online" || path == "/sys/devices/system/cpu/possible" {
-            let data = self.device.render_cpu_online().into_bytes();
-            return self.alloc_fd(path, OpenFileKind::Buffer { data, cursor: 0 });
-        }
-        // 2b. 虚拟网卡与 `/proc/net/*`、`/sys/class/net/*` 合成文件
-        if path == "/proc/net/route" {
-            let data = self.net.config.nic.to_proc_net_route().into_bytes();
-            return self.alloc_fd(path, OpenFileKind::Buffer { data, cursor: 0 });
-        }
-        if path == "/proc/net/if_inet6" {
-            let data = self.net.config.nic.to_proc_net_if_inet6().into_bytes();
-            return self.alloc_fd(path, OpenFileKind::Buffer { data, cursor: 0 });
-        }
-        if path == "/proc/net/arp" {
-            let data = self.net.config.nic.to_proc_net_arp().into_bytes();
-            return self.alloc_fd(path, OpenFileKind::Buffer { data, cursor: 0 });
-        }
-        if path == "/sys/class/net/lo/address" {
-            return self.alloc_fd(
-                path,
-                OpenFileKind::Buffer {
-                    data: b"00:00:00:00:00:00\n".to_vec(),
-                    cursor: 0,
-                },
-            );
-        }
-        if path == format!("/sys/class/net/{}/address", self.net.config.nic.name)
-            || path == "/sys/class/net/wlan0/address"
-        {
-            let data = format!("{}\n", self.net.config.nic.mac_string()).into_bytes();
-            return self.alloc_fd(path, OpenFileKind::Buffer { data, cursor: 0 });
-        }
-        if path == format!("/sys/class/net/{}/operstate", self.net.config.nic.name)
-            || path == "/sys/class/net/wlan0/operstate"
-        {
-            return self.alloc_fd(
-                path,
-                OpenFileKind::Buffer {
-                    data: b"up\n".to_vec(),
-                    cursor: 0,
-                },
-            );
-        }
-
-        // 3. 共享 `rw_root` 文件（优先于内存 Overlay 与只读 Sysroot）
-        if let Some(hp) = self.resolve_rw_host(&path) {
-            if let Ok(meta) = fs::symlink_metadata(&hp) {
-                if meta.is_file() {
-                    self.whiteouts.remove(&path);
-                    if flags & O_TRUNC != 0 {
-                        let _ = fs::write(&hp, &[]);
-                    }
-                    return self.alloc_fd(path, OpenFileKind::Overlay { cursor: 0 });
-                }
+            let first = bit;
+            while bit < 64 && mask >> bit & 1 == 1 {
+                bit += 1;
             }
+            runs.push(if bit - first == 1 { first.to_string() } else { format!("{first}-{}", bit - 1) });
         }
-
-        // 3b. 内存 Overlay 文件（支持 O_TRUNC 与直接读写共享）
-        if let Some(buf) = self.overlay_files.get_mut(&path) {
-            if flags & O_TRUNC != 0 {
-                buf.clear();
-            }
-            return self.alloc_fd(path, OpenFileKind::Overlay { cursor: 0 });
-        }
-
-        // 4. 只读 Sysroot 宿主机映射（离线时间旅行回放时只查 replay_host_files，保持只读 Buffer 语义且不触盘）
-        if self.is_tt_replaying() {
-            if let Some(data) = self.replay_host_files.get(&path) {
-                return self.alloc_fd(
-                    path,
-                    OpenFileKind::Buffer {
-                        data: data.clone(),
-                        cursor: 0,
-                    },
-                );
-            }
-        } else {
-            for (prefix, host_root) in &self.sysroot_mounts {
-                if let Some(rel) = Self::strip_mount_prefix(&path, prefix) {
-                    let host_path = host_root.join(rel);
-                    if let Ok(data) = fs::read(&host_path) {
-                        if let Some(bus) = &self.tt_bus {
-                            bus.record_host_file(&path, &data);
-                        }
-                        return self.alloc_fd(path, OpenFileKind::Buffer { data, cursor: 0 });
-                    }
-                }
-            }
-        }
-
-        // 5. 若带 O_CREAT，则在共享 `rw_root` 或内存 Overlay 中创建新文件
-        if flags & O_CREAT != 0 {
-            self.whiteouts.remove(&path);
-            self.ensure_parent_dirs(&path);
-            if let Some(hp) = self.resolve_rw_host(&path) {
-                if let Some(parent) = hp.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                let _ = fs::OpenOptions::new().create(true).write(true).open(&hp);
-                return self.alloc_fd(path, OpenFileKind::Overlay { cursor: 0 });
-            }
-            self.overlay_files.insert(path.clone(), Vec::new());
-            return self.alloc_fd(path, OpenFileKind::Overlay { cursor: 0 });
-        }
-
-        // 6. 若目标为已知目录，返回目录 FD（支持 openat(..., O_DIRECTORY) + getdents64）
-        if let Some(entries) = self.list_dir(&path) {
-            return self.alloc_fd(path, OpenFileKind::Directory { entries, cursor: 0 });
-        }
-
-        self.diag.record_missing_file(&path);
-        self.breadcrumbs.push(format!("[VFS ENOENT] open({path})"));
-        tracing::debug!(target: "runidbg::syscall", path = %path, "open 返回 ENOENT");
-        ENOENT
+        runs.join(",")
     }
 
     fn alloc_fd(&mut self, path: String, kind: OpenFileKind) -> i64 {
+        self.alloc_fd_with(path, kind, 2)
+    }
+
+    pub(crate) fn alloc_fd_with(&mut self, path: String, kind: OpenFileKind, flags: u32) -> i64 {
         let fd = self.next_fd;
         self.next_fd += 1;
-        self.fds.insert(fd, OpenFile { path, kind });
+        self.fds.insert(fd, OpenFile { path, kind, flags });
         fd as i64
+    }
+
+    /// The flags a descriptor was opened with.
+    pub fn fd_flags(&self, fd: i32) -> Option<u32> {
+        self.fds.get(&fd).map(|f| f.flags)
+    }
+
+    /// Position of a descriptor on `/proc/<pid>/mem`.
+    pub fn mem_cursor(&self, fd: i32) -> Option<u64> {
+        match self.fds.get(&fd)?.kind {
+            OpenFileKind::Mem { cursor } => Some(cursor),
+            _ => None,
+        }
+    }
+
+    pub fn advance_mem_cursor(&mut self, fd: i32, by: u64) {
+        if let Some(OpenFile { kind: OpenFileKind::Mem { cursor }, .. }) = self.fds.get_mut(&fd) {
+            *cursor = cursor.wrapping_add(by);
+        }
+    }
+
+    /// Whether a descriptor may be read (`false`) or written (`true`).
+    pub(crate) fn check_access_mode(&self, fd: i32, write: bool) -> Result<(), i64> {
+        let flags = self.fds.get(&fd).ok_or(EBADF)?.flags;
+        let refused = if write { flags & 3 == 0 } else { flags & 3 == 1 };
+        // O_PATH allows neither.
+        if refused || flags & super::files::O_PATH != 0 {
+            return Err(EBADF);
+        }
+        Ok(())
+    }
+
+    /// Cuts or extends a file of the app.
+    pub(crate) fn set_len(&mut self, key: &str, len: u64) {
+        match self.resolve_rw_host(key) {
+            Some(hp) => {
+                if let Ok(f) = fs::OpenOptions::new().write(true).open(hp) {
+                    let _ = f.set_len(len);
+                }
+            }
+            None => {
+                if let Some(data) = self.overlay_files.get_mut(key) {
+                    data.resize(len as usize, 0);
+                }
+            }
+        }
+        self.touch(key);
     }
 
     /// 从 FD 读取最多 `count` 字节（支持普通文件、Socket、Pipe、EventFD）
@@ -1599,6 +1549,14 @@ impl VirtualFs {
         if self.net.contains_fd(fd) {
             return self.net.recv(fd, count).map(|(data, _)| data);
         }
+        self.check_access_mode(fd, false)?;
+        self.io[2] += 1;
+        let data = self.read_open(fd, count)?;
+        self.io[0] += data.len() as u64;
+        Ok(data)
+    }
+
+    fn read_open(&mut self, fd: i32, count: usize) -> Result<Vec<u8>, i64> {
         let is_urandom = matches!(
             self.fds.get(&fd).map(|f| &f.kind),
             Some(OpenFileKind::Urandom)
@@ -1613,6 +1571,7 @@ impl VirtualFs {
             Some(OpenFile {
                 path,
                 kind: OpenFileKind::Overlay { cursor },
+                ..
             }) => Some((path.clone(), *cursor)),
             _ => None,
         };
@@ -1651,7 +1610,14 @@ impl VirtualFs {
             }
             OpenFileKind::Overlay { .. } | OpenFileKind::Urandom => unreachable!(),
             OpenFileKind::StdStream { .. } => Ok(Vec::new()),
-            OpenFileKind::Directory { .. } => Err(EINVAL),
+            OpenFileKind::Zero => Ok(vec![0; count]),
+            OpenFileKind::Directory { .. } => Err(super::files::EISDIR),
+            OpenFileKind::Mem { .. } => Err(super::procfs::EIO),
+            OpenFileKind::Opaque { .. } => {
+                let path = file.path.clone();
+                self.report_unmodelled(&path);
+                Err(super::procfs::EIO)
+            }
         }
     }
 
@@ -1660,15 +1626,29 @@ impl VirtualFs {
         if self.net.contains_fd(fd) {
             return self.net.send(fd, bytes, None);
         }
+        if let Err(e) = self.check_access_mode(fd, true) {
+            return e;
+        }
+        self.io[3] += 1;
+        let written = self.write_open(fd, bytes);
+        self.io[1] += written.max(0) as u64;
+        written
+    }
+
+    fn write_open(&mut self, fd: i32, bytes: &[u8]) -> i64 {
+        if self.fd_flags(fd).is_some_and(|f| f & super::files::O_APPEND != 0) {
+            self.lseek(fd, 0, 2);
+        }
         let overlay_info = match self.fds.get(&fd) {
             Some(OpenFile {
                 path,
                 kind: OpenFileKind::Overlay { cursor },
+                ..
             }) => Some((path.clone(), *cursor)),
             _ => None,
         };
         if let Some((path, cursor)) = overlay_info {
-            self.whiteouts.remove(&path);
+            self.touch(&path);
             let end = cursor + bytes.len();
             if let Some(hp) = self.resolve_rw_host(&path) {
                 if Self::rw_write_at_file(&hp, cursor, bytes).is_err() {
@@ -1704,6 +1684,13 @@ impl VirtualFs {
                 }
                 bytes.len() as i64
             }
+            // A thread is renamed by writing its `comm`.
+            OpenFileKind::Buffer { .. } if file.path.ends_with("/comm") => {
+                let tid = file.path.split('/').nth(4).and_then(|t| t.parse().ok()).unwrap_or(self.pid);
+                let name = bytes.split(|b| *b == b'\n').next().unwrap_or(&[]).to_vec();
+                self.set_thread_comm(tid, &name);
+                bytes.len() as i64
+            }
             OpenFileKind::Buffer { data, cursor } => {
                 let end = *cursor + bytes.len();
                 if end > data.len() {
@@ -1714,8 +1701,9 @@ impl VirtualFs {
                 bytes.len() as i64
             }
             OpenFileKind::Overlay { .. } => unreachable!(),
-            OpenFileKind::Urandom => bytes.len() as i64,
+            OpenFileKind::Urandom | OpenFileKind::Zero => bytes.len() as i64,
             OpenFileKind::Directory { .. } => EBADF,
+            OpenFileKind::Mem { .. } | OpenFileKind::Opaque { .. } => super::procfs::EIO,
         }
     }
 
@@ -1725,6 +1713,7 @@ impl VirtualFs {
             Some(OpenFile {
                 path,
                 kind: OpenFileKind::Overlay { .. },
+                ..
             }) => {
                 if let Some(hp) = self.resolve_rw_host(path) {
                     Some(fs::symlink_metadata(&hp).map_or(0, |m| m.len() as usize))
@@ -1768,42 +1757,43 @@ impl VirtualFs {
                 *cursor = new_pos as usize;
                 new_pos
             }
+            OpenFileKind::Mem { cursor } | OpenFileKind::Opaque { cursor, .. } => {
+                let base = match whence {
+                    0 => 0,
+                    1 => *cursor,
+                    _ => return EINVAL,
+                };
+                *cursor = base.wrapping_add_signed(offset);
+                *cursor as i64
+            }
+            OpenFileKind::Directory { entries, cursor } if whence == 0 => {
+                *cursor = (offset.max(0) as usize).min(entries.len());
+                *cursor as i64
+            }
             _ => 0,
         }
     }
 
     /// 调整打开文件的大小（供 `ftruncate` 使用，MMKV 扩容核心依赖）
     pub fn ftruncate(&mut self, fd: i32, length: u64) -> i64 {
-        let overlay_path = match self.fds.get(&fd) {
-            Some(OpenFile {
-                path,
-                kind: OpenFileKind::Overlay { .. },
-            }) => Some(path.clone()),
-            _ => None,
-        };
-        if let Some(path) = overlay_path {
-            if let Some(hp) = self.resolve_rw_host(&path) {
-                if let Some(parent) = hp.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                if let Ok(f) = fs::OpenOptions::new().create(true).write(true).open(&hp) {
-                    let _ = f.set_len(length);
-                    return 0;
-                }
-                return EBADF;
-            }
-            let data = self.overlay_files.entry(path).or_default();
-            data.resize(length as usize, 0);
-            return 0;
-        }
         let Some(file) = self.fds.get_mut(&fd) else {
             return EBADF;
         };
-        if let OpenFileKind::Buffer { data, .. } = &mut file.kind {
-            data.resize(length as usize, 0);
-            return 0;
+        if file.flags & 3 == 0 {
+            return EINVAL;
         }
-        0
+        match &mut file.kind {
+            OpenFileKind::Overlay { .. } => {
+                let path = file.path.clone();
+                self.set_len(&path, length);
+                0
+            }
+            OpenFileKind::Buffer { data, .. } => {
+                data.resize(length as usize, 0);
+                0
+            }
+            _ => EINVAL,
+        }
     }
 
     /// 获取已打开 FD 的文件长度（供 `fstat` 填充 `st_size`）
@@ -1821,305 +1811,16 @@ impl VirtualFs {
                         .map_or(0, |v| v.len() as u64))
                 }
             }
+            OpenFileKind::Opaque { size, .. } => Ok(*size),
             _ => Ok(0),
-        }
-    }
-
-    /// 查询 FD 的 `(st_mode, st_size)`（区分目录 `S_IFDIR`、套接字 `S_IFSOCK`、字符设备 `S_IFCHR` 与普通文件 `S_IFREG`）
-    pub fn fstat_fd(&self, fd: i32) -> Result<(u32, u64), i64> {
-        if self.net.contains_fd(fd) {
-            return Ok((0o140777, 0));
-        }
-        let file = self.fds.get(&fd).ok_or(EBADF)?;
-        match &file.kind {
-            OpenFileKind::Directory { .. } => Ok((0o040755, 4096)),
-            OpenFileKind::Urandom | OpenFileKind::StdStream { .. } => Ok((0o020666, 0)),
-            OpenFileKind::Buffer { data, .. } => Ok((0o100644, data.len() as u64)),
-            OpenFileKind::Overlay { .. } => {
-                let sz = if let Some(hp) = self.resolve_rw_host(&file.path) {
-                    fs::symlink_metadata(&hp).map_or(0, |m| m.len())
-                } else {
-                    self.overlay_files
-                        .get(&file.path)
-                        .map_or(0, |v| v.len() as u64)
-                };
-                Ok((0o100644, sz))
-            }
-        }
-    }
-
-    /// 查询路径的 `(st_mode, st_size)`（默认跟随符号链接，区分目录 `S_IFDIR|0755` 与普通文件 `S_IFREG|0644`）
-    pub fn stat_path(&self, raw_path: &str, mem: &MemoryManager) -> Result<(u32, u64), i64> {
-        self.stat_path_with_follow(raw_path, mem, true)
-    }
-
-    /// 查询路径的 `(st_mode, st_size)`，显式控制是否跟随符号链接（供 `lstat` / `fstatat(AT_SYMLINK_NOFOLLOW)` 使用）
-    pub fn stat_path_with_follow(
-        &self,
-        raw_path: &str,
-        mem: &MemoryManager,
-        follow_symlinks: bool,
-    ) -> Result<(u32, u64), i64> {
-        let path = self.normalize_path(raw_path);
-        if self.is_whiteout(&path) {
-            return Err(ENOENT);
-        }
-        if let Some(hp) = self.resolve_rw_host(&path) {
-            if let Ok(meta) = fs::symlink_metadata(&hp) {
-                if meta.is_dir() {
-                    return Ok((0o040755, 4096));
-                }
-                if meta.is_file() {
-                    return Ok((0o100644, meta.len()));
-                }
-            }
-        }
-        if self.overlay_dirs.contains(&path) {
-            return Ok((0o040755, 4096));
-        }
-        if let Some(data) = self.overlay_files.get(&path) {
-            return Ok((0o100644, data.len() as u64));
-        }
-        if path == "/proc/self/maps" {
-            return Ok((0o100444, mem.format_proc_maps().len() as u64));
-        }
-        if path == "/proc/self/task"
-            || path == format!("/proc/self/task/{}", self.pid)
-            || path == format!("/proc/self/task/{}", self.tid)
-            || path == "/proc/self/fd"
-        {
-            return Ok((0o040755, 4096));
-        }
-        if path == "/proc/self/exe" {
-            if !follow_symlinks {
-                return Ok((0o120777, "/system/bin/app_process64".len() as u64));
-            }
-            return Ok((0o100755, 4096));
-        }
-        if let Some(fd_str) = path.strip_prefix("/proc/self/fd/") {
-            if let Ok(fd) = fd_str.parse::<i32>() {
-                if self.fds.contains_key(&fd) || self.net.contains_fd(fd) {
-                    if !follow_symlinks {
-                        return Ok((0o120777, 64));
-                    }
-                    return self.fstat_fd(fd);
-                }
-            }
-        }
-        if matches!(path.as_str(), "/dev/null" | "/dev/ashmem") || path.starts_with("/dev/log/") {
-            return Ok((0o100666, 0));
-        }
-        if matches!(
-            path.as_str(),
-            "/proc/self/status"
-                | "/proc/self/cmdline"
-                | "/proc/self/comm"
-                | "/proc/cpuinfo"
-                | "/proc/meminfo"
-                | "/proc/version"
-                | "/sys/devices/system/cpu/online"
-                | "/sys/devices/system/cpu/possible"
-                | "/dev/urandom"
-                | "/dev/random"
-        ) || path == format!("/proc/self/task/{}/comm", self.pid)
-            || path == format!("/proc/self/task/{}/status", self.pid)
-            || path == format!("/proc/self/task/{}/comm", self.tid)
-            || path == format!("/proc/self/task/{}/status", self.tid)
-        {
-            return Ok((0o100444, 0));
-        }
-        if self.is_tt_replaying() {
-            if let Some(data) = self.replay_host_files.get(&path) {
-                return Ok((0o100644, data.len() as u64));
-            }
-            let dir_prefix = if path == "/" {
-                "/".to_string()
-            } else {
-                format!("{path}/")
-            };
-            if self
-                .replay_host_files
-                .keys()
-                .any(|k| k.starts_with(&dir_prefix))
-            {
-                return Ok((0o040755, 4096));
-            }
-            return Err(ENOENT);
-        }
-        for (prefix, host_root) in &self.sysroot_mounts {
-            if let Some(rel) = Self::strip_mount_prefix(&path, prefix) {
-                let host_path = host_root.join(rel);
-                let meta_res = if follow_symlinks {
-                    fs::metadata(&host_path)
-                } else {
-                    fs::symlink_metadata(&host_path)
-                };
-                if let Ok(meta) = meta_res {
-                    let mode = if !follow_symlinks && meta.file_type().is_symlink() {
-                        0o120777
-                    } else if meta.is_dir() {
-                        0o040755
-                    } else {
-                        0o100644
-                    };
-                    if follow_symlinks && !meta.is_dir() {
-                        if let Some(bus) = &self.tt_bus {
-                            if let Ok(data) = fs::read(&host_path) {
-                                bus.record_host_file(&path, &data);
-                            }
-                        }
-                    }
-                    return Ok((mode, meta.len()));
-                }
-            }
-        }
-        Err(ENOENT)
-    }
-
-    /// 创建虚拟目录
-    pub fn mkdir(&mut self, raw_path: &str) -> i64 {
-        let path = self.normalize_path(raw_path);
-        self.whiteouts.remove(&path);
-        if let Some(hp) = self.resolve_rw_host(&path) {
-            if hp.exists() {
-                return EEXIST;
-            }
-            if fs::create_dir_all(&hp).is_ok() {
-                self.ensure_parent_dirs(&path);
-                self.overlay_dirs.insert(path);
-                return 0;
-            }
-            return ENOENT;
-        }
-        if self.overlay_dirs.contains(&path) {
-            return EEXIST;
-        }
-        self.ensure_parent_dirs(&path);
-        self.overlay_dirs.insert(path);
-        0
-    }
-
-    /// 检查文件或目录是否存在
-    pub fn access(&self, raw_path: &str, mem: &MemoryManager) -> i64 {
-        if self.stat_path(raw_path, mem).is_ok() {
-            0
-        } else {
-            ENOENT
-        }
-    }
-
-    /// 完整 `faccessat` / `faccessat2` 检查：校验 `mode` (`F_OK`/`R_OK`/`W_OK`/`X_OK`) 与 `flags` (`AT_SYMLINK_NOFOLLOW`/`AT_EACCESS`/`AT_EMPTY_PATH`)
-    pub fn faccessat(
-        &self,
-        dirfd: i32,
-        raw_path: &str,
-        mode: u32,
-        flags: u32,
-        mem: &MemoryManager,
-    ) -> i64 {
-        const AT_FDCWD: i32 = -100;
-        const AT_SYMLINK_NOFOLLOW: u32 = 0x100;
-        const AT_EACCESS: u32 = 0x200;
-        const AT_EMPTY_PATH: u32 = 0x1000;
-        const EACCES: i64 = -13;
-
-        if (mode & !0x7) != 0 || (flags & !(AT_SYMLINK_NOFOLLOW | AT_EACCESS | AT_EMPTY_PATH)) != 0
-        {
-            return EINVAL;
-        }
-        let stat_res = if raw_path.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
-            if dirfd == AT_FDCWD {
-                self.stat_path("/", mem)
-            } else {
-                self.fstat_fd(dirfd)
-            }
-        } else {
-            let path = match self.resolve_at_path(dirfd, raw_path) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            self.stat_path_with_follow(&path, mem, (flags & AT_SYMLINK_NOFOLLOW) == 0)
-        };
-        let (st_mode, _) = match stat_res {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-        if mode == 0 {
-            return 0;
-        }
-        let perm = (st_mode >> 6) & 0x7;
-        if (mode & !perm) != 0 {
-            EACCES
-        } else {
-            0
-        }
-    }
-
-    /// 删除虚拟 Overlay 或共享 `rw_root` 文件
-    pub fn unlink(&mut self, raw_path: &str) -> i64 {
-        let path = self.normalize_path(raw_path);
-        let mut removed = self.overlay_files.remove(&path).is_some();
-        if let Some(hp) = self.resolve_rw_host(&path) {
-            if fs::symlink_metadata(&hp).is_ok_and(|m| m.is_file()) && fs::remove_file(&hp).is_ok() {
-                removed = true;
-            }
-        }
-        if removed {
-            0
-        } else {
-            ENOENT
-        }
-    }
-
-    /// 重命名虚拟 Overlay 或共享 `rw_root` 文件
-    pub fn rename(&mut self, old_raw: &str, new_raw: &str) -> i64 {
-        let old_path = self.normalize_path(old_raw);
-        let new_path = self.normalize_path(new_raw);
-        if let (Some(old_hp), Some(new_hp)) =
-            (self.resolve_rw_host(&old_path), self.resolve_rw_host(&new_path))
-        {
-            if old_hp.exists() {
-                if let Some(parent) = new_hp.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                if fs::rename(&old_hp, &new_hp).is_ok() {
-                    self.whiteouts.remove(&new_path);
-                    self.ensure_parent_dirs(&new_path);
-                    return 0;
-                }
-            }
-        }
-        if let Some(data) = self.overlay_files.remove(&old_path) {
-            self.whiteouts.remove(&new_path);
-            self.ensure_parent_dirs(&new_path);
-            self.overlay_files.insert(new_path, data);
-            0
-        } else {
-            ENOENT
         }
     }
 
     /// 创建匿名内存文件描述符（支持 `memfd_create` / `SYS_memfd_create`）
     pub fn create_memfd(&mut self, name: &str) -> i64 {
-        let label = if name.is_empty() {
-            "/memfd:anon".to_string()
-        } else {
-            format!("/memfd:{name}")
-        };
-        let vpath = format!("/__memfd__/{}_{}", self.next_fd, name.replace('/', "_"));
-        self.overlay_files.insert(vpath.clone(), Vec::new());
-        let fd = self.next_fd;
-        self.next_fd += 1;
-        // 存储为 Overlay 以便多 FD 共享内容（如 dup / open("/proc/self/fd/<N>") / mmap）
-        let _ = label;
-        self.fds.insert(
-            fd,
-            OpenFile {
-                path: vpath,
-                kind: OpenFileKind::Overlay { cursor: 0 },
-            },
-        );
-        fd as i64
+        let key = Self::memfd_key(self.next_fd, name);
+        self.overlay_files.insert(key.clone(), Vec::new());
+        self.alloc_fd(key, OpenFileKind::Overlay { cursor: 0 })
     }
 
     /// 复制文件描述符（支持 `dup` / `dup2` / `dup3`）
@@ -2128,7 +1829,7 @@ impl VirtualFs {
             return EBADF;
         };
         match newfd {
-            None => self.alloc_fd(cloned.path, cloned.kind),
+            None => self.alloc_fd_with(cloned.path, cloned.kind, cloned.flags),
             Some(target) => {
                 if target < 0 {
                     return EBADF;
@@ -2167,6 +1868,10 @@ impl VirtualFs {
                 let end = offset.saturating_add(len).min(src.len());
                 Some(src[offset..end].to_vec())
             }
+            OpenFileKind::Opaque { .. } => {
+                self.report_unmodelled(&file.path);
+                None
+            }
             _ => None,
         }
     }
@@ -2177,11 +1882,15 @@ impl VirtualFs {
             Some(OpenFile {
                 path,
                 kind: OpenFileKind::Overlay { .. },
+                ..
             }) => Some(path.clone()),
             _ => None,
         };
+        if let Err(e) = self.check_access_mode(fd, true) {
+            return e;
+        }
         if let Some(path) = overlay_path {
-            self.whiteouts.remove(&path);
+            self.touch(&path);
             if let Some(hp) = self.resolve_rw_host(&path) {
                 return if Self::rw_write_at_file(&hp, offset, bytes).is_ok() {
                     bytes.len() as i64
@@ -2229,25 +1938,6 @@ impl VirtualFs {
         }
     }
 
-    /// 读取符号链接（支持 `/proc/self/exe` 与 `/proc/self/fd/<fd>`）
-    pub fn readlink(&self, raw_path: &str) -> Result<String, i64> {
-        let path = self.normalize_path(raw_path);
-        if path == "/proc/self/exe" {
-            return Ok("/system/bin/app_process64".to_string());
-        }
-        if let Some(fd_str) = path.strip_prefix("/proc/self/fd/") {
-            if let Ok(fd) = fd_str.parse::<i32>() {
-                if let Some(f) = self.fds.get(&fd) {
-                    return Ok(f.path.clone());
-                }
-                if self.net.contains_fd(fd) {
-                    return Ok(format!("socket:[{fd}]"));
-                }
-            }
-        }
-        Err(ENOENT)
-    }
-
     /// 关闭 FD
     pub fn close(&mut self, fd: i32) -> i64 {
         if fd <= 2 {
@@ -2260,189 +1950,25 @@ impl VirtualFs {
         }
     }
 
-    /// 枚举指定虚拟目录的直接子项 `(name, d_type)`（`4 = DT_DIR`, `8 = DT_REG`）
-    pub fn list_dir(&self, raw_path: &str) -> Option<Vec<(String, u8)>> {
-        let dir = self.normalize_path(raw_path);
-        if self.is_whiteout(&dir) {
-            return None;
-        }
-        let prefix = if dir == "/" {
-            "/".to_string()
-        } else {
-            format!("{dir}/")
+    /// `d_ino` of an entry: what `stat` reports for the path.
+    pub fn dirent_inode(dir: &str, name: &str) -> u64 {
+        let path = match name {
+            "." => dir.to_string(),
+            ".." => dir.rsplit_once('/').map_or("/", |(p, _)| if p.is_empty() { "/" } else { p }).to_string(),
+            _ => format!("{}/{name}", dir.trim_end_matches('/')),
         };
-
-        let mut map: BTreeMap<String, u8> = BTreeMap::new();
-        let mut exists = dir == "/" || self.overlay_dirs.contains(&dir);
-        if let Some(hp) = self.resolve_rw_host(&dir) {
-            if fs::symlink_metadata(&hp).is_ok_and(|m| m.is_dir()) {
-                exists = true;
-                if let Ok(rd) = fs::read_dir(&hp) {
-                    for ent in rd.flatten() {
-                        if let Some(name) = ent.file_name().to_str() {
-                            if name.starts_with(".dexrs_") {
-                                continue;
-                            }
-                            let child_guest = format!("{prefix}{name}");
-                            if self.is_whiteout(&child_guest) {
-                                continue;
-                            }
-                            let dtype = if ent.path().is_dir() { 4 } else { 8 };
-                            map.insert(name.to_string(), dtype);
-                        }
-                    }
-                }
-            }
-        }
-
-        // 内置常见 Android/Linux 虚拟路径目录树
-        const BUILTIN_FILES: &[&str] = &[
-            "/proc/self/maps",
-            "/proc/self/status",
-            "/proc/self/cmdline",
-            "/proc/self/exe",
-            "/proc/cpuinfo",
-            "/proc/meminfo",
-            "/proc/version",
-            "/proc/net/route",
-            "/proc/net/if_inet6",
-            "/proc/net/arp",
-            "/sys/devices/system/cpu/online",
-            "/sys/devices/system/cpu/possible",
-            "/sys/class/net/lo/address",
-            "/sys/class/net/wlan0/address",
-            "/sys/class/net/wlan0/operstate",
-            "/dev/urandom",
-            "/dev/random",
-            "/dev/null",
-        ];
-        let mut add_path = |p: &str, is_dir: bool| {
-            if p == dir && is_dir {
-                exists = true;
-                return;
-            }
-            if let Some(rest) = p.strip_prefix(&prefix) {
-                if rest.is_empty() {
-                    return;
-                }
-                exists = true;
-                if let Some((child, _)) = rest.split_once('/') {
-                    map.insert(child.to_string(), 4); // DT_DIR
-                } else {
-                    map.entry(rest.to_string())
-                        .or_insert(if is_dir { 4 } else { 8 });
-                }
-            }
-        };
-
-        for &bp in BUILTIN_FILES {
-            add_path(bp, false);
-        }
-        for d in &self.overlay_dirs {
-            add_path(d, true);
-        }
-        for f in self.overlay_files.keys() {
-            add_path(f, false);
-        }
-        // `/proc/self/fd` 与 `/proc/self/task` 动态合成当前进程 FD（含虚拟网络/管道/epoll FD）与主线程目录
-        if dir == "/proc/self/fd" {
-            exists = true;
-            for &fd in self.fds.keys() {
-                map.insert(fd.to_string(), 10); // DT_LNK
-            }
-            for fd in self.net.active_fds() {
-                map.insert(fd.to_string(), 10); // DT_LNK
-            }
-        } else if dir == "/proc/self/task" {
-            exists = true;
-            map.insert(self.pid.to_string(), 4); // DT_DIR
-            if self.tid != self.pid {
-                map.insert(self.tid.to_string(), 4);
-            }
-        } else if dir == format!("/proc/self/task/{}", self.pid)
-            || dir == format!("/proc/self/task/{}", self.tid)
-        {
-            exists = true;
-            map.insert("comm".to_string(), 8); // DT_REG
-            map.insert("status".to_string(), 8); // DT_REG
-        } else if dir == "/proc/self" {
-            exists = true;
-            map.insert("fd".to_string(), 4);
-            map.insert("task".to_string(), 4);
-            map.insert("comm".to_string(), 8);
-        }
-
-        // 只读宿主机挂载目录（离线回放时仅从 replay_host_files 枚举，不访问宿主机磁盘）
-        if self.is_tt_replaying() {
-            for k in self.replay_host_files.keys() {
-                if let Some(rest) = k.strip_prefix(&prefix) {
-                    if !rest.is_empty() {
-                        exists = true;
-                        if let Some((child, _)) = rest.split_once('/') {
-                            map.entry(child.to_string()).or_insert(4);
-                        } else {
-                            map.entry(rest.to_string()).or_insert(8);
-                        }
-                    }
-                }
-            }
-        } else {
-            for (mount_prefix, host_root) in &self.sysroot_mounts {
-                let norm_mount = mount_prefix.trim_end_matches('/');
-                if dir == norm_mount || dir.starts_with(&format!("{norm_mount}/")) {
-                    let rel = dir
-                        .strip_prefix(norm_mount)
-                        .unwrap_or("")
-                        .trim_start_matches('/');
-                    let host_dir = if rel.is_empty() {
-                        host_root.clone()
-                    } else {
-                        host_root.join(rel)
-                    };
-                    if host_dir.is_dir() {
-                        exists = true;
-                        if let Ok(rd) = fs::read_dir(&host_dir) {
-                            for ent in rd.flatten() {
-                                if let Some(name) = ent.file_name().to_str() {
-                                    let dtype = if ent.path().is_dir() { 4 } else { 8 };
-                                    map.entry(name.to_string()).or_insert(dtype);
-                                }
-                            }
-                        }
-                    }
-                } else if let Some(rest) = norm_mount.strip_prefix(&prefix) {
-                    if !rest.is_empty() {
-                        exists = true;
-                        let child = rest.split('/').next().unwrap_or(rest);
-                        map.insert(child.to_string(), 4);
-                    }
-                }
-            }
-        }
-
-        if !exists {
-            return None;
-        }
-        if !self.whiteouts.is_empty() {
-            map.retain(|name, _| !self.is_whiteout(&format!("{prefix}{name}")));
-        }
-        let mut out = Vec::with_capacity(map.len() + 2);
-        out.push((".".to_string(), 4));
-        out.push(("..".to_string(), 4));
-        for (name, dtype) in map {
-            out.push((name, dtype));
-        }
-        Some(out)
+        crate::memory::guest_file_identity(&path).2
     }
 
     /// 供 `SYS_GETDENTS64` 批量序列化目录项到 Linux `linux_dirent64` 缓冲区
     pub fn read_getdents64(&mut self, fd: i32, max_bytes: usize) -> Result<Vec<u8>, i64> {
         let OpenFile {
+            path,
             kind: OpenFileKind::Directory { entries, cursor },
             ..
         } = self.fds.get_mut(&fd).ok_or(EBADF)?
         else {
-            return Err(EINVAL);
+            return Err(ENOTDIR);
         };
         let mut out = Vec::new();
         while *cursor < entries.len() {
@@ -2456,7 +1982,7 @@ impl VirtualFs {
                 }
                 break;
             }
-            let ino = (*cursor as u64) + 1;
+            let ino = Self::dirent_inode(path, name);
             let next_off = (*cursor as i64) + 1;
             out.extend_from_slice(&ino.to_le_bytes());
             out.extend_from_slice(&next_off.to_le_bytes());
@@ -2473,31 +1999,11 @@ impl VirtualFs {
 
     /// 按指定偏移读取文件（不改变当前游标，供 `SYS_PREAD64`）
     pub fn pread(&self, fd: i32, offset: usize, count: usize) -> Result<Vec<u8>, i64> {
-        let file = self.fds.get(&fd).ok_or(EBADF)?;
-        match &file.kind {
-            OpenFileKind::Buffer { data, .. } => {
-                if offset >= data.len() {
-                    return Ok(Vec::new());
-                }
-                let avail = (data.len() - offset).min(count);
-                Ok(data[offset..offset + avail].to_vec())
-            }
-            OpenFileKind::Overlay { .. } => {
-                if let Some(hp) = self.resolve_rw_host(&file.path) {
-                    return Self::rw_read_at_file(&hp, offset, count).map_err(|_| EBADF);
-                }
-                let data = self
-                    .overlay_files
-                    .get(&file.path)
-                    .map(Vec::as_slice)
-                    .ok_or(EBADF)?;
-                if offset >= data.len() {
-                    return Ok(Vec::new());
-                }
-                let avail = (data.len() - offset).min(count);
-                Ok(data[offset..offset + avail].to_vec())
-            }
-            _ => Err(EBADF),
+        self.check_access_mode(fd, false)?;
+        match self.fds.get(&fd).ok_or(EBADF)?.kind {
+            OpenFileKind::Directory { .. } => Err(super::files::EISDIR),
+            OpenFileKind::Zero => Ok(vec![0; count]),
+            _ => self.read_at(fd, offset, count).ok_or(super::procfs::EIO),
         }
     }
 

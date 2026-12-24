@@ -51,7 +51,7 @@ pub const SIOCGIFADDR: u64 = 0x8915;
 pub const SIOCGIFNETMASK: u64 = 0x891B;
 pub const SIOCGIFHWADDR: u64 = 0x8927;
 
-/// 虚拟网卡画像（用于 `/proc/net/*`、`/sys/class/net/*`、`ioctl(SIOCGIF*)`、`getifaddrs`）
+/// 虚拟网卡画像（用于 `ioctl(SIOCGIF*)`、`getifaddrs`）
 #[derive(Debug, Clone)]
 pub struct VirtualNic {
     pub name: String,
@@ -94,44 +94,6 @@ impl VirtualNic {
         format!(
             "{}.{}.{}.{}",
             self.gateway[0], self.gateway[1], self.gateway[2], self.gateway[3]
-        )
-    }
-
-    /// 合成 `/proc/net/route` 内容（Linux 内核小端十六进制格式）
-    pub fn to_proc_net_route(&self) -> String {
-        let gw_le = u32::from_le_bytes(self.gateway);
-        let net_bytes = [
-            self.ipv4[0] & self.netmask[0],
-            self.ipv4[1] & self.netmask[1],
-            self.ipv4[2] & self.netmask[2],
-            self.ipv4[3] & self.netmask[3],
-        ];
-        let net_le = u32::from_le_bytes(net_bytes);
-        let mask_le = u32::from_le_bytes(self.netmask);
-        format!(
-            "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n\
-             {}\t00000000\t{:08X}\t0003\t0\t0\t600\t00000000\t0\t0\t0\n\
-             {}\t{:08X}\t00000000\t0001\t0\t0\t600\t{:08X}\t0\t0\t0\n",
-            self.name, gw_le, self.name, net_le, mask_le
-        )
-    }
-
-    /// 合成 `/proc/net/if_inet6` 内容
-    pub fn to_proc_net_if_inet6(&self) -> String {
-        format!(
-            "00000000000000000000000000000001 01 80 10 80       lo\n\
-             fe80000000000000001a2bfffe3c4d5e 02 40 20 80 {:>8}\n",
-            self.name
-        )
-    }
-
-    /// 合成 `/proc/net/arp` 内容
-    pub fn to_proc_net_arp(&self) -> String {
-        format!(
-            "IP address       HW type     Flags       HW address            Mask     Device\n\
-             {:<16} 0x1         0x2         aa:bb:cc:dd:ee:01     *        {}\n",
-            self.gateway_string(),
-            self.name
         )
     }
 }
@@ -287,6 +249,17 @@ impl NetManager {
 
     pub fn contains_fd(&self, fd: i32) -> bool {
         self.fds.contains_key(&fd)
+    }
+
+    /// What `/proc/self/fd` calls a descriptor of this table: `socket`, `pipe` or the name of an
+    /// anonymous inode.
+    pub fn link_name(&self, fd: i32) -> Option<&'static str> {
+        Some(match self.fds.get(&fd)? {
+            NetFd::Epoll { .. } => "eventpoll",
+            NetFd::EventFd { .. } => "eventfd",
+            NetFd::Pipe { .. } => "pipe",
+            _ => "socket",
+        })
     }
 
     pub fn active_fds(&self) -> Vec<i32> {

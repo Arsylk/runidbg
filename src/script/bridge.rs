@@ -33,6 +33,13 @@ use super::{EmuEntry, SharedHost, SharedLogSink};
 
 /// 统一可重入 CPU 后端访问器（兼容 Unicorn / Dynarmic / KVM / Hypervisor）：
 /// 在原生 Hook 回调期间直接复用线程局部 `ACTIVE_UC`，非回调期间借用 `ScriptHost`。
+/// Memory for a mapping without any, before a script reads there.
+fn touch(uc: &mut dyn BackendWithData<EmuState>, addr: u64, len: u64) {
+    if crate::loader::layout::may_be_sparse(addr) {
+        crate::loader::trampoline::commit(uc, &mut |s: &mut EmuState| (&mut s.mem, &mut s.vfs), addr, len);
+    }
+}
+
 fn with_uc<R>(
     ctx: &Ctx<'_>,
     host: &SharedHost,
@@ -596,7 +603,7 @@ fn js_addr_to_u64_strict<'js>(ctx: &Ctx<'js>, v: &Value<'js>) -> rquickjs::Resul
     }
     if let Some(i) = v.as_int() {
         if i < 0 {
-            return Err(throw_err(ctx, "地址不能为负数"));
+            return Err(throw_err(ctx, "地址不能为负数（JS 位运算 `&`/`|`/`~` 会把地址截断为 32 位，请改用 `Math.floor` 或 BigInt）"));
         }
         return Ok(i as u64);
     }
@@ -1282,6 +1289,9 @@ pub(super) fn register_native_bridge<'js>(
                             .emus
                             .get_mut(emu_id)
                             .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                        if !guest_path.is_empty() {
+                            entry.emu.expect_library(&guest_path);
+                        }
                         let (module, inits) = entry
                             .emu
                             .load_library_collect_inits(&path)
@@ -3622,6 +3632,30 @@ pub(super) fn register_native_bridge<'js>(
     {
         let host = Rc::clone(host);
         native.set(
+            "memRegions",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>, emu_id: usize| -> rquickjs::Result<Array<'js>> {
+                let regions = with_uc(&ctx, &host, emu_id, |uc| {
+                    Ok(uc.get_data().mem.visible_regions())
+                })?;
+                let arr = Array::new(ctx.clone())?;
+                for (i, r) in regions.iter().enumerate() {
+                    let o = Object::new(ctx.clone())?;
+                    o.set("base", r.start as f64)?;
+                    o.set("size", (r.end - r.start) as f64)?;
+                    o.set("perms", r.perms_str())?;
+                    o.set("name", r.display_name())?;
+                    o.set("resident", r.resident as f64)?;
+                    arr.set(i, o)?;
+                }
+                Ok(arr)
+            })?,
+        )?;
+        native.set("jniEnvPtr", crate::jni::env::JNI_ENV_BASE as f64)?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
             "isDefaultFreezeLayout",
             Function::new(ctx.clone(), move || {
                 host.try_borrow().map(|h| h.default_freeze_layout).unwrap_or(false)
@@ -3674,6 +3708,7 @@ pub(super) fn register_native_bridge<'js>(
                     let buf = with_uc(&ctx, &host, emu_id, |uc| {
                         let mut buf = vec![0u8; len];
                         if len > 0 {
+                            touch(uc, addr, len as u64);
                             uc.mem_read(addr, &mut buf)
                                 .map_err(|e| throw_err(&ctx, format!("mem_read 失败: {e:?}")))?;
                         }
@@ -3766,6 +3801,7 @@ pub(super) fn register_native_bridge<'js>(
                     let a = js_addr_to_u64_strict(&ctx, &addr)?;
                     with_uc(&ctx, &host, emu_id, |uc| {
                         let mut b = [0u8; 1];
+                        touch(uc, a, 8);
                         uc.mem_read(a, &mut b)
                             .map_err(|e| throw_err(&ctx, format!("mem_read 失败: {e:?}")))?;
                         Ok(f64::from(b[0]))
@@ -3814,6 +3850,7 @@ pub(super) fn register_native_bridge<'js>(
                     let a = js_addr_to_u64_strict(&ctx, &addr)?;
                     with_uc(&ctx, &host, emu_id, |uc| {
                         let mut b = [0u8; 2];
+                        touch(uc, a, 8);
                         uc.mem_read(a, &mut b)
                             .map_err(|e| throw_err(&ctx, format!("mem_read 失败: {e:?}")))?;
                         Ok(f64::from(u16::from_le_bytes(b)))
@@ -3861,6 +3898,7 @@ pub(super) fn register_native_bridge<'js>(
                 move |ctx: Ctx<'_>, emu_id: usize, addr: f64| -> rquickjs::Result<f64> {
                     with_uc(&ctx, &host, emu_id, |uc| {
                         let mut b = [0u8; 4];
+                        touch(uc, addr as u64, 8);
                         uc.mem_read(addr as u64, &mut b)
                             .map_err(|e| throw_err(&ctx, format!("mem_read 失败: {e:?}")))?;
                         Ok(f64::from(u32::from_le_bytes(b)))
@@ -3901,6 +3939,7 @@ pub(super) fn register_native_bridge<'js>(
                 move |ctx: Ctx<'js>, emu_id: usize, addr: f64| -> rquickjs::Result<BigInt<'js>> {
                     let val = with_uc(&ctx, &host, emu_id, |uc| {
                         let mut b = [0u8; 8];
+                        touch(uc, addr as u64, 8);
                         uc.mem_read(addr as u64, &mut b)
                             .map_err(|e| throw_err(&ctx, format!("mem_read 失败: {e:?}")))?;
                         Ok(u64::from_le_bytes(b))
@@ -4323,7 +4362,8 @@ pub(super) fn register_native_bridge<'js>(
                       path: String|
                       -> rquickjs::Result<Option<TypedArray<'js, u8>>> {
                     let data = with_uc(&ctx, &host, emu_id, |uc| {
-                        let r = uc.get_data().vfs.read_overlay_or_rw(&path);
+                        let d = uc.get_data_mut();
+                        let r = d.vfs.read_file(&path, &d.mem).ok();
                         tracing::debug!(target: "runidbg::vfs", path = %path, found = r.as_ref().map_or(-1i64, |d| d.len() as i64), "vfsReadFile");
                         Ok(r)
                     })?;
@@ -4360,7 +4400,7 @@ pub(super) fn register_native_bridge<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'_>, emu_id: usize, path: String| -> rquickjs::Result<bool> {
                     with_uc(&ctx, &host, emu_id, |uc| {
-                        Ok(uc.get_data_mut().vfs.unlink(&path) == 0)
+                        Ok(uc.get_data_mut().vfs.host_unlink(&path))
                     })
                 },
             )?,
@@ -4391,7 +4431,7 @@ pub(super) fn register_native_bridge<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'_>, emu_id: usize, path: String| -> rquickjs::Result<bool> {
                     with_uc(&ctx, &host, emu_id, |uc| {
-                        Ok(uc.get_data_mut().vfs.mkdir(&path) == 0)
+                        Ok(uc.get_data_mut().vfs.host_mkdir(&path))
                     })
                 },
             )?,
@@ -4407,8 +4447,47 @@ pub(super) fn register_native_bridge<'js>(
                 move |ctx: Ctx<'_>, emu_id: usize, path: String| -> rquickjs::Result<bool> {
                     with_uc(&ctx, &host, emu_id, |uc| {
                         let d = uc.get_data();
-                        Ok(d.vfs.stat_path(&path, &d.mem).is_ok())
+                        Ok(d.vfs.access(&path, &d.mem) == 0)
                     })
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "vfsStat",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      emu_id: usize,
+                      path: String,
+                      follow: bool|
+                      -> rquickjs::Result<Object<'js>> {
+                    let (stat, link) = with_uc(&ctx, &host, emu_id, |uc| {
+                        let vfs = &uc.get_data().vfs;
+                        Ok((vfs.stat(&path, follow), vfs.readlink(&path).ok()))
+                    })?;
+                    let obj = Object::new(ctx.clone())?;
+                    match stat {
+                        Ok(st) => {
+                            obj.set("mode", st.mode)?;
+                            obj.set("uid", st.uid)?;
+                            obj.set("gid", st.gid)?;
+                            obj.set("size", st.size as f64)?;
+                            obj.set("ino", st.ino as f64)?;
+                            obj.set("dev", crate::os::syscall::makedev(st.dev.0, st.dev.1) as f64)?;
+                            obj.set("rdev", crate::os::syscall::makedev(st.rdev.0, st.rdev.1) as f64)?;
+                            obj.set("nlink", st.nlink)?;
+                            obj.set("mtime", (st.mtime_ns / 1_000_000_000) as f64)?;
+                        }
+                        Err(errno) => obj.set("errno", -errno)?,
+                    }
+                    if let Some(link) = link {
+                        obj.set("link", link)?;
+                    }
+                    Ok(obj)
                 },
             )?,
         )?;
@@ -4996,7 +5075,8 @@ pub(super) fn register_native_bridge<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, emu_id: usize, val: Value<'js>| -> rquickjs::Result<()> {
-                    let mut profile = if let Some(s) = val.as_string() {
+                    let mut process = crate::os::ProcessIdentity::default();
+                    let profile = if let Some(s) = val.as_string() {
                         let name = s.to_string()?;
                         crate::os::DeviceProfile::from_preset(&name).ok_or_else(|| {
                             throw_err(
@@ -5047,6 +5127,41 @@ pub(super) fn register_native_bridge<'js>(
                         if let Ok(Some(v)) = obj.get::<_, Option<String>>("carrierMccMnc") { base.carrier_mcc_mnc = v; }
                         if let Ok(Some(v)) = obj.get::<_, Option<String>>("serialNo") { base.serial_no = v; }
                         if let Ok(Some(v)) = obj.get::<_, Option<String>>("androidId") { base.android_id = v; }
+                        if let Ok(Some(v)) = obj.get::<_, Option<String>>("bootId") { base.boot_id = v; }
+                        if let Ok(Some(v)) = obj.get::<_, Option<String>>("bootloader") { base.bootloader = v; }
+                        if let Ok(Some(v)) = obj.get::<_, Option<String>>("radio") { base.radio = v; }
+                        if let Ok(Some(v)) = obj.get::<_, Option<f64>>("buildTimeMs") { base.build_time_ms = v.max(0.0) as u64; }
+                        if let Ok(Some(v)) = obj.get::<_, Option<String>>("buildHost") { base.build_host = v; }
+                        if let Ok(Some(v)) = obj.get::<_, Option<String>>("buildUser") { base.build_user = v; }
+                        if let Ok(Some(props)) = obj.get::<_, Option<Object<'js>>>("properties") {
+                            for entry in props.props::<String, rquickjs::Coerced<String>>() {
+                                let (key, value) = entry?;
+                                base.properties.insert(key, value.0);
+                            }
+                        }
+                        let ms = |key: &str| {
+                            obj.get::<_, Option<f64>>(key).ok().flatten().map(|v| v.max(0.0) as u64)
+                        };
+                        let id = |key: &str| obj.get::<_, Option<u32>>(key).ok().flatten();
+                        let text = |key: &str| obj.get::<_, Option<String>>(key).ok().flatten();
+                        process = crate::os::ProcessIdentity {
+                            pid: id("pid"),
+                            ppid: id("ppid"),
+                            uid: id("uid"),
+                            time_ms: ms("timeMs"),
+                            uptime_ms: ms("uptimeMs"),
+                            native_lib_dir: text("nativeLibDir"),
+                            apk_path: text("apkPath"),
+                            process_name: text("processName"),
+                            environment: match obj.get::<_, Option<Object<'js>>>("environment") {
+                                Ok(Some(env)) => Some(
+                                    env.props::<String, rquickjs::Coerced<String>>()
+                                        .map(|e| e.map(|(k, v)| format!("{k}={}", v.0)))
+                                        .collect::<rquickjs::Result<Vec<_>>>()?,
+                                ),
+                                _ => None,
+                            },
+                        };
                         base
                     } else {
                         return Err(throw_err(&ctx, "vfs.setDevice 参数必须为预设名称字符串或配置对象"));
@@ -5062,8 +5177,9 @@ pub(super) fn register_native_bridge<'js>(
                         .get_mut(emu_id)
                         .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
                     // 同步更新 VFS 与 JNI Build 字段
-                    let _ = &mut profile;
                     entry.emu.apply_device_profile(profile);
+                    entry.emu.vfs_mut().apply_process_identity(&process);
+                    entry.emu.refresh_process_image().map_err(|e| throw_err(&ctx, e))?;
                     Ok(())
                 },
             )?,
@@ -5115,6 +5231,32 @@ pub(super) fn register_native_bridge<'js>(
                     obj.set("carrierMccMnc", dp.carrier_mcc_mnc.as_str())?;
                     obj.set("serialNo", dp.serial_no.as_str())?;
                     obj.set("androidId", dp.android_id.as_str())?;
+                    obj.set("bootId", dp.boot_id.as_str())?;
+                    obj.set("bootloader", dp.bootloader.as_str())?;
+                    obj.set("radio", dp.radio.as_str())?;
+                    obj.set("buildTimeMs", dp.build_time_ms as f64)?;
+                    obj.set("buildHost", dp.build_host.as_str())?;
+                    obj.set("buildUser", dp.build_user.as_str())?;
+                    let props = Object::new(ctx.clone())?;
+                    for (key, value) in &dp.properties {
+                        props.set(key.as_str(), value.as_str())?;
+                    }
+                    obj.set("properties", props)?;
+                    let vfs = entry.emu.vfs();
+                    obj.set("pid", vfs.pid)?;
+                    obj.set("ppid", vfs.ppid)?;
+                    obj.set("uid", vfs.uid)?;
+                    obj.set("timeMs", (vfs.realtime_clock_nanos() / 1_000_000) as f64)?;
+                    obj.set("uptimeMs", (vfs.uptime_nanos() / 1_000_000) as f64)?;
+                    obj.set("processName", vfs.process_name())?;
+                    obj.set("nativeLibDir", vfs.native_lib_dir())?;
+                    obj.set("apkPath", vfs.apk_path())?;
+                    let env = Object::new(ctx.clone())?;
+                    for entry in vfs.environment() {
+                        let (name, value) = entry.split_once('=').unwrap_or((&entry, ""));
+                        env.set(name, value)?;
+                    }
+                    obj.set("environment", env)?;
                     Ok(obj)
                 },
             )?,
@@ -6504,6 +6646,10 @@ pub(super) fn register_native_bridge<'js>(
                     for (k, v) in snap.missing_auxv {
                         auxv.set(k.to_string(), v as f64)?;
                     }
+                    let memory = Object::new(ctx.clone())?;
+                    for (k, v) in snap.unmodelled_memory {
+                        memory.set(k, v as f64)?;
+                    }
                     out.set("missingFiles", files)?;
                     out.set("missingProperties", props)?;
                     out.set("missingSyscalls", syscalls)?;
@@ -6511,6 +6657,7 @@ pub(super) fn register_native_bridge<'js>(
                     out.set("missingHle", hle)?;
                     out.set("missingJniFields", jni_fields)?;
                     out.set("missingAuxv", auxv)?;
+                    out.set("unmodelledMemory", memory)?;
                     Ok(out)
                 },
             )?,

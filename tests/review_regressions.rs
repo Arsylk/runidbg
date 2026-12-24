@@ -1179,34 +1179,23 @@ fn test_vfs_canonical_path_sysroot_traversal_dirfd_symlinks_and_net_fds() {
         assert!(task_fd >= 3);
         assert_eq!(
             d.vfs.resolve_at_path(task_fd, "../status"),
-            Ok("/proc/self/status".to_string())
+            Ok("/proc/self/task/../status".to_string())
         );
+        assert!(d.vfs.stat("/proc/self/task/../status", true).is_ok());
         let file_fd = d.vfs.open("/proc/self/status", &d.mem) as i32;
         assert!(file_fd >= 3);
         assert_eq!(d.vfs.resolve_at_path(file_fd, "x"), Err(ENOTDIR));
         assert_eq!(d.vfs.resolve_at_path(-100, ""), Err(ENOENT));
 
         // AT_SYMLINK_NOFOLLOW 区分符号链接 (`S_IFLNK = 0o120000`) 与跟随目标 (`S_IFREG = 0o100000`)
-        let (exe_lstat_mode, _) = d
-            .vfs
-            .stat_path_with_follow("/proc/self/exe", &d.mem, false)
-            .unwrap();
-        let (exe_stat_mode, _) = d
-            .vfs
-            .stat_path_with_follow("/proc/self/exe", &d.mem, true)
-            .unwrap();
+        let exe_lstat_mode = d.vfs.stat("/proc/self/exe", false).unwrap().mode;
+        let exe_stat_mode = d.vfs.stat("/proc/self/exe", true).unwrap().mode;
         assert_eq!(exe_lstat_mode & 0o170000, 0o120000);
         assert_eq!(exe_stat_mode & 0o170000, 0o100000);
 
         let fd_path = format!("/proc/self/fd/{file_fd}");
-        let (fd_lstat_mode, _) = d
-            .vfs
-            .stat_path_with_follow(&fd_path, &d.mem, false)
-            .unwrap();
-        let (fd_stat_mode, _) = d
-            .vfs
-            .stat_path_with_follow(&fd_path, &d.mem, true)
-            .unwrap();
+        let fd_lstat_mode = d.vfs.stat(&fd_path, false).unwrap().mode;
+        let fd_stat_mode = d.vfs.stat(&fd_path, true).unwrap().mode;
         assert_eq!(fd_lstat_mode & 0o170000, 0o120000);
         assert_eq!(fd_stat_mode & 0o170000, 0o100000);
 
@@ -1359,7 +1348,8 @@ fn test_hle_dlopen_egl_freopen_file_struct_getauxval_errno_and_egl_error() {
     emu.uc_mut()
         .mem_write(errno_ptr, &42i32.to_le_bytes())
         .unwrap();
-    assert_eq!(emu.call_address(fn_getauxval, &[16]).unwrap(), 0);
+    let hwcap = emu.vfs().device_profile().cpu_spec().hwcap;
+    assert_eq!(emu.call_address(fn_getauxval, &[16]).unwrap(), hwcap);
     let mut eb = [0u8; 4];
     emu.uc().mem_read(errno_ptr, &mut eb).unwrap();
     assert_eq!(
@@ -1549,7 +1539,8 @@ fn test_js_write_u8_u16_safe_int_and_jni_hook_return_this_refcount() {
         }
 
         // 3) format_js_error 遇到 message/stack getter 二次抛错时不得遗留悬空异常污染后续 JS 执行
-        const hookCode = 0xdead1400;
+        const hookCode = emu.mem.alloc(0x1000);
+        emu.mem.protect(hookCode, 0x1000, "rwx");
         emu.mem.patchAsm(hookCode, "mov x0, #99; ret");
         emu.hook.replace(hookCode, () => {
             const badErr = new Error("base");

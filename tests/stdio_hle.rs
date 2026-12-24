@@ -48,7 +48,7 @@ fn stdio_fopen_fread_fgets_fscanf_fseek_fwrite_end_to_end() {
     emu.uc_mut().mem_write(p_mode_r, b"r\0").unwrap();
     emu.uc_mut().mem_write(p_mode_w, b"wb\0").unwrap();
     emu.uc_mut()
-        .mem_write(p_wpath, b"/data/local/tmp/out.bin\0")
+        .mem_write(p_wpath, b"/data/user/0/com.example.app/files/out.bin\0")
         .unwrap();
     emu.uc_mut().mem_write(p_fmt1, b"%[^:]:%d\n\0").unwrap();
     emu.uc_mut().mem_write(p_fmt2, b"%[^:]:0x%x\n\0").unwrap();
@@ -111,7 +111,7 @@ fn stdio_fopen_fread_fgets_fscanf_fseek_fwrite_end_to_end() {
     assert_eq!(emu.call_address(fn_fwrite, &[p_buf, 1, 13, wfp]).unwrap(), 13);
     assert_eq!(emu.call_address(fn_fclose, &[wfp]).unwrap(), 0);
     assert_eq!(
-        emu.vfs().get_overlay_file("/data/local/tmp/out.bin"),
+        emu.vfs().get_overlay_file("/data/user/0/com.example.app/files/out.bin"),
         Some(b"RUNIDBG_STDIO".as_slice())
     );
 
@@ -203,7 +203,7 @@ fn stdio_fgetc_ungetc_getline_fileno_and_freopen() {
     let p_ffmt = scratch + 0x460;
     let p_tag = scratch + 0x480;
     emu.uc_mut()
-        .mem_write(p_fpath, b"/data/local/tmp/fmt.txt\0")
+        .mem_write(p_fpath, b"/data/user/0/com.example.app/files/fmt.txt\0")
         .unwrap();
     emu.uc_mut().mem_write(p_mode_w, b"w\0").unwrap();
     emu.uc_mut().mem_write(p_ffmt, b"id=%d tag=%s\n\0").unwrap();

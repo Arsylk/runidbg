@@ -92,7 +92,7 @@ fn test_mmu_vma_mmap_mprotect_and_proc_maps() {
         .unwrap();
 
     let maps = mem.format_proc_maps();
-    assert!(maps.contains("[heap]"), "maps 应包含 [heap]:\n{maps}");
+    assert!(maps.contains("[anon:scudo:primary]"), "maps 应包含堆:\n{maps}");
     assert!(
         maps.contains("r-xp") && maps.contains("/system/lib64/libdemo.so"),
         "maps 应包含分裂后的 r-xp 区间:\n{maps}"
@@ -144,8 +144,8 @@ fn test_svc_syscall_open_read_proc_status_and_getpid() {
         0xAA16_03E0,                    // mov x0, x22
         mov_imm(8, SYS_CLOSE as u16),   // x8 = SYS_CLOSE
         svc0,
-        // 4. clock_gettime(CLOCK_MONOTONIC=1, timespec_ptr)
-        mov_imm(0, 1),
+        // 4. clock_gettime(CLOCK_REALTIME=0, timespec_ptr)
+        mov_imm(0, 0),
         0xAA15_03E1,                    // mov x1, x21
         mov_imm(8, SYS_CLOCK_GETTIME as u16),
         svc0,
@@ -413,7 +413,7 @@ fn test_dynamic_linker_init_array_irelative_and_hle_trampoline() {
         .expect("执行 entry_fn 失败");
 
     let prop_len = uc.reg_read(RegisterARM64::X0).unwrap();
-    assert_eq!(prop_len, 2, "ro.build.version.sdk ('30') 长度应为 2");
+    assert_eq!(prop_len, 2, "ro.build.version.sdk ('33') 长度应为 2");
 
     let mut ptr_bytes = [0u8; 8];
     uc.mem_read(out_slot_addr, &mut ptr_bytes).unwrap();
@@ -422,5 +422,5 @@ fn test_dynamic_linker_init_array_irelative_and_hle_trampoline() {
 
     let mut val_bytes = [0u8; 3];
     uc.mem_read(alloc_buf_ptr, &mut val_bytes).unwrap();
-    assert_eq!(&val_bytes, b"30\0");
+    assert_eq!(&val_bytes, b"33\0");
 }

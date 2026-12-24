@@ -2,6 +2,33 @@
 
 All notable changes to `runidbg` and `runidbg-zygisk` are documented in this file.
 
+## [Unreleased]
+
+### A process image like the phone's (`src/loader/{layout,sys_stubs,process_image}.rs`, `src/memory.rs`)
+- **libc functions live in libc.** Imports, `dlsym`, `dladdr` and the symbol table in memory give one address inside the `r-xp` segment of the library that exports the function, with ordinary code there. Before, imports pointed to an unnamed block at `0x10000000`. Hooks by name, call log, gdb, crash reports and traces work as before; a trace still shows one instruction per call.
+- **Export lists of Android 14** for bionic, `liblog` and the public NDK libraries. `dlsym` of a name nobody exports gives `NULL` and `undefined symbol: …`; before it gave a function for any name. An exported function the emulator does not model exists and is reported when called.
+- **`/proc/self/maps` shows an app process**: `app_process64`, `linker64`, `libart.so`, bionic from its APEX, the NDK libraries, `[vdso]` (a working ELF), `[vvar]`, ART's heaps, boot image and JIT cache, scudo, `[anon:stack_and_tls:…]`, `[anon:.bss]`. No emulator block is listed. ELF segments, `stat` and the bytes `open` gives agree. `PT_GNU_RELRO` is read-only after relocation.
+- **Mappings nobody models** (ART's heaps, `boot.oat`, `[vvar]`) take no memory; an access is reported in `emu.diag.report().unmodelledMemory`.
+- **`r_debug` and `link_map`**, `dl_iterate_phdr` and maps list the same libraries with the same paths. A library loaded without `guestPath` lies in the app's library directory instead of `/data/local/tmp`; with one, it shows that path everywhere.
+- **`dlopen` follows linker namespaces**: public system libraries open, `libart.so` gives bionic's error text.
+- **Initial stack** with arguments, environment and a complete auxiliary vector, as the kernel writes it.
+- `JNIEnv` and `JavaVM` functions lie in `libart.so`, their tables in its data.
+- **Addresses changed** to 39-bit ones such as a phone gives (`src/loader/layout.rs`): the first library of the app is at `0x7396400000` instead of `0x40000000`, the heap at `0x7180010000` instead of `0x50000000`. Scripts should use `module.base`. Tapes of older versions are refused.
+- Added `emu.mem.regions()`: the mappings, with name, permissions and how much of each has memory.
+- `dynarmic` reaches the whole address space at full speed; `hypervisor` packs it into 36 bits (not tested on a Mac).
+
+### The files of a phone, with an app's rights (`src/os/{procfs,files,file_calls}.rs`)
+- **One table of system files** answers `open`, `stat`, `access`, `readlink`, `opendir` and the script API. It has `/proc/self/*` of a GKI 6.1 kernel (`stat`, `statm`, `smaps`, `mounts`, `mountinfo`, `cgroup`, `attr/current`, `limits`, `auxv`, `mem`, `ns/*`, …), the same for every thread under `task/<tid>`, `/proc/thread-self`, `/proc/sys`, `/sys/devices/system/cpu` with frequencies and `midr_el1`, `/dev` with real device nodes, `/system`, `/product`, `/vendor` and `/apex` with their links.
+- **What Android 14 refuses an app is refused**, checked against the policy of `android-14.0.0_r55`: `/proc/{version,stat,uptime,loadavg,…}`, `/proc/net/*`, `/proc/sys/vm/*` and `/sys/class/net` give `EACCES`; `/`, `/data`, `/data/data`, `/dev` and `/system/bin` cannot be listed; other processes do not exist. Files of `/proc/self` belong to root until the app calls `prctl(PR_SET_DUMPABLE, 1)`, so `mem`, `auxv` and `environ` need that first.
+- **Writes stay where an app may write.** `/system` is read-only (`EROFS`), other places give `EACCES`, a missing parent directory `ENOENT`. New files get their mode and the umask, `chmod` works, an open file outlives `unlink`. **Guest code can no longer create files in `/data/local/tmp`**; `emu.vfs.writeFile` still puts files anywhere.
+- **`stat` is complete**: owner, link count, times, device of the mount table that `/proc/self/mounts` and `statfs` show.
+- System files whose bytes are not modelled (fonts, `framework.jar`, …) exist; reading one fails with `EIO` and is reported.
+- `emu.vfs.setDevice` takes the process as well: `pid`, `ppid`, `uid`, `timeMs`, `uptimeMs`, `processName`, `nativeLibDir`, `apkPath`, and `bootId`, `bootloader`, `radio`, `buildTimeMs`, `buildHost`, `buildUser`, `properties`, `environment`. `deviceProfile()` returns them; tapes keep them.
+- **Device presets are dexrs' ones**, from the vendors' published firmware: `pixel5` is Android 13 with kernel 4.19 now, `pixel8pro` runs kernel 5.15. Properties an app cannot read (`ro.debuggable`, `ro.secure`, `ro.serialno`, …) are empty, and `/proc` has the lines of the device's kernel version.
+- A search path of `Emu.create` no longer shows up under `/system`, unless it is a copy of `system` or `system/lib64` by its name; `mountOverlay` mounts any other.
+- Added `emu.vfs.stat(path, follow)`. `readFile`, `listDir` and `exists` answer for `/proc`, `/sys`, `/dev` and `/system` too, with the rights of the app. A file the host writes over a system path replaces it.
+- `CLOCK_MONOTONIC` and `System.nanoTime()` count from boot; they gave Unix time. The CPU time clocks count from the start of the process.
+
 ## [v0.7.1] - 2026-12-17
 
 ### Unified RW `mountRoot` VFS & Two-Process Co-Emulation Support (`src/os/vfs.rs`, `src/os/syscalls.rs`, `src/script/*`)

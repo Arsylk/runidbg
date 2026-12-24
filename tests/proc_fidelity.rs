@@ -6,7 +6,7 @@
 use runidbg_arm64_emu_tracer::backend::BackendWithData;
 use runidbg_arm64_emu_tracer::emulator::AndroidEmulatorBuilder;
 use runidbg_arm64_emu_tracer::memory::guest_file_identity;
-use runidbg_arm64_emu_tracer::os::syscall::{makedev, stat_dev_ino};
+use runidbg_arm64_emu_tracer::os::process::SigAction;
 use runidbg_arm64_emu_tracer::os::DeviceProfile;
 
 /// Parse a `Field:\t<num> kB`-style status line into its integer kB value.
@@ -39,7 +39,7 @@ fn status_field_order_matches_kernel_array_c() {
     // task_cap/task_seccomp/task_cpus_allowed/cpuset/task_context_switch_counts.
     let order = [
         "Name:", "Umask:", "State:", "Tgid:", "Ngid:", "Pid:", "PPid:", "TracerPid:", "Uid:",
-        "Gid:", "FDSize:", "Groups:", "NStgid:", "NSpid:", "NSpgid:", "NSsid:", "VmPeak:",
+        "Gid:", "FDSize:", "Groups:", "VmPeak:",
         "VmSize:", "VmLck:", "VmPin:", "VmHWM:", "VmRSS:", "RssAnon:", "RssFile:", "RssShmem:",
         "VmData:", "VmStk:", "VmExe:", "VmLib:", "VmPTE:", "VmSwap:", "CoreDumping:", "THP_enabled:",
         "Threads:", "SigQ:", "SigPnd:", "ShdPnd:", "SigBlk:", "SigIgn:", "SigCgt:", "CapInh:",
@@ -99,8 +99,10 @@ fn status_app_process_values() {
     // Pixel 8 Pro has 9 cores -> mask 1ff, list 0-8.
     assert!(status.contains("Cpus_allowed:\t1ff\n"), "{status}");
     assert!(status.contains("Cpus_allowed_list:\t0-8\n"), "{status}");
-    // Groups: uid 10123 (appid 123) -> cache gid 20123, shared gid 50123; trailing space.
-    assert!(status.contains("Groups:\t20123 50123 \n"), "{status}");
+    // uid 10123: internet, everybody, cache gid 20123, shared gid 50123; trailing space.
+    assert!(status.contains("Groups:\t3003 9997 20123 50123 \n"), "{status}");
+    // GKI kernels are built without PID namespaces.
+    assert!(!status.contains("NSpid:"), "{status}");
 }
 
 #[test]
@@ -140,7 +142,11 @@ fn status_threads_matches_task_dir() {
 #[test]
 fn status_signal_mirror_reflects_masks() {
     let mut emu = AndroidEmulatorBuilder::new().build().expect("build emu");
-    emu.vfs_mut().set_signal_summary(0x0000_0000_dead_beef, 0x4, 0x0000_0000_0000_8000);
+    let process = &mut emu.vfs_mut().process;
+    process.sigmask = 0xdead_beef;
+    let action = |handler| SigAction { handler, ..Default::default() };
+    process.sigactions.insert(3, action(1)); // SIG_IGN
+    process.sigactions.insert(16, action(0x1000));
     let data = emu.cpu().get_data();
     let status = data.vfs.proc_status(&data.mem);
     assert!(status.contains("SigBlk:\t00000000deadbeef\n"), "{status}");
@@ -149,14 +155,12 @@ fn status_signal_mirror_reflects_masks() {
 }
 
 #[test]
-fn maps_hides_internal_emu_tags_but_debug_keeps_them() {
+fn maps_shows_no_emulator_mappings() {
     let emu = AndroidEmulatorBuilder::new().build().expect("build emu");
     let data = emu.cpu().get_data();
     let guest = data.mem.format_proc_maps();
-    let debug = data.mem.format_proc_maps_internal();
     assert!(!guest.contains("[emu:"), "guest maps must not leak internal tags:\n{guest}");
     assert!(!guest.contains("[anon]"), "guest maps must not show literal [anon]:\n{guest}");
-    assert!(debug.contains("[emu:"), "internal maps must keep emu tags for crash reports:\n{debug}");
 }
 
 #[test]
@@ -185,7 +189,7 @@ fn maps_lines_are_page_aligned_and_well_formed() {
 fn maps_file_backed_entries_share_deterministic_inode() {
     let emu = AndroidEmulatorBuilder::new().build().expect("build emu");
     let maps = emu.cpu().get_data().mem.format_proc_maps();
-    let lib = "/system/lib64/libc.so";
+    let lib = "/apex/com.android.runtime/lib64/bionic/libc.so";
     let (_maj, _min, expected_ino) = guest_file_identity(lib);
     let mut seen = 0usize;
     for line in maps.lines().filter(|l| l.ends_with(lib)) {
@@ -200,10 +204,9 @@ fn maps_file_backed_entries_share_deterministic_inode() {
     }
     assert!(seen >= 1, "expected at least one {lib} mapping:\n{maps}");
     // maps inode must agree with what stat() would report for the same path.
-    let (stat_dev, stat_ino) = stat_dev_ino(Some(lib));
     let (maj, min, _) = guest_file_identity(lib);
-    assert_eq!(stat_ino, expected_ino, "stat() and maps must agree on inode");
-    assert_eq!(stat_dev, makedev(maj, min), "stat() st_dev must match maps dev:inode");
+    let st = emu.vfs().stat("/system/lib64/libc.so", true).expect("the link leads to the library");
+    assert_eq!((st.dev, st.ino), ((maj, min), expected_ino), "stat() and maps must agree");
 }
 
 #[test]
@@ -213,7 +216,7 @@ fn maps_anonymous_entries_use_zero_dev_inode() {
     // Any line whose name column is empty (unnamed anon) or a [..] pseudo-name must show 00:00 0.
     for line in maps.lines() {
         let is_file = line.split_whitespace().nth(5).is_some_and(|n| n.starts_with('/'));
-        if !is_file {
+        if !is_file && !line.is_empty() {
             assert!(line.contains(" 00:00 0 "), "anon mapping must be 00:00 0: {line:?}");
         }
     }

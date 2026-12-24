@@ -66,7 +66,7 @@ const emu = Emu.create({
 // 随时查看 guest 堆布局指纹与关键分配点，排查跨跑地址变化：
 console.log(JSON.stringify(emu.heapLayout(50), null, 2));
 ```
-应用 `device` 后自动同步 30+ 项 Android 系统属性、`/proc/cpuinfo`、`/proc/meminfo`、`/proc/version`、`/sys/devices/system/cpu/online|possible`、`uname` 与 JNI `android/os/Build.*` 静态字段。
+应用 `device` 后自动同步 30+ 项 Android 系统属性、`/proc/cpuinfo`、`/proc/meminfo`、`/proc/self/*`、`/sys/devices/system/cpu/*`、`uname` 与 JNI `android/os/Build.*` 静态字段。
 
 > **PRNG 桩说明**：HLE `rand()`/`random()`/`srand()`/`srandom()` 使用确定性 `xorshift64*` 实现（非真 glibc TYPE_3 状态机），首次触发会在日志打印一次提醒；如需自定义序列可用 `emu.hook.importReplace("rand", ...)` 替换。
 

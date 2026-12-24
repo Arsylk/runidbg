@@ -206,7 +206,7 @@ fn epoll_eventfd_pipe_and_virtual_nic_ioctl() {
     assert_eq!(invoke_svc(&mut emu, svc_pc, SYS_READ, &[rfd as u64, scratch + 0x340, 16]), 4);
     assert_eq!(&read_mem(&emu, scratch + 0x340, 4), b"WAKE");
 
-    // 3. 虚拟网卡 ioctl(SIOCGIFADDR / SIOCGIFHWADDR) 与 /proc/net/route
+    // 3. 虚拟网卡 ioctl(SIOCGIFADDR / SIOCGIFHWADDR)
     let ifr = scratch + 0x400;
     let mut ifreq = [0u8; 40];
     ifreq[..5].copy_from_slice(b"wlan0");
@@ -217,12 +217,9 @@ fn epoll_eventfd_pipe_and_virtual_nic_ioctl() {
     assert_eq!(invoke_svc(&mut emu, svc_pc, SYS_IOCTL, &[3, SIOCGIFHWADDR, ifr]), 0);
     assert_eq!(read_mem(&emu, ifr + 18, 6), vec![0x02, 0x1a, 0x2b, 0x3c, 0x4d, 0x5e]);
 
-    let route_fd = {
-        let d = emu.uc_mut().get_data_mut();
-        d.vfs.open("/proc/net/route", &d.mem) as i32
-    };
-    let route_txt = String::from_utf8(emu.vfs_mut().read(route_fd, 512).unwrap()).unwrap();
-    assert!(route_txt.contains("wlan0"));
+    // SELinux keeps apps from reading /proc/net.
+    let d = emu.uc_mut().get_data_mut();
+    assert_eq!(d.vfs.open("/proc/net/route", &d.mem), -13);
 }
 
 #[cfg(feature = "js")]

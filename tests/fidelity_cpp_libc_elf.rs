@@ -537,13 +537,13 @@ fn all_device_profiles_and_aliases_sync_sysconf_properties_and_jni_build() {
     use runidbg_arm64_emu_tracer::os::DeviceProfile;
 
     let cases: &[(&[&str], &str, u32, &str)] = &[
-        (&["pixel8pro", "pixel-8-pro", "pixel_8_pro", "husky"], "Pixel 8 Pro", 9, "Google Tensor G3"),
-        (&["pixel5", "pixel-5", "pixel_5", "redfin", "default"], "Pixel 5", 8, "Qualcomm"),
-        (&["s24ultra", "s24-ultra", "galaxy-s24-ultra", "galaxys24ultra", "samsung_s24_ultra", "e3q"], "SM-S928B", 8, "Qualcomm"),
-        (&["xiaomi14", "xiaomi-14", "xiaomi_14", "houji"], "23127PN0CC", 8, "Qualcomm"),
+        (&["pixel8pro", "pixel-8-pro", "pixel_8_pro", "husky"], "Pixel 8 Pro", 9, "CPU part\t: 0xd4e\n"),
+        (&["pixel5", "pixel-5", "pixel_5", "redfin", "default"], "Pixel 5", 8, "CPU part\t: 0x804\n"),
+        (&["s24ultra", "s24-ultra", "galaxy-s24-ultra", "galaxys24ultra", "samsung_s24_ultra", "e3q"], "SM-S928B", 8, "CPU part\t: 0xd82\n"),
+        (&["xiaomi14", "xiaomi-14", "xiaomi_14", "houji"], "23127PN0CG", 8, "CPU part\t: 0xd82\n"),
     ];
 
-    for &(aliases, expected_model, expected_cores, expected_hw_sub) in cases {
+    for &(aliases, expected_model, expected_cores, expected_core) in cases {
         for &alias in aliases {
             let profile = DeviceProfile::from_preset(alias)
                 .unwrap_or_else(|| panic!("preset alias `{alias}` must resolve"));
@@ -551,7 +551,7 @@ fn all_device_profiles_and_aliases_sync_sysconf_properties_and_jni_build() {
             assert_eq!(profile.cpu_cores, expected_cores, "alias `{alias}`");
 
             let props = profile.to_properties();
-            assert_eq!(props.get("ro.arch").map(String::as_str), Some("arm64"));
+            assert_eq!(props.get("ro.debuggable").map(String::as_str), Some(""), "apps cannot read it");
             assert_eq!(
                 props.get("ro.product.system.model").map(String::as_str),
                 Some(expected_model)
@@ -561,8 +561,8 @@ fn all_device_profiles_and_aliases_sync_sysconf_properties_and_jni_build() {
                 Some(profile.fingerprint.as_str())
             );
             assert!(
-                profile.render_proc_cpuinfo().contains(expected_hw_sub),
-                "cpuinfo for `{alias}` should contain `{expected_hw_sub}`"
+                profile.render_proc_cpuinfo().contains(expected_core),
+                "cpuinfo for `{alias}` should contain `{expected_core}`"
             );
 
             let mut emu = AndroidEmulatorBuilder::new()

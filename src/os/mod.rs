@@ -1,15 +1,26 @@
 pub mod cpu_spec;
 pub mod device;
+pub mod file_calls;
+pub mod files;
 pub mod net;
+pub mod process;
+mod process_calls;
+pub mod procfs;
+pub mod seccomp;
+pub mod signal;
 pub mod syscall;
+pub mod sysconf;
 pub mod task;
 pub mod threads;
+pub mod tz;
+pub mod usermem;
 pub mod vfs;
 
 pub use cpu_spec::{CpuCore, CpuSpec};
-pub use device::DeviceProfile;
+pub use device::{DeviceProfile, MemInfo, ProcessIdentity};
+pub use files::FileStat;
 pub use net::{NetConfig, NetManager, PacketRecord, VirtualNic};
-pub use syscall::{attach_syscall_hook, attach_syscall_hook_with_interceptor, dispatch_syscall};
+pub use syscall::{attach_syscall_hook, attach_syscall_hook_with_interceptor, dispatch_syscall, handle_svc};
 pub use task::{Task, TaskScheduler, TaskState};
 pub use threads::{ThreadBudget, ThreadMode, ThreadOutcome, ThreadReport};
 pub use vfs::VirtualFs;

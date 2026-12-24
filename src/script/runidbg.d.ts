@@ -58,6 +58,36 @@ interface DeviceProfileConfig {
   carrierMccMnc?: string;
   serialNo?: string;
   androidId?: string;
+  bootId?: string;
+  bootloader?: string;
+  /** Baseband version (`gsm.version.baseband`). */
+  radio?: string;
+  /** Build time of the system image, Unix milliseconds. */
+  buildTimeMs?: number;
+  buildHost?: string;
+  buildUser?: string;
+  /**
+   * System properties that replace or extend the ones derived from the fields above. An empty string
+   * means that the app cannot read the property.
+   */
+  properties?: Record<string, string>;
+  /** Process id; the main thread has the same id. */
+  pid?: number;
+  ppid?: number;
+  /** The group ids follow it. */
+  uid?: number;
+  /** Wall clock at the start of the process, Unix milliseconds. */
+  timeMs?: number;
+  /** Time since boot at that moment (`CLOCK_MONOTONIC`, `CLOCK_BOOTTIME`), milliseconds. */
+  uptimeMs?: number;
+  /** `argv[0]`, when it is not the package name. */
+  processName?: string;
+  /** All environment variables, in order. */
+  environment?: Record<string, string>;
+  /** `ApplicationInfo.nativeLibraryDir`. */
+  nativeLibDir?: string;
+  /** `ApplicationInfo.sourceDir`. */
+  apkPath?: string;
 }
 
 type EmuBackendKind = "unicorn" | "dynarmic" | "kvm" | "hypervisor" | "hyper";
@@ -99,8 +129,8 @@ interface EmuOptions {
   net?: boolean | NetOptions;
   /**
    * 冻结 guest 堆布局（等同于 CLI `runidbg-cli run --freeze-layout`）：
-   * 开启后，`emu.mem.alloc()` 会自动改用独立的 `[host-scratch]` 区（0x6400_0000+），
-   * 不再占用 guest `malloc/calloc/realloc` 所在的 0x5000_0000 堆空间，
+   * 开启后，`emu.mem.alloc()` 会自动改用独立的 `[host-scratch]` 区，
+   * 不再占用 guest `malloc/calloc/realloc` 所在的堆空间，
    * 确保“先跑找地址、再挂 Hook 重跑”的两遍法 guest 堆地址 100% 稳定。
    */
   freezeLayout?: boolean;
@@ -540,12 +570,17 @@ interface HeapLayoutInfo {
 interface MemNamespace {
   /** 分配内存（当 `freezeLayout` 开启时自动分配在独立 `[host-scratch]` 区，不扰动 guest 堆布局） */
   alloc(size: number): number;
-  /** 强制在独立 `[host-scratch]` 区（0x6400_0000+）分配宿主临时缓冲，绝不影响 guest `malloc` 地址布局 */
+  /** 强制在独立 `[host-scratch]` 区分配宿主临时缓冲，绝不影响 guest `malloc` 地址布局 */
   allocScratch(size: number): number;
   /** 动态切换是否将 `emu.mem.alloc()` 隔离到 `[host-scratch]` */
   setFreezeLayout(freeze: boolean): void;
   /** 查询当前堆布局指纹与关键 guest 分配点列表 */
   heapLayout(limit?: number): HeapLayoutInfo;
+  /**
+   * The mappings of the process as `/proc/self/maps` lists them, by address. `resident` is how many
+   * bytes have memory: 0 for ART's heaps and the like until something touches them.
+   */
+  regions(): { base: number; size: number; perms: string; name: string; resident: number }[];
   free(addr: number | bigint): boolean;
   heapUsed(): number;
   readBytes(addr: number | bigint, len: number): Uint8Array;
@@ -637,9 +672,37 @@ interface VfsTimeInfo {
   useRealClock: boolean;
 }
 
+/** What `stat` reports, or why it failed. */
+type VfsStat =
+  | {
+      /** File type and permission bits, as in `st_mode`. */
+      mode: number;
+      uid: number;
+      gid: number;
+      size: number;
+      ino: number;
+      /** `st_dev` and `st_rdev`. */
+      dev: number;
+      rdev: number;
+      nlink: number;
+      /** Unix seconds. */
+      mtime: number;
+      /** Target, when the path is a symbolic link. */
+      link?: string;
+      errno?: undefined;
+    }
+  | { errno: number; link?: string };
+
+/**
+ * The file system. `readFile`, `listDir`, `exists` and `stat` answer what the app itself gets,
+ * `/proc`, `/sys`, `/system` and `/dev` included: what SELinux or the mode bits refuse an app is
+ * refused here too. `writeFile`, `mkdir`, `unlink` and `hide` are the host's and work everywhere; a
+ * file written over a system path replaces it. All of them may be called from callbacks.
+ */
 interface VfsNamespace {
   setProperty(key: string, value: string): void;
   writeFile(guestPath: string, data: string | Uint8Array): void;
+  /** `null` when the app cannot read the file; `stat(path)` tells why. */
   readFile(guestPath: string): Uint8Array | null;
   mountOverlay(guestDir: string, hostDir: string): void;
   mountRoot(hostDir: string): void;
@@ -647,7 +710,10 @@ interface VfsNamespace {
   hide(guestPath: string): void;
   mkdir(guestPath: string): boolean;
   exists(guestPath: string): boolean;
+  /** `null` when the app cannot list the directory. */
   listDir(guestPath: string): string[] | null;
+  /** `stat`, or `lstat` with `follow` false. */
+  stat(guestPath: string, follow?: boolean): VfsStat;
   setPackageName(pkg: string): void;
   /** 设置虚拟时间（Unix 秒，或 `{ sec, nsec }` 精确结构），同时关闭 `useRealClock` */
   setTime(unixSecs: number | { sec: number | bigint | string; nsec?: number | bigint | string }): void;
@@ -680,7 +746,9 @@ interface VfsNamespace {
   setRealtimeOffsetNs(offsetNs: bigint | number | string): void;
   useRealClock(enabled?: boolean): void;
   setDevice(presetOrConfig: DevicePresetName | DeviceProfileConfig): void;
-  deviceProfile(): Required<Omit<DeviceProfileConfig, "preset">>;
+  /** The values in force. `timeMs` and `uptimeMs` are the current ones. */
+  deviceProfile(): Required<Omit<DeviceProfileConfig, "preset" | "nativeLibDir" | "apkPath">> &
+    Pick<DeviceProfileConfig, "nativeLibDir" | "apkPath">;
   /** 按 `AT_*` 类型覆写 `getauxval(type)` 返回值（如 `16 = AT_HWCAP`, `26 = AT_HWCAP2`） */
   setAuxv(atType: number, value: number | bigint): void;
   /** 为 `popen(cmd, mode)` 注入自定义命令输出（未配置命令默认返回空输出流） */
@@ -765,6 +833,8 @@ interface DiagReport {
   missingHle: Record<string, number>;
   missingJniFields: Record<string, number>;
   missingAuxv: Record<string, number>;
+  /** Mappings read or written although their real content is not modelled (ART heaps, `boot.oat`), by name in maps. */
+  unmodelledMemory: Record<string, number>;
 }
 
 interface DiagNamespace {

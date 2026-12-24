@@ -60,9 +60,16 @@ console.log("EnvDiag:", JSON.stringify(emu.diag.report(), null, 2));
   - `emu.vfs.unlink(path)` / `emu.vfs.mkdir(path)` / `emu.vfs.exists(path)` / `emu.vfs.listDir(path)`.
   - `emu.vfs.setPackageName("com.example.app")` — updates canonical `/data/data/<pkg>` → `/data/user/0/<pkg>` path aliasing at runtime.
   - All `emu.vfs.*` helpers (`setProperty`, `writeFile`/`writeText`/`writeBytes`, `readFile`, `mountRoot`, `hide`, `unlink`, `mkdir`, `exists`, `listDir`, `setPackageName`) are re-entrancy-safe inside hooks and JNI callbacks.
+  - `emu.vfs.stat(path, follow = true)` — `{mode, uid, gid, size, ino, dev, rdev, nlink, mtime, link?}` or `{errno}`.
+  - `readFile`, `listDir`, `exists` and `stat` answer what the app gets, system files included: `/proc/version`, `/proc/net/*` or a listing of `/data` are refused (`null`, `errno` 13) as on Android 14. `writeFile`, `mkdir`, `unlink` and `hide` are the host's and work everywhere; write a file over a system path to change what the guest reads.
+  - Guest code writes only to its data directory and `/sdcard`. `/proc/self/mem`, `auxv` and `environ` open after `prctl(PR_SET_DUMPABLE, 1)`.
+  - A warning `the content of this system file is not modelled` means the guest read a file such as `framework.jar`: provide it with `writeFile` or `mountOverlay("/system", dir)`.
+- Addresses are those of a 64-bit app process: libraries from `0x7396400000`, the heap from `0x7180010000`. Use `module.base` and `emu.mem.regions()`; do not use `&`, `|` or `>>>` on addresses, JavaScript cuts them to 32 bits (`Math.floor(a / 4096) * 4096`, or `BigInt`).
+- `emu.vfs.setDevice({ preset, pid, uid, timeMs, uptimeMs, processName, nativeLibDir, apkPath, bootId, properties, ... })` sets device and process at once; `/proc`, clocks, properties, `uname` and `Build` follow.
 - `missingProperties`: `emu.vfs.setProperty(key, val)` or `emu.vfs.setDevice(...)`
 - `missingSyscalls`: `emu.hook.syscall(nr, (ctx, nr) => retVal)`
 - `missingJni`: `emu.jni.hook("pkg/Class", { method(a, b) { ... } })`
+- `unmodelledMemory`: the guest read or wrote a mapping whose real content is not known (ART's heaps, `boot.oat`), by its name in maps
 - Auto-generate stub boilerplate: `console.log(emu.diag.generatePatchJs())`
 
 ### Built-in libc Data Symbols (`STT_OBJECT`), Byte-Exact `zlib`, & Registered Natives
