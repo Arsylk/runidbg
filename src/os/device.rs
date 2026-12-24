@@ -44,6 +44,23 @@ impl Default for DeviceProfile {
 }
 
 impl DeviceProfile {
+    /// The ART `OatHeader::kOatVersion` string ("NNN\0") this device's platform `libart.so`
+    /// reports, or `None` when the build's OAT version is not verifiable from AOSP (then the
+    /// synthetic `libart.so` is omitted rather than guessed). Keyed on the verified
+    /// platform build -> OAT-version mapping, not on any sample.
+    ///
+    /// Verified against AOSP `platform/art` `runtime/oat.h` `kOatVersion` and the source.android.com
+    /// build-number table:
+    /// - `AP2A.240805.005` == `android-14.0.0_r55` (Pixel 8 Pro et al.) -> OAT "241"
+    ///   (`android-14.0.0_r1` = "230"; `android-14.0.0_r29`/qpr2 = "239"; `r55` resolves to the
+    ///   `android14-qpr3-release` commit; "244" is `android-15.0.0_r1`).
+    pub fn oat_version(&self) -> Option<[u8; 4]> {
+        match self.build_id.as_str() {
+            "AP2A.240805.005" => Some(*b"241\0"),
+            _ => None,
+        }
+    }
+
     /// Google Pixel 5 (redfin, Android 11 / API 30) —— 默认兼容模板
     pub fn pixel_5() -> Self {
         Self {
@@ -198,15 +215,20 @@ impl DeviceProfile {
         }
     }
 
-    /// 按预设名称创建设备画像（支持 `pixel5`、`pixel8pro`、`s24ultra`、`xiaomi14`）
+    /// 按预设名称创建设备画像（支持 `pixel5`、`pixel8pro`、`s24ultra`、`xiaomi14` 及常见别名，忽略 `-`/`_`/空格与大小写）
     pub fn from_preset(name: &str) -> Option<Self> {
-        match name.trim().to_ascii_lowercase().as_str() {
-            "default" | "pixel5" | "pixel_5" | "redfin" => Some(Self::pixel_5()),
-            "pixel8pro" | "pixel_8_pro" | "husky" => Some(Self::pixel_8_pro()),
-            "s24ultra" | "s24_ultra" | "samsung_s24_ultra" | "e3q" => {
+        let normalized: String = name
+            .chars()
+            .filter(|c| !matches!(c, '_' | '-' | ' '))
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        match normalized.as_str() {
+            "default" | "pixel5" | "redfin" => Some(Self::pixel_5()),
+            "pixel8pro" | "husky" => Some(Self::pixel_8_pro()),
+            "s24ultra" | "galaxys24ultra" | "samsungs24ultra" | "samsunggalaxys24ultra" | "e3q" => {
                 Some(Self::samsung_s24_ultra())
             }
-            "xiaomi14" | "xiaomi_14" | "houji" => Some(Self::xiaomi_14()),
+            "xiaomi14" | "houji" => Some(Self::xiaomi_14()),
             _ => None,
         }
     }
@@ -214,22 +236,57 @@ impl DeviceProfile {
     /// 将当前设备画像导出为完整的 Android 系统属性表
     pub fn to_properties(&self) -> HashMap<String, String> {
         let mut p = HashMap::new();
+        p.insert("ro.arch".into(), "arm64".into());
         p.insert("ro.product.brand".into(), self.brand.clone());
+        p.insert("ro.product.system.brand".into(), self.brand.clone());
         p.insert("ro.product.manufacturer".into(), self.manufacturer.clone());
+        p.insert(
+            "ro.product.system.manufacturer".into(),
+            self.manufacturer.clone(),
+        );
         p.insert("ro.product.model".into(), self.model.clone());
+        p.insert("ro.product.system.model".into(), self.model.clone());
         p.insert("ro.product.device".into(), self.device.clone());
+        p.insert("ro.product.system.device".into(), self.device.clone());
         p.insert("ro.product.name".into(), self.product.clone());
+        p.insert("ro.product.system.name".into(), self.product.clone());
         p.insert("ro.product.board".into(), self.board.clone());
         p.insert("ro.product.cpu.abi".into(), self.abi.clone());
         p.insert("ro.product.cpu.abilist".into(), self.abi_list.clone());
-        p.insert("ro.product.cpu.abilist64".into(), self.abi.clone());
+        let abis_64: Vec<&str> = self
+            .abi_list
+            .split(',')
+            .map(str::trim)
+            .filter(|s| s.contains("64"))
+            .collect();
+        let abis_32: Vec<&str> = self
+            .abi_list
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains("64"))
+            .collect();
+        p.insert(
+            "ro.product.cpu.abilist64".into(),
+            if abis_64.is_empty() {
+                self.abi.clone()
+            } else {
+                abis_64.join(",")
+            },
+        );
+        p.insert("ro.product.cpu.abilist32".into(), abis_32.join(","));
         p.insert("ro.hardware".into(), self.hardware.clone());
         p.insert("ro.board.platform".into(), self.soc_platform.clone());
         p.insert("ro.build.fingerprint".into(), self.fingerprint.clone());
+        p.insert(
+            "ro.system.build.fingerprint".into(),
+            self.fingerprint.clone(),
+        );
         p.insert("ro.build.id".into(), self.build_id.clone());
         p.insert("ro.build.display.id".into(), self.build_display.clone());
         p.insert("ro.build.version.release".into(), self.android_release.clone());
         p.insert("ro.build.version.sdk".into(), self.sdk_int.to_string());
+        p.insert("ro.build.version.codename".into(), "REL".into());
+        p.insert("ro.product.first_api_level".into(), self.sdk_int.to_string());
         p.insert("ro.build.version.incremental".into(), self.incremental.clone());
         p.insert(
             "ro.build.version.security_patch".into(),
@@ -271,10 +328,11 @@ impl DeviceProfile {
                 self.cpu_implementer, self.cpu_part
             ));
         }
-        out.push_str(&format!(
-            "Hardware\t: Qualcomm Technologies, Inc {}\n",
-            self.soc_platform
-        ));
+        let hw_desc = match self.soc_platform.as_str() {
+            "zuma" => "Google Tensor G3 (zuma)".to_string(),
+            other => format!("Qualcomm Technologies, Inc {other}"),
+        };
+        out.push_str(&format!("Hardware\t: {hw_desc}\n"));
         out
     }
 

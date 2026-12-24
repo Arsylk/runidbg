@@ -135,9 +135,9 @@ fn test_svc_syscall_open_read_proc_status_and_getpid() {
         mov_imm(8, SYS_OPENAT as u16),  // x8 = SYS_OPENAT
         svc0,                           // svc #0 -> x0 = fd
         0xAA00_03F6,                    // mov x22, x0 (save fd)
-        // 2. read(fd, out_buf, 200)
+        // 2. read(fd, out_buf, 1024)（完整内核字段集 >512B，Seccomp 行在 Vm*/Sig*/Cap* 之后）
         0xAA14_03E1,                    // mov x1, x20
-        mov_imm(2, 200),                // x2 = 200
+        mov_imm(2, 1024),               // x2 = 1024
         mov_imm(8, SYS_READ as u16),    // x8 = SYS_READ
         svc0,                           // svc #0 -> x0 = bytes_read
         // 3. close(fd)
@@ -170,7 +170,7 @@ fn test_svc_syscall_open_read_proc_status_and_getpid() {
     assert_eq!(pid, 10420);
 
     // 校验 /proc/self/status 包含 TracerPid: 0、Seccomp: 2 与按 TASK_COMM_LEN(15B) 尾截断的进程名
-    let mut status_buf = [0u8; 200];
+    let mut status_buf = [0u8; 1024];
     uc.mem_read(data_addr + 0x100, &mut status_buf).unwrap();
     let status_str = String::from_utf8_lossy(&status_buf);
     assert!(

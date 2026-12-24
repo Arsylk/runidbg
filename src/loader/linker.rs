@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use goblin::elf::header::EM_AARCH64;
+use goblin::elf::program_header::PT_TLS;
 use goblin::elf::reloc::{
     R_AARCH64_ABS64, R_AARCH64_GLOB_DAT, R_AARCH64_IRELATIVE, R_AARCH64_JUMP_SLOT,
     R_AARCH64_RELATIVE, R_AARCH64_TLS_TPREL,
@@ -12,19 +13,63 @@ use unicorn_engine::RegisterARM64;
 
 use crate::backend::CpuBackend;
 
-use crate::cpu::{CpuContext, RET_MAGIC_ADDR};
+use crate::cpu::{CpuContext, RET_MAGIC_ADDR, TLS_BASE, TLS_SIZE};
 use crate::error::{EmuError, EmuResult};
 use crate::loader::elf::{
-    compute_phdr_vaddr, extract_dynsyms, extract_init_array, map_pt_load_segments,
-    prepare_elf_bytes, LoadedModule,
+    apply_relr_relocations, compute_phdr_vaddr, extract_android_packed_relocs, extract_dynsyms,
+    extract_init_array, map_pt_load_segments, prepare_elf_bytes, DecodedReloc, LoadedModule,
 };
-use crate::loader::trampoline::{HleBuiltin, TrampolineTable};
+use crate::loader::trampoline::{HleBuiltin, TrampolineTable, TLSDESC_RESOLVER_STUB_ADDR};
 use crate::memory::{align_up, MemoryManager, PAGE_SIZE};
+
+const R_AARCH64_ABS32_TYPE: u32 = 258;
+const R_AARCH64_PREL32_TYPE: u32 = 261;
+const R_AARCH64_TLSDESC_TYPE: u32 = 1031;
 
 /// 默认系统库与业务库加载起始基址
 const SYS_MODULE_BASE: u64 = 0x2000_0000;
 const APP_MODULE_BASE: u64 = 0x4000_0000;
 const MODULE_ALIGN: u64 = 0x0010_0000; // 1MB 模块间隔对齐
+/// Guest directory whose numbered subdirectories hold further libraries of one file name.
+const EXTRA_COPY_DIR: &str = "/data/local/tmp";
+
+/// What tells a loaded library apart from another one, beyond the name it is registered under.
+///
+/// Kept beside [`LoadedModule`] and not in tapes: a module without an identity (restored from a tape,
+/// a synthetic stub) is matched by name only.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModuleIdentity {
+    /// `DT_SONAME`, the only name bionic matches a bare `dlopen("libfoo.so")` against.
+    pub soname: Option<String>,
+    /// Where the library lies on the device, when the caller knows it (`System.load(path)`).
+    pub guest_path: Option<String>,
+    /// Length and hash of the file.
+    pub content: (usize, u64),
+}
+
+impl ModuleIdentity {
+    /// The [`content`](Self::content) of a file.
+    pub fn content_of(bytes: &[u8]) -> (usize, u64) {
+        use std::hash::Hasher;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        h.write(bytes);
+        (bytes.len(), h.finish())
+    }
+
+    /// Whether a bare `dlopen` of the library's file name can find it although its `DT_SONAME`
+    /// differs. bionic then opens `<search path>/<name>` and recognises the same file, so the file
+    /// has to lie in a directory the linker searches. An unknown place counts as one.
+    pub fn found_by_file_name(&self) -> bool {
+        let Some((dir, _)) = self.guest_path.as_deref().and_then(|p| p.rsplit_once('/')) else {
+            return true;
+        };
+        dir.contains("!/lib/")
+            || ["/system/", "/system_ext/", "/vendor/", "/product/", "/apex/"]
+                .iter()
+                .any(|p| dir.starts_with(p))
+            || (dir.starts_with("/data/app/") && dir.contains("/lib/"))
+    }
+}
 
 struct StagedModule {
     name: String,
@@ -59,6 +104,8 @@ pub struct DynamicLinker {
     modules: HashMap<String, LoadedModule>,
     /// 模块别名表（`basename` / `DT_SONAME` -> `modules` 规范键），防止重复加载同名/同 SONAME 库
     aliases: HashMap<String, String>,
+    /// Identity of each loaded module, by its key in `modules`.
+    identities: HashMap<String, ModuleIdentity>,
     /// 正在递归加载中的模块名集合（防止循环/自依赖 `DT_NEEDED` 触发栈溢出）
     loading: HashSet<String>,
     load_order: Vec<String>,
@@ -103,6 +150,7 @@ impl DynamicLinker {
             memory_libs: HashMap::new(),
             modules: HashMap::new(),
             aliases: HashMap::new(),
+            identities: HashMap::new(),
             loading: HashSet::new(),
             load_order: Vec::new(),
             next_sys_base: SYS_MODULE_BASE,
@@ -166,6 +214,44 @@ impl DynamicLinker {
             .or_else(|| self.aliases.get(base).and_then(|c| self.modules.get(c)))
     }
 
+    /// The identity of the module registered under `name`, when known.
+    pub fn module_identity(&self, name: &str) -> Option<&ModuleIdentity> {
+        self.identities.get(name)
+    }
+
+    /// Records where the module registered under `name` lies on the device; the first path wins.
+    pub(crate) fn set_module_guest_path(&mut self, name: &str, guest_path: &str) {
+        if let Some(id) = self.identities.get_mut(name) {
+            id.guest_path.get_or_insert_with(|| guest_path.to_string());
+        }
+    }
+
+    /// The loaded module a load of `bytes` as `name` gives back, or the name to register the file
+    /// under: Android keeps two different files apart even when they share a file name or
+    /// `DT_SONAME`, and gives the existing handle for a file that is loaded already.
+    fn resident_or_new_name(&self, name: String, bytes: &[u8]) -> Result<LoadedModule, String> {
+        let Some(found) = self.get_module(&name) else {
+            return Err(name);
+        };
+        let content = ModuleIdentity::content_of(bytes);
+        let known = |m: &str| self.identities.get(m).map(|id| id.content);
+        if known(&found.name).is_none_or(|c| c == content) {
+            return Ok(found.clone());
+        }
+        let base = name.rsplit('/').next().unwrap_or(&name);
+        // An earlier copy under a numbered name, or the next free one.
+        let mut candidate = name.clone();
+        let mut copy = 1u32;
+        while let Some(m) = self.modules.get(&candidate) {
+            if known(&candidate) == Some(content) {
+                return Ok(m.clone());
+            }
+            copy += 1;
+            candidate = format!("{EXTRA_COPY_DIR}/{copy}/{base}");
+        }
+        Err(candidate)
+    }
+
     fn is_module_loaded(&self, name: &str) -> bool {
         self.modules.contains_key(name) || self.aliases.contains_key(name)
     }
@@ -211,6 +297,7 @@ impl DynamicLinker {
             }
             self.modules.insert(m.name.clone(), m);
         }
+        self.identities.retain(|n, _| self.modules.contains_key(n));
         for (alias, canonical) in state.aliases {
             if self.modules.contains_key(&canonical) {
                 self.aliases.insert(alias, canonical);
@@ -272,14 +359,15 @@ impl DynamicLinker {
         is_system_lib: bool,
         run_init: bool,
     ) -> EmuResult<LoadedModule> {
+        let name = match self.resident_or_new_name(name, bytes) {
+            Ok(existing) => return Ok(existing),
+            Err(name) => name,
+        };
         let norm_name = Path::new(&name)
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(name.as_str())
             .to_string();
-        if let Some(existing) = self.get_module(&name) {
-            return Ok(existing.clone());
-        }
         if self.loading.contains(&name) || self.loading.contains(&norm_name) {
             return Err(EmuError::InvalidElf(format!(
                 "模块 `{name}` 正在加载中，禁止直接重入 load_bytes"
@@ -295,6 +383,7 @@ impl DynamicLinker {
         let rollback = |linker: &mut Self, keys: &[String], aliases: &[String]| {
             for k in keys {
                 linker.modules.remove(k);
+                linker.identities.remove(k);
             }
             for a in aliases {
                 linker.aliases.remove(a);
@@ -326,10 +415,75 @@ impl DynamicLinker {
                 let elf = Elf::parse(&item.bytes)?;
                 let base_addr = item.base_addr;
                 let mut irelatives = Vec::new();
-                let all_relocs = elf.dynrelas.iter().chain(elf.pltrelocs.iter());
+
+                // 若模块包含 PT_TLS，预先在静态 TLS 区为其分配偏移并初始化 .tdata / 清零 .tbss
+                let mut module_tls_off: Option<u64> = None;
+                if let Some(tls_ph) = elf.program_headers.iter().find(|p| p.p_type == PT_TLS) {
+                    if tls_ph.p_memsz > 0 {
+                        let tls_align = tls_ph.p_align.clamp(16, PAGE_SIZE).next_power_of_two();
+                        let tls_off = align_up(self.next_tls_offset, tls_align);
+                        let tls_end = tls_off.saturating_add(align_up(tls_ph.p_memsz, 16));
+                        if tls_end <= TLS_SIZE {
+                            self.next_tls_offset = tls_end;
+                            module_tls_off = Some(tls_off);
+                            let dst = TLS_BASE + tls_off;
+                            if mem.has_any_mapped_page_in(dst, dst + tls_ph.p_memsz - 1) {
+                                let mut tls_img = vec![0u8; tls_ph.p_memsz as usize];
+                                let foff = tls_ph.p_offset as usize;
+                                let fsz = (tls_ph.p_filesz as usize).min(tls_img.len());
+                                if fsz > 0 && foff.saturating_add(fsz) <= item.bytes.len() {
+                                    tls_img[..fsz].copy_from_slice(&item.bytes[foff..foff + fsz]);
+                                }
+                                let _ = mem.write(uc, dst, &tls_img);
+                            }
+                        }
+                    }
+                }
+                let mut tls_sym_offsets: HashMap<usize, u64> = HashMap::new();
+
+                // 合并标准 DT_RELA / DT_REL / DT_JMPREL 与 Android DT_ANDROID_RELA / DT_ANDROID_REL
+                let mut all_relocs: Vec<DecodedReloc> = elf
+                    .dynrelas
+                    .iter()
+                    .chain(elf.dynrels.iter())
+                    .chain(elf.pltrelocs.iter())
+                    .map(|r| DecodedReloc {
+                        r_offset: r.r_offset,
+                        r_sym: r.r_sym,
+                        r_type: r.r_type,
+                        r_addend: r.r_addend,
+                    })
+                    .collect();
+                all_relocs.extend(extract_android_packed_relocs(uc, mem, &elf, base_addr)?);
+
                 for reloc in all_relocs {
                     let patch_addr = base_addr + reloc.r_offset;
-                    let addend = reloc.r_addend.unwrap_or(0);
+                    let addend = match reloc.r_addend {
+                        Some(a) => a,
+                        None if matches!(
+                            reloc.r_type,
+                            R_AARCH64_RELATIVE
+                                | R_AARCH64_ABS64
+                                | R_AARCH64_IRELATIVE
+                                | R_AARCH64_TLS_TPREL
+                        ) =>
+                        {
+                            mem.read_u64(uc, patch_addr).unwrap_or(0) as i64
+                        }
+                        None if matches!(
+                            reloc.r_type,
+                            R_AARCH64_ABS32_TYPE | R_AARCH64_PREL32_TYPE
+                        ) =>
+                        {
+                            let mut b = [0u8; 4];
+                            if uc.mem_read(patch_addr, &mut b).is_ok() {
+                                i32::from_le_bytes(b) as i64
+                            } else {
+                                0
+                            }
+                        }
+                        None => 0,
+                    };
 
                     match reloc.r_type {
                         R_AARCH64_RELATIVE => {
@@ -365,18 +519,82 @@ impl DynamicLinker {
                                 mem.write_u64(uc, patch_addr, target)?;
                             }
                         }
+                        R_AARCH64_ABS32_TYPE | R_AARCH64_PREL32_TYPE => {
+                            if let Some(sym) = elf.dynsyms.get(reloc.r_sym) {
+                                let sym_name = elf.dynstrtab.get_at(sym.st_name).unwrap_or("");
+                                let is_weak = sym.st_bind() == goblin::elf::sym::STB_WEAK;
+                                let resolved = self.resolve_symbol(
+                                    uc,
+                                    mem,
+                                    trampolines,
+                                    sym_name,
+                                    if sym.st_value != 0 {
+                                        Some(base_addr + sym.st_value)
+                                    } else {
+                                        None
+                                    },
+                                    is_weak,
+                                    sym.st_type(),
+                                    sym.st_size,
+                                    reloc.r_type,
+                                )?;
+                                let val = if reloc.r_type == R_AARCH64_PREL32_TYPE {
+                                    resolved
+                                        .wrapping_add_signed(addend)
+                                        .wrapping_sub(patch_addr) as u32
+                                } else {
+                                    resolved.wrapping_add_signed(addend) as u32
+                                };
+                                mem.write_u32(uc, patch_addr, val)?;
+                            }
+                        }
                         R_AARCH64_IRELATIVE => {
                             let resolver_addr = base_addr.wrapping_add_signed(addend);
                             irelatives.push((patch_addr, resolver_addr));
                         }
-                        R_AARCH64_TLS_TPREL => {
-                            let tls_off = self.next_tls_offset;
-                            self.next_tls_offset += 8;
-                            mem.write_u64(uc, patch_addr, tls_off.wrapping_add_signed(addend))?;
+                        R_AARCH64_TLS_TPREL | R_AARCH64_TLSDESC_TYPE => {
+                            let tp_off = if reloc.r_sym == 0 {
+                                if let Some(base_tls) = module_tls_off {
+                                    base_tls.wrapping_add_signed(addend)
+                                } else {
+                                    let off = self.next_tls_offset;
+                                    self.next_tls_offset = align_up(off + 8, 8);
+                                    off.wrapping_add_signed(addend)
+                                }
+                            } else if let Some(sym) = elf.dynsyms.get(reloc.r_sym) {
+                                if sym.st_shndx != 0 && module_tls_off.is_some() {
+                                    module_tls_off
+                                        .unwrap()
+                                        .wrapping_add(sym.st_value)
+                                        .wrapping_add_signed(addend)
+                                } else {
+                                    let slot_off =
+                                        *tls_sym_offsets.entry(reloc.r_sym).or_insert_with(|| {
+                                            let sz = align_up(sym.st_size.max(8), 8);
+                                            let off = align_up(self.next_tls_offset, 8);
+                                            self.next_tls_offset = off + sz;
+                                            off
+                                        });
+                                    slot_off.wrapping_add_signed(addend)
+                                }
+                            } else {
+                                let off = self.next_tls_offset;
+                                self.next_tls_offset = align_up(off + 8, 8);
+                                off.wrapping_add_signed(addend)
+                            };
+                            if reloc.r_type == R_AARCH64_TLSDESC_TYPE {
+                                trampolines.init(uc, mem)?;
+                                mem.write_u64(uc, patch_addr, TLSDESC_RESOLVER_STUB_ADDR)?;
+                                mem.write_u64(uc, patch_addr + 8, tp_off)?;
+                            } else {
+                                mem.write_u64(uc, patch_addr, tp_off)?;
+                            }
                         }
                         _ => {}
                     }
                 }
+                // 应用 DT_RELR / DT_ANDROID_RELR 紧凑相对重定位（须在 extract_init_array 之前完成）
+                apply_relr_relocations(uc, mem, &elf, base_addr)?;
                 per_mod_irelatives.push(irelatives);
             }
 
@@ -476,6 +694,8 @@ impl DynamicLinker {
         };
         let vma_label = if is_system_lib {
             format!("/system/lib64/{norm_name}")
+        } else if name.starts_with(EXTRA_COPY_DIR) {
+            name.clone()
         } else {
             format!("/data/local/tmp/{norm_name}")
         };
@@ -502,6 +722,14 @@ impl DynamicLinker {
             init_array: Vec::new(),
         };
         self.modules.insert(name.clone(), module);
+        self.identities.insert(
+            name.clone(),
+            ModuleIdentity {
+                soname: elf.soname.map(str::to_string),
+                guest_path: None,
+                content: ModuleIdentity::content_of(&bytes),
+            },
+        );
         inserted_keys.push(name.clone());
         for alias in local_aliases {
             if !self.aliases.contains_key(&alias) && !self.modules.contains_key(&alias) {

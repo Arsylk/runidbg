@@ -428,6 +428,49 @@
     return { realClockOpt, primary, clockStep, bootTimeNs, realtimeOffsetNs };
   }
 
+  // Options of `emu.calls.start`: the keys of libclog's `clog.json`, so that file works as it is.
+  function callLogOptions(opts) {
+    // Say how the device tool hooks, not what it logs.
+    const DEVICE_ONLY = ["xsplit", "linker_hook", "debugdata", "heartbeat", "$schema"];
+    const plain = (v, name) => {
+      if (v === undefined || v === null) return {};
+      if (typeof v !== "object" || Array.isArray(v)) throw new TypeError(`${name} must be an object`);
+      return v;
+    };
+    const check = (o, keys, name) => {
+      for (const k of Object.keys(o)) {
+        if (!keys.includes(k)) throw new TypeError(`${name}: unknown option \`${k}\` (known: ${keys.join(", ")})`);
+      }
+    };
+    const list = (v, name) => {
+      if (v === undefined || v === null) return [];
+      const items = Array.isArray(v) ? v : [v];
+      if (!items.every((s) => typeof s === "string" && s !== "")) {
+        throw new TypeError(`${name} must be a list of names`);
+      }
+      return items;
+    };
+    const FILTER = ["libname", "functions", "categories"];
+    const filter = (o, name) =>
+      Object.fromEntries(FILTER.map((k) => [k, list(o[k], `${name}.${k}`)]));
+    const o = plain(opts, "calls.start(options)");
+    const ex = plain(o.exclude, "exclude");
+    check(o, [...FILTER, "exclude", "dump_bytes", "output", "color", "prefix", ...DEVICE_ONLY], "calls.start");
+    check(ex, FILTER, "calls.start exclude");
+    const dump = o.dump_bytes === undefined ? 64 : o.dump_bytes;
+    if (!Number.isInteger(dump) || dump < 0 || dump > 4096) {
+      throw new TypeError("dump_bytes must be a whole number from 0 to 4096");
+    }
+    return {
+      ...filter(o, "options"),
+      exclude: filter(ex, "exclude"),
+      dump_bytes: dump,
+      output: o.output === undefined || o.output === null ? null : String(o.output),
+      color: o.color === undefined || o.color === null ? null : Boolean(o.color),
+      prefix: o.prefix === undefined ? "" : String(o.prefix),
+    };
+  }
+
   function buildEmuHandle(emuId, opts = {}, tapeCheckpoint = null, prevalidatedClock = null) {
       const backend = __native.emuBackend(emuId);
       const supportsTrace = backend === "unicorn";
@@ -534,6 +577,29 @@
         inlineJump(fromAddr, targetAddr) {
           return __native.memInlineJump(emuId, fromAddr, targetAddr);
         },
+        protect(addr, size, perms) {
+          let mask;
+          if (typeof perms === "string") {
+            const s = perms.toLowerCase();
+            mask = 0;
+            for (let i = 0; i < s.length; i++) {
+              const ch = s[i];
+              if (ch === "r") mask |= 1;
+              else if (ch === "w") mask |= 2;
+              else if (ch === "x") mask |= 4;
+              else if (ch === "-" || ch === "p" || ch === "s") continue;
+              else throw new RangeError(`mem.protect: unknown permission char '${ch}' in "${perms}"`);
+            }
+          } else if (typeof perms === "number" || typeof perms === "bigint") {
+            mask = perms;
+          } else {
+            throw new TypeError("mem.protect expects perms as string (e.g. 'rwx', 'rx', 'rw', '---') or Linux PROT_* bitmask");
+          }
+          __native.memProtect(emuId, addr, size, mask);
+        },
+        flushCache(addr, size) {
+          __native.memFlushCache(emuId, addr, size);
+        },
         free(addr) {
           return __native.memFree(emuId, toAddr(addr));
         },
@@ -586,7 +652,8 @@
         },
         load(path, loadOpts = {}) {
           const runInit = loadOpts && loadOpts.runInit === false ? false : true;
-          const info = __native.emuLoad(emuId, String(path), runInit);
+          const guestPath = loadOpts && loadOpts.guestPath ? String(loadOpts.guestPath) : "";
+          const info = __native.emuLoad(emuId, String(path), runInit, guestPath);
           return makeModule(emuId, info);
         },
         modules() {
@@ -659,6 +726,21 @@
         call(addr, ...callArgs) {
           return __native.emuCallAddr(emuId, toAddr(addr), callArgs.map(toAddr));
         },
+        callAapcs(addr, intArgs = [], fpArgs = [], stackArgs = []) {
+          const toU64Str = (v) =>
+            typeof v === "bigint"
+              ? BigInt.asUintN(64, v).toString()
+              : typeof v === "string"
+                ? v
+                : BigInt.asUintN(64, BigInt(Math.trunc(Number(v) || 0))).toString();
+          return __native.emuCallAapcs(
+            emuId,
+            toU64Str(addr),
+            (intArgs || []).map(toU64Str),
+            (fpArgs || []).map(toU64Str),
+            (stackArgs || []).map(toU64Str)
+          );
+        },
         stop() {
           __native.emuStop(emuId);
         },
@@ -670,6 +752,41 @@
           const maxInsns =
             limits && limits.maxInstructions !== undefined ? Number(limits.maxInstructions) : 0;
           __native.emuSetLimits(emuId, timeoutMs, maxInsns);
+        },
+        // Guest pthread execution model: "safepoint" runs never-joined threads after each
+        // top-level native call returns (bounded by a per-thread budget); "join" only runs a
+        // thread when the guest pthread_join()s it.
+        threads: {
+          mode() {
+            return __native.emuThreadInfo(emuId).mode;
+          },
+          setMode(mode) {
+            __native.emuThreadSetMode(emuId, String(mode));
+          },
+          info() {
+            return __native.emuThreadInfo(emuId);
+          },
+          list() {
+            return __native.emuThreadInfo(emuId).runs;
+          },
+          pendingCount() {
+            return __native.emuThreadInfo(emuId).pending;
+          },
+          setBudget(b = {}) {
+            const n = (v) => (v === undefined || v === null ? -1 : Number(v));
+            const o = b && typeof b === "object" ? b : {};
+            __native.emuThreadSetBudget(
+              emuId,
+              n(o.maxInstructions),
+              n(o.timeoutMs),
+              n(o.maxSegments),
+              n(o.maxThreadsPerSafePoint),
+              n(o.maxTotalRuns)
+            );
+          },
+          runPending() {
+            return __native.emuThreadRunPending(emuId);
+          },
         },
         regs: {
           get(name) {
@@ -931,11 +1048,35 @@
           newCharArray(input) {
             return __native.jniNewCharArray(emuId, input);
           },
+          newShortArray(input) {
+            return __native.jniNewShortArray(emuId, input);
+          },
           newIntArray(input) {
             return __native.jniNewIntArray(emuId, input);
           },
           newLongArray(input) {
             return __native.jniNewLongArray(emuId, input);
+          },
+          newFloatArray(input) {
+            return __native.jniNewFloatArray(emuId, input);
+          },
+          newDoubleArray(input) {
+            return __native.jniNewDoubleArray(emuId, input);
+          },
+          newDirectByteBuffer(addr, capacity) {
+            return __native.jniNewDirectByteBuffer(emuId, toAddr(addr), Number(capacity));
+          },
+          getDirectBuffer(ref) {
+            return __native.jniGetDirectBuffer(emuId, toAddr(ref)) ?? null;
+          },
+          throwNew(className, message = "") {
+            __native.jniThrowNew(emuId, String(className), String(message ?? ""));
+          },
+          getException() {
+            return __native.jniGetException(emuId) ?? null;
+          },
+          clearException() {
+            __native.jniClearException(emuId);
           },
           newObject(className, fields) {
             return __native.jniNewObject(emuId, String(className), fields || null);
@@ -970,11 +1111,20 @@
           getChars(ref) {
             return __native.jniGetChars(emuId, toAddr(ref)) ?? null;
           },
+          getShorts(ref) {
+            return __native.jniGetShorts(emuId, toAddr(ref)) ?? null;
+          },
           getInts(ref) {
             return __native.jniGetInts(emuId, toAddr(ref)) ?? null;
           },
           getLongs(ref) {
             return __native.jniGetLongs(emuId, toAddr(ref)) ?? null;
+          },
+          getFloats(ref) {
+            return __native.jniGetFloats(emuId, toAddr(ref)) ?? null;
+          },
+          getDoubles(ref) {
+            return __native.jniGetDoubles(emuId, toAddr(ref)) ?? null;
           },
           getByteArray(ref) {
             const ta = __native.jniGetBytes(emuId, toAddr(ref));
@@ -1098,6 +1248,27 @@
           },
           mountOverlay(guestDir, hostDir) {
             __native.vfsMountOverlay(emuId, String(guestDir), String(hostDir));
+          },
+          mountRoot(hostDir) {
+            __native.vfsMountRoot(emuId, String(hostDir));
+          },
+          unlink(guestPath) {
+            return Boolean(__native.vfsUnlink(emuId, String(guestPath)));
+          },
+          hide(guestPath) {
+            __native.vfsHide(emuId, String(guestPath));
+          },
+          mkdir(guestPath) {
+            return Boolean(__native.vfsMkdir(emuId, String(guestPath)));
+          },
+          exists(guestPath) {
+            return Boolean(__native.vfsExists(emuId, String(guestPath)));
+          },
+          listDir(guestPath) {
+            return __native.vfsListDir(emuId, String(guestPath)) ?? null;
+          },
+          setPackageName(pkg) {
+            __native.vfsSetPackageName(emuId, String(pkg));
           },
           setTime(unixSecs) {
             if (
@@ -1262,6 +1433,14 @@
               );
             }
             return stats;
+          },
+        },
+        calls: {
+          start(opts) {
+            __native.callLogStart(emuId, callLogOptions(opts));
+          },
+          stop() {
+            return __native.callLogStop(emuId);
           },
         },
         snapshot() {
@@ -1785,7 +1964,14 @@
       const requestedBackend =
         safeOpts.backend !== undefined && safeOpts.backend !== null ? String(safeOpts.backend) : "unicorn";
       const emuId = __native.emuCreate(packageName, searchPaths, hleAccel, heapSize, requestedBackend);
-      return buildEmuHandle(emuId, safeOpts, null, parsedClock);
+      if (safeOpts.threads !== undefined && safeOpts.threads !== null) {
+        __native.emuThreadSetMode(emuId, String(safeOpts.threads));
+      }
+      const handle = buildEmuHandle(emuId, safeOpts, null, parsedClock);
+      if (safeOpts.threadBudget && typeof safeOpts.threadBudget === "object") {
+        handle.threads.setBudget(safeOpts.threadBudget);
+      }
+      return handle;
     },
     loadTape(path, opts = {}) {
       const safeOpts = opts && typeof opts === "object" ? opts : {};

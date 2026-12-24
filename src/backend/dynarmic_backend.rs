@@ -1009,7 +1009,18 @@ impl CpuBackend for DynarmicCpu {
         Ok(())
     }
 
-    fn mem_protect(&mut self, _addr: u64, _size: u64, _prot: Prot) -> EmuResult<()> {
+    fn mem_protect(&mut self, addr: u64, size: u64, _prot: Prot) -> EmuResult<()> {
+        if size > 0 {
+            let aligned_start = addr & !0xFFF;
+            let aligned_end = addr
+                .saturating_add(size)
+                .saturating_add(0xFFF)
+                & !0xFFF;
+            if aligned_end > aligned_start {
+                self.jit
+                    .invalidate_cache_range(aligned_start, (aligned_end - aligned_start) as usize);
+            }
+        }
         Ok(())
     }
 

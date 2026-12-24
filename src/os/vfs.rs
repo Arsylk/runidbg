@@ -11,6 +11,7 @@ use crate::os::net::NetManager;
 /// 标准 Linux 负错误码
 pub const ENOENT: i64 = -2;
 pub const EBADF: i64 = -9;
+pub const ENOMEM: i64 = -12;
 pub const EEXIST: i64 = -17;
 pub const ENOTDIR: i64 = -20;
 pub const EINVAL: i64 = -22;
@@ -112,6 +113,10 @@ pub struct VirtualFs {
     device: DeviceProfile,
     /// 只读宿主机目录挂载点：(虚拟前缀, 宿主机路径)
     sysroot_mounts: Vec<(String, PathBuf)>,
+    /// 可读写统一根挂载目录（如与 dexrs-vm 共享的 0700 tmpfs rootfs）
+    rw_root: Option<PathBuf>,
+    /// 负项白名单（whiteouts）：命中时隐藏内置/sysroot 路径直到被重新创建
+    whiteouts: HashSet<String>,
     /// 内存 Overlay 文件表：虚拟绝对路径 -> 字节内容
     overlay_files: HashMap<String, Vec<u8>>,
     /// 虚拟目录集合
@@ -151,6 +156,11 @@ pub struct VirtualFs {
     tt_bus: Option<std::sync::Arc<crate::timetravel::EventLogBus>>,
     /// 二期时间旅行离线回放专用只读宿主机文件映射（与 `overlay_files` 隔离，保持只读语义）
     replay_host_files: HashMap<String, Vec<u8>>,
+    /// `/proc/<pid>/status` 信号掩码镜像（SigBlk/SigIgn/SigCgt），由 `sigaction`/`signal`/`sigprocmask`
+    /// HLE 处理器以及快照/磁带恢复时从 `TrampolineTable` 同步而来（派生状态，不单独持久化）。
+    sig_blocked: u64,
+    sig_ignored: u64,
+    sig_caught: u64,
 }
 
 impl Default for VirtualFs {
@@ -221,6 +231,8 @@ impl VirtualFs {
             properties,
             device,
             sysroot_mounts: Vec::new(),
+            rw_root: None,
+            whiteouts: HashSet::new(),
             overlay_files: HashMap::new(),
             overlay_dirs,
             fds,
@@ -241,7 +253,19 @@ impl VirtualFs {
             auxv_overrides: HashMap::new(),
             tt_bus: None,
             replay_host_files: HashMap::new(),
+            sig_blocked: 0,
+            sig_ignored: 0,
+            sig_caught: 0,
         }
+    }
+
+    /// 更新 `/proc/<pid>/status` 的信号掩码镜像（SigBlk/SigIgn/SigCgt）。
+    /// 由 `sigaction`/`signal`/`sigprocmask` HLE 处理器及快照/磁带恢复后从 `TrampolineTable` 推导调用，
+    /// 确保访客安装信号处理器后再读取 `/proc/self/status` 时 `SigCgt`/`SigIgn`/`SigBlk` 与之一致。
+    pub fn set_signal_summary(&mut self, blocked: u64, ignored: u64, caught: u64) {
+        self.sig_blocked = blocked;
+        self.sig_ignored = ignored;
+        self.sig_caught = caught;
     }
 
     /// 注册 `popen(cmd, ...)` 的自定义命令输出（用于按需模拟 shell 命令返回）
@@ -712,6 +736,155 @@ impl VirtualFs {
             .push((cleaned, host_dir.as_ref().to_path_buf()));
     }
 
+    /// 挂载共享可读写根目录（如 `dexrs-vm` 共享的 `0700` `tmpfs` rootfs），使常规文件读写与目录操作实时共享。
+    pub fn mount_rw_root(&mut self, host_dir: impl AsRef<Path>) {
+        let root = host_dir.as_ref().to_path_buf();
+        let _ = fs::create_dir_all(&root);
+        let pkg = self.package_name.clone();
+        for rel in [
+            "data/user/0",
+            "data/app",
+            "data/local/tmp",
+            "sdcard",
+            "tmp",
+        ] {
+            let _ = fs::create_dir_all(root.join(rel));
+        }
+        for rel in [
+            format!("data/user/0/{pkg}/files"),
+            format!("data/user/0/{pkg}/cache"),
+            format!("data/user/0/{pkg}/code_cache"),
+        ] {
+            // 不预建 `data/app/<pkg>`：安装目录（API 30+ 为 `/data/app/~~<A>/<pkg>-<B>`）由写入
+            // `base.apk` 等文件的一方按需创建，避免共享 rootfs 中出现真机不存在的旧式空目录
+            let _ = fs::create_dir_all(root.join(rel));
+        }
+        self.rw_root = Some(root);
+        // 将挂载前已写入的 overlay_files 迁移进共享 rootfs，避免丢失预置文件
+        let pending: Vec<(String, Vec<u8>)> = self.overlay_files.drain().collect();
+        for (p, data) in pending {
+            self.add_overlay_file(p, data);
+        }
+    }
+
+    /// 返回当前挂载的共享可读写根目录（若有）
+    pub fn rw_root(&self) -> Option<&Path> {
+        self.rw_root.as_deref()
+    }
+
+    /// 动态更新包名并确保对应的 `/data/user/0/<pkg>` 目录存在（`/data/app` 安装目录由写入 APK 的一方创建）
+    pub fn set_package_name(&mut self, pkg: impl Into<String>) {
+        let pkg = pkg.into();
+        self.package_name = pkg.clone();
+        for d in [
+            format!("/data/user/0/{pkg}"),
+            format!("/data/user/0/{pkg}/files"),
+            format!("/data/user/0/{pkg}/cache"),
+            format!("/data/user/0/{pkg}/code_cache"),
+        ] {
+            self.overlay_dirs.insert(d.clone());
+            if let Some(hp) = self.resolve_rw_host(&d) {
+                let _ = fs::create_dir_all(&hp);
+            }
+        }
+    }
+
+    /// 隐藏（whiteout）指定虚拟路径：从 overlay / rw_root 删除并遮蔽 sysroot / 内置条目
+    pub fn hide_path(&mut self, raw_path: &str) {
+        let path = self.normalize_path(raw_path);
+        if path.is_empty() || path == "/" {
+            return;
+        }
+        self.overlay_files.remove(&path);
+        if let Some(hp) = self.resolve_rw_host(&path) {
+            if let Ok(meta) = fs::symlink_metadata(&hp) {
+                if meta.is_dir() {
+                    let _ = fs::remove_dir(&hp);
+                } else {
+                    let _ = fs::remove_file(&hp);
+                }
+            }
+        }
+        self.whiteouts.insert(path);
+    }
+
+    fn is_whiteout(&self, norm_path: &str) -> bool {
+        if self.whiteouts.is_empty() {
+            return false;
+        }
+        if self.whiteouts.contains(norm_path) {
+            return true;
+        }
+        let mut cur = norm_path;
+        while let Some(pos) = cur.rfind('/') {
+            if pos == 0 {
+                break;
+            }
+            cur = &cur[..pos];
+            if self.whiteouts.contains(cur) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 将规范化虚拟路径严格限定映射到 `rw_root` 下的宿主机路径（拒绝 `..`、NUL 与符号链接逃逸）
+    fn resolve_rw_host(&self, norm_path: &str) -> Option<PathBuf> {
+        if self.is_tt_replaying() {
+            return None;
+        }
+        let root = self.rw_root.as_ref()?;
+        if !norm_path.starts_with('/') || norm_path.contains('\0') {
+            return None;
+        }
+        if norm_path == "/" {
+            return Some(root.clone());
+        }
+        let mut out = root.clone();
+        for seg in norm_path.trim_start_matches('/').split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return None;
+            }
+            out.push(seg);
+            if let Ok(meta) = fs::symlink_metadata(&out) {
+                if meta.file_type().is_symlink() {
+                    return None;
+                }
+            }
+        }
+        Some(out)
+    }
+
+    fn rw_write_at_file(host_path: &Path, offset: usize, bytes: &[u8]) -> std::io::Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+        if let Some(parent) = host_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut f = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(host_path)?;
+        f.seek(SeekFrom::Start(offset as u64))?;
+        f.write_all(bytes)?;
+        Ok(())
+    }
+
+    fn rw_read_at_file(host_path: &Path, offset: usize, count: usize) -> std::io::Result<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = fs::File::open(host_path)?;
+        let len = f.metadata()?.len() as usize;
+        if offset >= len {
+            return Ok(Vec::new());
+        }
+        let avail = (len - offset).min(count);
+        f.seek(SeekFrom::Start(offset as u64))?;
+        let mut buf = vec![0u8; avail];
+        let n = f.read(&mut buf)?;
+        buf.truncate(n);
+        Ok(buf)
+    }
+
     /// 记录路径的所有父目录到虚拟目录集合
     fn ensure_parent_dirs(&mut self, path: &str) {
         let mut cur = path;
@@ -725,16 +898,44 @@ impl VirtualFs {
         }
     }
 
-    /// 写入内存 Overlay 文件（优先级高于宿主机只读挂载）
+    /// 写入内存 Overlay 或共享 `rw_root` 文件（优先级高于宿主机只读挂载）
     pub fn add_overlay_file(&mut self, guest_path: impl Into<String>, data: Vec<u8>) {
-        let path = Self::clean_path(&guest_path.into());
+        let path = self.normalize_path(&guest_path.into());
+        self.whiteouts.remove(&path);
         self.ensure_parent_dirs(&path);
+        if let Some(hp) = self.resolve_rw_host(&path) {
+            if let Some(parent) = hp.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(&hp, &data);
+            return;
+        }
         self.overlay_files.insert(path, data);
+    }
+
+    /// 读取内存 Overlay 或共享 `rw_root` 文件（返回拥有所有权的字节）
+    pub fn read_overlay_or_rw(&self, guest_path: &str) -> Option<Vec<u8>> {
+        let path = self.normalize_path(guest_path);
+        if self.is_whiteout(&path) {
+            return None;
+        }
+        if let Some(hp) = self.resolve_rw_host(&path) {
+            if let Ok(meta) = fs::symlink_metadata(&hp) {
+                if meta.is_file() {
+                    return fs::read(&hp).ok();
+                }
+            }
+            return None;
+        }
+        self.overlay_files.get(&path).cloned()
     }
 
     /// 读取内存 Overlay 文件
     pub fn get_overlay_file(&self, guest_path: &str) -> Option<&[u8]> {
-        let path = Self::clean_path(guest_path);
+        let path = self.normalize_path(guest_path);
+        if self.is_whiteout(&path) {
+            return None;
+        }
         self.overlay_files.get(&path).map(Vec::as_slice)
     }
 
@@ -839,7 +1040,7 @@ impl VirtualFs {
     }
 
     /// 规范化 `/proc/<pid>` 与 `/proc/<pid>/...` 为 `/proc/self...` 并清理斜杠（非空相对路径统一锚定至 `/` 防 `..` 逃逸）
-    fn normalize_path(&self, raw: &str) -> String {
+    pub(crate) fn normalize_path(&self, raw: &str) -> String {
         if raw.is_empty() {
             return String::new();
         }
@@ -853,8 +1054,30 @@ impl VirtualFs {
             return "/proc/self".to_string();
         }
         let pid_prefix = format!("{pid_exact}/");
-        if let Some(rest) = cleaned.strip_prefix(&pid_prefix) {
-            return format!("/proc/self/{rest}");
+        let cleaned = match cleaned.strip_prefix(&pid_prefix) {
+            Some(rest) => format!("/proc/self/{rest}"),
+            None => cleaned,
+        };
+        // Threads share the process fd table: `/proc/self/task/<own tid>/fd[/...]` is
+        // `/proc/self/fd[/...]` (anti-tamper code walks the per-thread view).
+        for id in [self.pid, self.tid] {
+            let task_fd = format!("/proc/self/task/{id}/fd");
+            if cleaned == task_fd {
+                return "/proc/self/fd".to_string();
+            }
+            if let Some(rest) = cleaned.strip_prefix(&format!("{task_fd}/")) {
+                return format!("/proc/self/fd/{rest}");
+            }
+        }
+        // Android `/data/data/<pkg>` 规范化映射到 `/data/user/0/<pkg>`（与 dexrs-vm 保持完全一致）
+        let legacy_prefix = format!("/data/data/{}", self.package_name);
+        if cleaned == legacy_prefix {
+            return format!("/data/user/0/{}", self.package_name);
+        }
+        if let Some(rest) = cleaned.strip_prefix(&legacy_prefix) {
+            if rest.starts_with('/') {
+                return format!("/data/user/0/{}{rest}", self.package_name);
+            }
         }
         cleaned
     }
@@ -901,6 +1124,226 @@ impl VirtualFs {
         &s[start..]
     }
 
+    /// 公开只读快照：合成当前进程 `/proc/<pid>/status` 内容（供外部工具与测试读取，不改变任何状态）。
+    pub fn proc_status(&self, mem: &MemoryManager) -> String {
+        self.render_proc_status(mem, self.pid)
+    }
+
+    /// 从 `device.kernel_release`（如 `6.1.75-android14-11-...`）解析 `(major, minor)` 内核版本号，
+    /// 用于按内核版本裁剪 `/proc/<pid>/status` 字段集（与 `uname`/`/proc/version` 保持一致）。
+    fn kernel_version_tuple(&self) -> (u32, u32) {
+        let rel = self.device.kernel_release.as_str();
+        let mut it = rel.split(|c: char| !c.is_ascii_digit());
+        let major = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let minor = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        (major, minor)
+    }
+
+    /// 合成设备级真实的 `/proc/<pid>/status` / `/proc/<pid>/task/<tid>/status` 内容。
+    ///
+    /// 字段顺序与集合精确复刻目标内核 `fs/proc/array.c:proc_pid_status`（及 `task_mem`/`task_sig`/
+    /// `task_cap`/`task_seccomp`/`cpuset_task_status_allowed`），并按 `kernel_version_tuple()` 裁剪
+    /// 随版本引入的字段（`Seccomp_filters` >= 5.9，`SpeculationIndirectBranch` >= 5.15）。
+    /// 取值来自模拟器现有状态（pid/uid、FD 表、线程表、信号表、VMA 布局、设备画像），常量均附公开来源。
+    fn render_proc_status(&self, mem: &MemoryManager, reported_pid: u32) -> String {
+        use std::fmt::Write as _;
+        let (kmaj, kmin) = self.kernel_version_tuple();
+        let kver = kmaj * 1000 + kmin;
+        let uid = self.uid;
+        let gid = self.uid; // Android 应用进程主 GID 数值与 UID 相同（u0_aNNN -> uid==gid）
+        // 线程数与 `/proc/self/task` 目录项数严格一致（主线程 + 可选第二线程）。
+        let threads = 1 + u32::from(self.tid != self.pid);
+
+        // FDSize：fdtable 容量（2 的幂，最小 NR_OPEN_DEFAULT=64；见 Linux fs/file.h、fs/file.c alloc_fdtable）。
+        let highest_fd = self
+            .fds
+            .keys()
+            .copied()
+            .chain(self.net.active_fds())
+            .max()
+            .unwrap_or(0)
+            .max(self.next_fd - 1);
+        let fdsize = ((highest_fd.max(0) as u32 + 1).next_power_of_two()).max(64);
+
+        // Groups：按 AOSP AID 常量从应用 UID 推导的每应用补充组（cache gid、shared gid）。
+        // 权限相关组（AID_INET=3003、AID_EVERYBODY=9997 等）依赖清单权限，不可凭空推导，故省略。
+        // 见 aosp platform_system_core libcutils android_filesystem_config.h。
+        const AID_APP_START: u32 = 10000;
+        const AID_APP_END: u32 = 19999;
+        const AID_CACHE_GID_START: u32 = 20000;
+        const AID_SHARED_GID_START: u32 = 50000;
+        let mut groups = String::new();
+        if (AID_APP_START..=AID_APP_END).contains(&uid) {
+            let off = uid - AID_APP_START;
+            let _ = write!(groups, "{} {}", AID_CACHE_GID_START + off, AID_SHARED_GID_START + off);
+        }
+
+        // --- task_mem：Vm*/Rss* 从真实 VMA 布局派生（单位 kB，右对齐宽 8，见 task_mmu.c SEQ_PUT_DEC） ---
+        let (mut total_vm, mut rss_anon, mut rss_file, mut exec_vm, mut stack_vm, mut data_vm) =
+            (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+        let mut first_exe_bytes = 0u64; // 最低地址的文件支持可执行区间 -> 近似 VmExe（主镜像 text）
+        for r in mem.regions() {
+            let size = r.end.saturating_sub(r.start);
+            let is_none = r.perms.0 == 0;
+            let is_exec = (r.perms.0 & unicorn_engine::unicorn_const::Prot::EXEC.0) != 0;
+            let is_write = (r.perms.0 & unicorn_engine::unicorn_const::Prot::WRITE.0) != 0;
+            let label = r.internal_label();
+            let is_stack = label == "[stack]" || label.starts_with("[stack:");
+            total_vm += size;
+            if !is_none {
+                if r.is_file_backed() {
+                    rss_file += size;
+                    if is_exec && first_exe_bytes == 0 {
+                        first_exe_bytes = size;
+                    }
+                } else {
+                    rss_anon += size;
+                }
+                if is_exec {
+                    exec_vm += size;
+                }
+                if is_stack {
+                    stack_vm += size;
+                } else if is_write {
+                    data_vm += size;
+                }
+            }
+        }
+        let rss_total = rss_anon + rss_file; // rss_shmem 恒为 0（不建模共享内存）
+        let kb = |b: u64| b >> 10;
+        // VmExe/VmLib 结构性拆分（内核 text = 主镜像代码，lib = exec_vm - text）；模拟器无内核 mm 统计，
+        // 以最低地址文件支持可执行区间近似 text，其余可执行页归入 lib；二者之和恒等于 exec_vm。
+        let vmexe = kb(first_exe_bytes.min(exec_vm));
+        let vmlib = kb(exec_vm.saturating_sub(first_exe_bytes));
+        // VmPTE：页表字节估算（PTE/PMD/PUD 各级，4kB/级），内核 VmPTE = mm_pgtables_bytes>>10。
+        let pages = total_vm / crate::memory::PAGE_SIZE;
+        let pte_pages = pages.div_ceil(512);
+        let pmd_pages = pte_pages.div_ceil(512);
+        let vmpte = (pte_pages + pmd_pages + 1) * 4;
+
+        // SigQ 上限 = RLIMIT_SIGPENDING 默认值 = max_threads（kernel/fork.c set_max_threads：
+        // totalram_pages / (8 * THREAD_SIZE/PAGE_SIZE)，arm64 16kB 栈 / 4kB 页 -> /32）。
+        let sigq_limit = (self.device.ram_total_kb * 1024 / crate::memory::PAGE_SIZE) / 32;
+
+        // Cpus_allowed：按设备 CPU 核数的在线掩码（%*pb，见 fs/proc/array.c task_cpus_allowed）。
+        let cores = self.device.cpu_cores.clamp(1, 64);
+        let (cpus_mask, cpus_list) = Self::format_cpu_mask(cores);
+
+        let comm = self.task_comm().to_string();
+        let mut s = String::new();
+        let _ = write!(s, "Name:\t{comm}\n");
+        let _ = write!(s, "Umask:\t0077\n");
+        let _ = write!(s, "State:\tR (running)\n");
+        let _ = write!(s, "Tgid:\t{}\n", self.pid);
+        let _ = write!(s, "Ngid:\t0\n");
+        let _ = write!(s, "Pid:\t{reported_pid}\n");
+        let _ = write!(s, "PPid:\t{}\n", self.ppid);
+        let _ = write!(s, "TracerPid:\t0\n");
+        let _ = write!(s, "Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n");
+        let _ = write!(s, "Gid:\t{gid}\t{gid}\t{gid}\t{gid}\n");
+        let _ = write!(s, "FDSize:\t{fdsize}\n");
+        // 内核始终输出 Groups 行，并带一个尾随空格。
+        let _ = write!(s, "Groups:\t{groups} \n");
+        // CONFIG_PID_NS 在 Android 上启用，命名空间层级 0 时各 NS* 行为单值；进程组/会话 id 未单独建模，取 pid。
+        let _ = write!(s, "NStgid:\t{}\n", self.pid);
+        let _ = write!(s, "NSpid:\t{reported_pid}\n");
+        let _ = write!(s, "NSpgid:\t{}\n", self.pid);
+        let _ = write!(s, "NSsid:\t{}\n", self.pid);
+        // --- mm 存在时的 task_mem + task_core_dumping + task_thp_status ---
+        let _ = write!(s, "VmPeak:\t{:>8} kB\n", kb(total_vm));
+        let _ = write!(s, "VmSize:\t{:>8} kB\n", kb(total_vm));
+        let _ = write!(s, "VmLck:\t{:>8} kB\n", 0);
+        let _ = write!(s, "VmPin:\t{:>8} kB\n", 0);
+        let _ = write!(s, "VmHWM:\t{:>8} kB\n", kb(rss_total));
+        let _ = write!(s, "VmRSS:\t{:>8} kB\n", kb(rss_total));
+        let _ = write!(s, "RssAnon:\t{:>8} kB\n", kb(rss_anon));
+        let _ = write!(s, "RssFile:\t{:>8} kB\n", kb(rss_file));
+        let _ = write!(s, "RssShmem:\t{:>8} kB\n", 0);
+        let _ = write!(s, "VmData:\t{:>8} kB\n", kb(data_vm));
+        let _ = write!(s, "VmStk:\t{:>8} kB\n", kb(stack_vm));
+        let _ = write!(s, "VmExe:\t{vmexe:>8} kB\n");
+        let _ = write!(s, "VmLib:\t{vmlib:>8} kB\n");
+        let _ = write!(s, "VmPTE:\t{vmpte:>8} kB\n");
+        let _ = write!(s, "VmSwap:\t{:>8} kB\n", 0);
+        let _ = write!(s, "CoreDumping:\t0\n");
+        let _ = write!(s, "THP_enabled:\t1\n");
+        // --- task_sig ---
+        let _ = write!(s, "Threads:\t{threads}\n");
+        let _ = write!(s, "SigQ:\t0/{sigq_limit}\n");
+        let _ = write!(s, "SigPnd:\t{:016x}\n", 0);
+        let _ = write!(s, "ShdPnd:\t{:016x}\n", 0);
+        let _ = write!(s, "SigBlk:\t{:016x}\n", self.sig_blocked);
+        let _ = write!(s, "SigIgn:\t{:016x}\n", self.sig_ignored);
+        let _ = write!(s, "SigCgt:\t{:016x}\n", self.sig_caught);
+        // --- task_cap：Android 普通应用进程全部 capability 掩码为 0 ---
+        //     (aosp Zygote.cpp：DropCapabilitiesBoundingSet 丢弃全部 bounding；SetCapabilities(0,0,0)) ---
+        let _ = write!(s, "CapInh:\t{:016x}\n", 0);
+        let _ = write!(s, "CapPrm:\t{:016x}\n", 0);
+        let _ = write!(s, "CapEff:\t{:016x}\n", 0);
+        let _ = write!(s, "CapBnd:\t{:016x}\n", 0);
+        let _ = write!(s, "CapAmb:\t{:016x}\n", 0);
+        // --- task_seccomp ---
+        // An app process running a seccomp-bpf filter (Seccomp:2 = SECCOMP_MODE_FILTER) must have
+        // no_new_privs set: the kernel refuses PR_SET_SECCOMP/seccomp(2) filter installs without it
+        // unless the caller has CAP_SYS_ADMIN, and Zygote drops bounding caps before SetUpSeccompFilter.
+        // So NoNewPrivs:1 is the only value consistent with Seccomp:2 on a real Android app.
+        let _ = write!(s, "NoNewPrivs:\t1\n");
+        let _ = write!(s, "Seccomp:\t2\n");
+        if kver >= 5009 {
+            // Zygote SetUpSeccompFilter 安装单个应用 seccomp-bpf 过滤器。
+            let _ = write!(s, "Seccomp_filters:\t1\n");
+        }
+        // arm64：应用线程从不设置该 prctl，现代核心 Spectre-v4 动态缓解 -> PR_SPEC_PRCTL|PR_SPEC_ENABLE。
+        let _ = write!(s, "Speculation_Store_Bypass:\tthread vulnerable\n");
+        if kver >= 5015 {
+            // arm64 arch_prctl_spec_ctrl_get(PR_SPEC_INDIRECT_BRANCH) -> -ENODEV -> "unknown"。
+            let _ = write!(s, "SpeculationIndirectBranch:\tunknown\n");
+        }
+        // --- task_cpus_allowed + cpuset_task_status_allowed ---
+        let _ = write!(s, "Cpus_allowed:\t{cpus_mask}\n");
+        let _ = write!(s, "Cpus_allowed_list:\t{cpus_list}\n");
+        // 单 NUMA 节点：mems_allowed 仅置位 node 0。
+        let _ = write!(s, "Mems_allowed:\t1\n");
+        let _ = write!(s, "Mems_allowed_list:\t0\n");
+        // --- task_context_switch_counts：模拟器不建模上下文切换计数，取 0（无运行时切换状态可派生） ---
+        let _ = write!(s, "voluntary_ctxt_switches:\t0\n");
+        let _ = write!(s, "nonvoluntary_ctxt_switches:\t0\n");
+        s
+    }
+
+    /// 按在线 CPU 核数格式化内核 `%*pb` / `%*pbl`（Cpus_allowed / Cpus_allowed_list）。
+    /// `%*pb` 按 32 位分组从高到低逗号拼接，最高分组宽度为该分组位数的十六进制半字节数。
+    fn format_cpu_mask(cores: u32) -> (String, String) {
+        use std::fmt::Write as _;
+        let cores = cores.clamp(1, 64);
+        let list = if cores == 1 {
+            "0".to_string()
+        } else {
+            format!("0-{}", cores - 1)
+        };
+        let mask = if cores >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << cores) - 1
+        };
+        let mut hex = String::new();
+        if cores <= 32 {
+            let width = (cores as usize).div_ceil(4);
+            let _ = write!(hex, "{:0width$x}", mask & 0xffff_ffff, width = width);
+        } else {
+            let hi_bits = cores - 32;
+            let hi_width = (hi_bits as usize).div_ceil(4);
+            let _ = write!(
+                hex,
+                "{:0width$x},{:08x}",
+                (mask >> 32) & 0xffff_ffff,
+                mask & 0xffff_ffff,
+                width = hi_width
+            );
+        }
+        (hex, list)
+    }
+
     /// 打开虚拟文件并返回 FD（只读模式便捷封装）
     pub fn open(&mut self, raw_path: &str, mem: &MemoryManager) -> i64 {
         self.open_with_flags(raw_path, 0, mem)
@@ -909,6 +1352,9 @@ impl VirtualFs {
     /// 按 Linux `flags` 打开或创建虚拟文件并返回 FD（失败返回负 Linux errno）
     pub fn open_with_flags(&mut self, raw_path: &str, flags: u32, mem: &MemoryManager) -> i64 {
         let path = self.normalize_path(raw_path);
+        if self.is_whiteout(&path) && (flags & O_CREAT) == 0 {
+            return ENOENT;
+        }
 
         // 1. 设备文件
         if path == "/dev/urandom" || path == "/dev/random" {
@@ -928,6 +1374,21 @@ impl VirtualFs {
         }
 
         // 2. 动态合成 `/proc/self/*`
+        if let Some(fd_str) = path.strip_prefix("/proc/self/fd/") {
+            if let Ok(src_fd) = fd_str.parse::<i32>() {
+                if let Some(cloned) = self.fds.get(&src_fd).cloned() {
+                    let mut kind = cloned.kind;
+                    match &mut kind {
+                        OpenFileKind::Buffer { cursor, .. }
+                        | OpenFileKind::Overlay { cursor }
+                        | OpenFileKind::Directory { cursor, .. } => *cursor = 0,
+                        _ => {}
+                    }
+                    return self.alloc_fd(cloned.path, kind);
+                }
+            }
+            return ENOENT;
+        }
         if path == "/proc/self/maps" {
             let maps = mem.format_proc_maps().into_bytes();
             return self.alloc_fd(path, OpenFileKind::Buffer { data: maps, cursor: 0 });
@@ -939,24 +1400,7 @@ impl VirtualFs {
             let is_tid_path =
                 self.tid != self.pid && path == format!("/proc/self/task/{}/status", self.tid);
             let reported_pid = if is_tid_path { self.tid } else { self.pid };
-            let thread_count = if self.tid != self.pid { 2 } else { 1 };
-            let status = format!(
-                "Name:\t{}\nUmask:\t0077\nState:\tR (running)\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nTracerPid:\t0\nUid:\t{}\t{}\t{}\t{}\nGid:\t{}\t{}\t{}\t{}\nThreads:\t{}\nSeccomp:\t2\n",
-                self.task_comm(),
-                self.pid,
-                reported_pid,
-                self.ppid,
-                self.uid,
-                self.uid,
-                self.uid,
-                self.uid,
-                self.uid,
-                self.uid,
-                self.uid,
-                self.uid,
-                thread_count
-            )
-            .into_bytes();
+            let status = self.render_proc_status(mem, reported_pid).into_bytes();
             return self.alloc_fd(
                 path,
                 OpenFileKind::Buffer {
@@ -1045,7 +1489,20 @@ impl VirtualFs {
             );
         }
 
-        // 3. 内存 Overlay 文件（支持 O_TRUNC 与直接读写共享）
+        // 3. 共享 `rw_root` 文件（优先于内存 Overlay 与只读 Sysroot）
+        if let Some(hp) = self.resolve_rw_host(&path) {
+            if let Ok(meta) = fs::symlink_metadata(&hp) {
+                if meta.is_file() {
+                    self.whiteouts.remove(&path);
+                    if flags & O_TRUNC != 0 {
+                        let _ = fs::write(&hp, &[]);
+                    }
+                    return self.alloc_fd(path, OpenFileKind::Overlay { cursor: 0 });
+                }
+            }
+        }
+
+        // 3b. 内存 Overlay 文件（支持 O_TRUNC 与直接读写共享）
         if let Some(buf) = self.overlay_files.get_mut(&path) {
             if flags & O_TRUNC != 0 {
                 buf.clear();
@@ -1078,9 +1535,17 @@ impl VirtualFs {
             }
         }
 
-        // 5. 若带 O_CREAT，则在内存 Overlay 中创建新文件
+        // 5. 若带 O_CREAT，则在共享 `rw_root` 或内存 Overlay 中创建新文件
         if flags & O_CREAT != 0 {
+            self.whiteouts.remove(&path);
             self.ensure_parent_dirs(&path);
+            if let Some(hp) = self.resolve_rw_host(&path) {
+                if let Some(parent) = hp.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                let _ = fs::OpenOptions::new().create(true).write(true).open(&hp);
+                return self.alloc_fd(path, OpenFileKind::Overlay { cursor: 0 });
+            }
             self.overlay_files.insert(path.clone(), Vec::new());
             return self.alloc_fd(path, OpenFileKind::Overlay { cursor: 0 });
         }
@@ -1126,12 +1591,17 @@ impl VirtualFs {
             _ => None,
         };
         if let Some((path, cursor)) = overlay_info {
-            let data = self.overlay_files.get(&path).ok_or(EBADF)?;
-            if cursor >= data.len() {
-                return Ok(Vec::new());
-            }
-            let avail = (data.len() - cursor).min(count);
-            let slice = data[cursor..cursor + avail].to_vec();
+            let slice = if let Some(hp) = self.resolve_rw_host(&path) {
+                Self::rw_read_at_file(&hp, cursor, count).map_err(|_| EBADF)?
+            } else {
+                let data = self.overlay_files.get(&path).ok_or(EBADF)?;
+                if cursor >= data.len() {
+                    return Ok(Vec::new());
+                }
+                let avail = (data.len() - cursor).min(count);
+                data[cursor..cursor + avail].to_vec()
+            };
+            let avail = slice.len();
             if let Some(OpenFile {
                 kind: OpenFileKind::Overlay { cursor: c },
                 ..
@@ -1172,12 +1642,19 @@ impl VirtualFs {
             _ => None,
         };
         if let Some((path, cursor)) = overlay_info {
-            let data = self.overlay_files.entry(path).or_default();
+            self.whiteouts.remove(&path);
             let end = cursor + bytes.len();
-            if end > data.len() {
-                data.resize(end, 0);
+            if let Some(hp) = self.resolve_rw_host(&path) {
+                if Self::rw_write_at_file(&hp, cursor, bytes).is_err() {
+                    return EBADF;
+                }
+            } else {
+                let data = self.overlay_files.entry(path).or_default();
+                if end > data.len() {
+                    data.resize(end, 0);
+                }
+                data[cursor..end].copy_from_slice(bytes);
             }
-            data[cursor..end].copy_from_slice(bytes);
             if let Some(OpenFile {
                 kind: OpenFileKind::Overlay { cursor: c },
                 ..
@@ -1222,7 +1699,13 @@ impl VirtualFs {
             Some(OpenFile {
                 path,
                 kind: OpenFileKind::Overlay { .. },
-            }) => Some(self.overlay_files.get(path).map_or(0, Vec::len)),
+            }) => {
+                if let Some(hp) = self.resolve_rw_host(path) {
+                    Some(fs::symlink_metadata(&hp).map_or(0, |m| m.len() as usize))
+                } else {
+                    Some(self.overlay_files.get(path).map_or(0, Vec::len))
+                }
+            }
             _ => None,
         };
 
@@ -1273,6 +1756,16 @@ impl VirtualFs {
             _ => None,
         };
         if let Some(path) = overlay_path {
+            if let Some(hp) = self.resolve_rw_host(&path) {
+                if let Some(parent) = hp.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if let Ok(f) = fs::OpenOptions::new().create(true).write(true).open(&hp) {
+                    let _ = f.set_len(length);
+                    return 0;
+                }
+                return EBADF;
+            }
             let data = self.overlay_files.entry(path).or_default();
             data.resize(length as usize, 0);
             return 0;
@@ -1292,10 +1785,16 @@ impl VirtualFs {
         let file = self.fds.get(&fd).ok_or(EBADF)?;
         match &file.kind {
             OpenFileKind::Buffer { data, .. } => Ok(data.len() as u64),
-            OpenFileKind::Overlay { .. } => Ok(self
-                .overlay_files
-                .get(&file.path)
-                .map_or(0, |v| v.len() as u64)),
+            OpenFileKind::Overlay { .. } => {
+                if let Some(hp) = self.resolve_rw_host(&file.path) {
+                    Ok(fs::symlink_metadata(&hp).map_or(0, |m| m.len()))
+                } else {
+                    Ok(self
+                        .overlay_files
+                        .get(&file.path)
+                        .map_or(0, |v| v.len() as u64))
+                }
+            }
             _ => Ok(0),
         }
     }
@@ -1310,12 +1809,16 @@ impl VirtualFs {
             OpenFileKind::Directory { .. } => Ok((0o040755, 4096)),
             OpenFileKind::Urandom | OpenFileKind::StdStream { .. } => Ok((0o020666, 0)),
             OpenFileKind::Buffer { data, .. } => Ok((0o100644, data.len() as u64)),
-            OpenFileKind::Overlay { .. } => Ok((
-                0o100644,
-                self.overlay_files
-                    .get(&file.path)
-                    .map_or(0, |v| v.len() as u64),
-            )),
+            OpenFileKind::Overlay { .. } => {
+                let sz = if let Some(hp) = self.resolve_rw_host(&file.path) {
+                    fs::symlink_metadata(&hp).map_or(0, |m| m.len())
+                } else {
+                    self.overlay_files
+                        .get(&file.path)
+                        .map_or(0, |v| v.len() as u64)
+                };
+                Ok((0o100644, sz))
+            }
         }
     }
 
@@ -1332,6 +1835,19 @@ impl VirtualFs {
         follow_symlinks: bool,
     ) -> Result<(u32, u64), i64> {
         let path = self.normalize_path(raw_path);
+        if self.is_whiteout(&path) {
+            return Err(ENOENT);
+        }
+        if let Some(hp) = self.resolve_rw_host(&path) {
+            if let Ok(meta) = fs::symlink_metadata(&hp) {
+                if meta.is_dir() {
+                    return Ok((0o040755, 4096));
+                }
+                if meta.is_file() {
+                    return Ok((0o100644, meta.len()));
+                }
+            }
+        }
         if self.overlay_dirs.contains(&path) {
             return Ok((0o040755, 4096));
         }
@@ -1437,6 +1953,18 @@ impl VirtualFs {
     /// 创建虚拟目录
     pub fn mkdir(&mut self, raw_path: &str) -> i64 {
         let path = self.normalize_path(raw_path);
+        self.whiteouts.remove(&path);
+        if let Some(hp) = self.resolve_rw_host(&path) {
+            if hp.exists() {
+                return EEXIST;
+            }
+            if fs::create_dir_all(&hp).is_ok() {
+                self.ensure_parent_dirs(&path);
+                self.overlay_dirs.insert(path);
+                return 0;
+            }
+            return ENOENT;
+        }
         if self.overlay_dirs.contains(&path) {
             return EEXIST;
         }
@@ -1501,21 +2029,42 @@ impl VirtualFs {
         }
     }
 
-    /// 删除虚拟 Overlay 文件
+    /// 删除虚拟 Overlay 或共享 `rw_root` 文件
     pub fn unlink(&mut self, raw_path: &str) -> i64 {
         let path = self.normalize_path(raw_path);
-        if self.overlay_files.remove(&path).is_some() {
+        let mut removed = self.overlay_files.remove(&path).is_some();
+        if let Some(hp) = self.resolve_rw_host(&path) {
+            if fs::symlink_metadata(&hp).is_ok_and(|m| m.is_file()) && fs::remove_file(&hp).is_ok() {
+                removed = true;
+            }
+        }
+        if removed {
             0
         } else {
             ENOENT
         }
     }
 
-    /// 重命名虚拟 Overlay 文件
+    /// 重命名虚拟 Overlay 或共享 `rw_root` 文件
     pub fn rename(&mut self, old_raw: &str, new_raw: &str) -> i64 {
         let old_path = self.normalize_path(old_raw);
         let new_path = self.normalize_path(new_raw);
+        if let (Some(old_hp), Some(new_hp)) =
+            (self.resolve_rw_host(&old_path), self.resolve_rw_host(&new_path))
+        {
+            if old_hp.exists() {
+                if let Some(parent) = new_hp.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if fs::rename(&old_hp, &new_hp).is_ok() {
+                    self.whiteouts.remove(&new_path);
+                    self.ensure_parent_dirs(&new_path);
+                    return 0;
+                }
+            }
+        }
         if let Some(data) = self.overlay_files.remove(&old_path) {
+            self.whiteouts.remove(&new_path);
             self.ensure_parent_dirs(&new_path);
             self.overlay_files.insert(new_path, data);
             0
@@ -1524,19 +2073,76 @@ impl VirtualFs {
         }
     }
 
+    /// 创建匿名内存文件描述符（支持 `memfd_create` / `SYS_memfd_create`）
+    pub fn create_memfd(&mut self, name: &str) -> i64 {
+        let label = if name.is_empty() {
+            "/memfd:anon".to_string()
+        } else {
+            format!("/memfd:{name}")
+        };
+        let vpath = format!("/__memfd__/{}_{}", self.next_fd, name.replace('/', "_"));
+        self.overlay_files.insert(vpath.clone(), Vec::new());
+        let fd = self.next_fd;
+        self.next_fd += 1;
+        // 存储为 Overlay 以便多 FD 共享内容（如 dup / open("/proc/self/fd/<N>") / mmap）
+        let _ = label;
+        self.fds.insert(
+            fd,
+            OpenFile {
+                path: vpath,
+                kind: OpenFileKind::Overlay { cursor: 0 },
+            },
+        );
+        fd as i64
+    }
+
+    /// 复制文件描述符（支持 `dup` / `dup2` / `dup3`）
+    pub fn dup_fd(&mut self, oldfd: i32, newfd: Option<i32>) -> i64 {
+        let Some(cloned) = self.fds.get(&oldfd).cloned() else {
+            return EBADF;
+        };
+        match newfd {
+            None => self.alloc_fd(cloned.path, cloned.kind),
+            Some(target) => {
+                if target < 0 {
+                    return EBADF;
+                }
+                if target == oldfd {
+                    return target as i64;
+                }
+                self.fds.insert(target, cloned);
+                if target >= self.next_fd {
+                    self.next_fd = target + 1;
+                }
+                target as i64
+            }
+        }
+    }
+
     /// 按偏移读取 FD 内容（供 `mmap` / `pread` 使用，不改变当前文件游标）
     pub fn read_at(&self, fd: i32, offset: usize, len: usize) -> Option<Vec<u8>> {
         let file = self.fds.get(&fd)?;
-        let src: &[u8] = match &file.kind {
-            OpenFileKind::Buffer { data, .. } => data.as_slice(),
-            OpenFileKind::Overlay { .. } => self.overlay_files.get(&file.path)?.as_slice(),
-            _ => return None,
-        };
-        if offset >= src.len() {
-            return Some(Vec::new());
+        match &file.kind {
+            OpenFileKind::Buffer { data, .. } => {
+                if offset >= data.len() {
+                    return Some(Vec::new());
+                }
+                let end = offset.saturating_add(len).min(data.len());
+                Some(data[offset..end].to_vec())
+            }
+            OpenFileKind::Overlay { .. } => {
+                if let Some(hp) = self.resolve_rw_host(&file.path) {
+                    return Self::rw_read_at_file(&hp, offset, len).ok();
+                }
+                let src = self.overlay_files.get(&file.path)?.as_slice();
+                if offset >= src.len() {
+                    return Some(Vec::new());
+                }
+                let end = offset.saturating_add(len).min(src.len());
+                Some(src[offset..end].to_vec())
+            }
+            _ => None,
         }
-        let end = (offset + len).min(src.len());
-        Some(src[offset..end].to_vec())
     }
 
     /// 按偏移写入 FD 内容（供 `pwrite` 使用，不改变当前文件游标）
@@ -1549,6 +2155,14 @@ impl VirtualFs {
             _ => None,
         };
         if let Some(path) = overlay_path {
+            self.whiteouts.remove(&path);
+            if let Some(hp) = self.resolve_rw_host(&path) {
+                return if Self::rw_write_at_file(&hp, offset, bytes).is_ok() {
+                    bytes.len() as i64
+                } else {
+                    EBADF
+                };
+            }
             let data = self.overlay_files.entry(path).or_default();
             let end = offset + bytes.len();
             if end > data.len() {
@@ -1571,9 +2185,15 @@ impl VirtualFs {
         EBADF
     }
 
-    /// 将 `mmap` 脏页写回 Overlay 文件（即使原 FD 已关闭也能按路径写回）
+    /// 将 `mmap` 脏页写回 Overlay 或共享 `rw_root` 文件（即使原 FD 已关闭也能按路径写回）
     pub fn write_at_path(&mut self, raw_path: &str, offset: usize, bytes: &[u8]) {
         let path = self.normalize_path(raw_path);
+        if let Some(hp) = self.resolve_rw_host(&path) {
+            if hp.exists() {
+                let _ = Self::rw_write_at_file(&hp, offset, bytes);
+                return;
+            }
+        }
         if let Some(data) = self.overlay_files.get_mut(&path) {
             let end = offset + bytes.len();
             if end > data.len() {
@@ -1617,6 +2237,9 @@ impl VirtualFs {
     /// 枚举指定虚拟目录的直接子项 `(name, d_type)`（`4 = DT_DIR`, `8 = DT_REG`）
     pub fn list_dir(&self, raw_path: &str) -> Option<Vec<(String, u8)>> {
         let dir = self.normalize_path(raw_path);
+        if self.is_whiteout(&dir) {
+            return None;
+        }
         let prefix = if dir == "/" {
             "/".to_string()
         } else {
@@ -1625,6 +2248,26 @@ impl VirtualFs {
 
         let mut map: BTreeMap<String, u8> = BTreeMap::new();
         let mut exists = dir == "/" || self.overlay_dirs.contains(&dir);
+        if let Some(hp) = self.resolve_rw_host(&dir) {
+            if fs::symlink_metadata(&hp).is_ok_and(|m| m.is_dir()) {
+                exists = true;
+                if let Ok(rd) = fs::read_dir(&hp) {
+                    for ent in rd.flatten() {
+                        if let Some(name) = ent.file_name().to_str() {
+                            if name.starts_with(".dexrs_") {
+                                continue;
+                            }
+                            let child_guest = format!("{prefix}{name}");
+                            if self.is_whiteout(&child_guest) {
+                                continue;
+                            }
+                            let dtype = if ent.path().is_dir() { 4 } else { 8 };
+                            map.insert(name.to_string(), dtype);
+                        }
+                    }
+                }
+            }
+        }
 
         // 内置常见 Android/Linux 虚拟路径目录树
         const BUILTIN_FILES: &[&str] = &[
@@ -1754,6 +2397,9 @@ impl VirtualFs {
         if !exists {
             return None;
         }
+        if !self.whiteouts.is_empty() {
+            map.retain(|name, _| !self.is_whiteout(&format!("{prefix}{name}")));
+        }
         let mut out = Vec::with_capacity(map.len() + 2);
         out.push((".".to_string(), 4));
         out.push(("..".to_string(), 4));
@@ -1802,20 +2448,31 @@ impl VirtualFs {
     /// 按指定偏移读取文件（不改变当前游标，供 `SYS_PREAD64`）
     pub fn pread(&self, fd: i32, offset: usize, count: usize) -> Result<Vec<u8>, i64> {
         let file = self.fds.get(&fd).ok_or(EBADF)?;
-        let data: &[u8] = match &file.kind {
-            OpenFileKind::Buffer { data, .. } => data.as_slice(),
-            OpenFileKind::Overlay { .. } => self
-                .overlay_files
-                .get(&file.path)
-                .map(Vec::as_slice)
-                .ok_or(EBADF)?,
-            _ => return Err(EBADF),
-        };
-        if offset >= data.len() {
-            return Ok(Vec::new());
+        match &file.kind {
+            OpenFileKind::Buffer { data, .. } => {
+                if offset >= data.len() {
+                    return Ok(Vec::new());
+                }
+                let avail = (data.len() - offset).min(count);
+                Ok(data[offset..offset + avail].to_vec())
+            }
+            OpenFileKind::Overlay { .. } => {
+                if let Some(hp) = self.resolve_rw_host(&file.path) {
+                    return Self::rw_read_at_file(&hp, offset, count).map_err(|_| EBADF);
+                }
+                let data = self
+                    .overlay_files
+                    .get(&file.path)
+                    .map(Vec::as_slice)
+                    .ok_or(EBADF)?;
+                if offset >= data.len() {
+                    return Ok(Vec::new());
+                }
+                let avail = (data.len() - offset).min(count);
+                Ok(data[offset..offset + avail].to_vec())
+            }
+            _ => Err(EBADF),
         }
-        let avail = (data.len() - offset).min(count);
-        Ok(data[offset..offset + avail].to_vec())
     }
 
     /// 查询 FD 关联路径（调试日志与 `mmap` 写回用）

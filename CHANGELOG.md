@@ -2,6 +2,26 @@
 
 All notable changes to `runidbg` and `runidbg-zygisk` are documented in this file.
 
+## [v0.7.1] - 2026-12-17
+
+### Unified RW `mountRoot` VFS & Two-Process Co-Emulation Support (`src/os/vfs.rs`, `src/os/syscalls.rs`, `src/script/*`)
+- **Confined Host RW `mountRoot` (`emu.vfs.mountRoot(hostDir)`)**:
+  - Mounts a host directory (such as a `0700` `/dev/shm` `tmpfs` rootfs shared with an external process like `dexrs`) with real-time read/write passthrough, `/data/data/<pkg>` → `/data/user/0/<pkg>` canonicalization, path-traversal confinement, and live directory/metadata queries (`exists`, `listDir`, `mkdir`, `unlink`, `stat`, `getdents64`).
+  - Added synchronized whiteout hiding (`emu.vfs.hide(path)`) suppressing even built-in `/system` or `/proc` entries consistently across open/stat/access/getdents64.
+  - Added `emu.vfs.setPackageName(pkg)` (auto-provisioning `/data/user/0/<pkg>/{files,cache,code_cache,databases,shared_prefs,lib}`).
+- **Re-entrant VFS JS Operations & Guest `dlopen` Servicing**:
+  - Fixed `emu.vfs.{writeFile,readFile,exists,listDir,mkdir,unlink,hide,setPackageName,mountRoot}` to work safely inside active Unicorn/Dynarmic hooks and JNI callbacks via re-entrant `with_uc` dispatch.
+  - Serviced guest `dlopen`/`android_dlopen_ext` from `mountRoot` / VFS paths seamlessly alongside staged libraries.
+- **Call log (`src/calllog/`, `runidbg-cli calls <lib.so>`, `emu.calls.start()`)**:
+  - One line for each libc function, JNI function and raw `svc #0` the guest calls, with named arguments, result, `errno`, and `library!0xoffset` of the caller. Same output on every backend; the guest is not changed.
+  - `runidbg-cli calls lib.so` loads a library, runs its constructors and `JNI_OnLoad`, and prints what it does; no script needed.
+  - Filter by calling library (`--include`, `--exclude`, `*` allowed, `[anon]` for unpacked code), function and category. The configuration keys are the ones of libclog, so its `clog.json` works as it is.
+  - By default it leaves out the C++ runtime and functions such as `malloc`, `memcpy` and `pthread_mutex_lock`, and counts the calls of one place after 200. Naming a function always shows it.
+- **Library identity in loads and `dlopen` (`src/loader/linker.rs`, `src/loader/trampoline.rs`)**:
+  - Two different files of one name are two libraries; a second load of the same file, or of a loaded library by a device path the host does not have, gives the loaded one. Before, any library of a known file name returned the first.
+  - Guest `dlopen("libfoo.so")` matches `DT_SONAME`, and the file name only where the linker would search. `dlopen("/path/libfoo.so")` means that file, and loads it when the guest wrote it itself.
+  - Added `emu.load(path, { guestPath })` / `set_module_guest_path`: where the library lies on the device. Without it, file names keep matching.
+
 ## [v0.7.0] - 2026-12-11
 
 ### JNI Instance Fields, Complete `[C` & Primitive/Object Array Semantics (`src/jni/*`, `src/script/*`, `src/tape.rs`)

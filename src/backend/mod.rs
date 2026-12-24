@@ -27,6 +27,12 @@ pub const SVC_IMM_SYSCALL: u16 = 0x0000;
 pub const SVC_IMM_HLE_TRAMPOLINE: u16 = 0x1001;
 pub const SVC_IMM_JNI_TRAMPOLINE: u16 = 0x1002;
 pub const SVC_IMM_RET_MAGIC: u16 = 0x1003;
+/// HLE dispatch **by slot index** (`X16` = index into the HLE trampoline table). Used by the
+/// synthetic system-library function bodies (`sys_stubs`) so they need no `ldr x16; br x16`
+/// absolute-jump veneer — the canonical inline-hook signature that anti-hook checks flag — and
+/// stay position-independent (a copied/relocated prologue still dispatches correctly). Handled
+/// by redirecting PC to `TRAMPOLINE_BASE + X16 * 4`, after which the regular slot path runs.
+pub const SVC_IMM_HLE_BY_INDEX: u16 = 0x1004;
 
 /// 编码 ARM64 `SVC #imm16` 指令机器码（`0xD400_0001 | (imm16 << 5)`）
 #[inline]
@@ -37,6 +43,17 @@ pub const fn encode_arm64_svc(imm16: u16) -> u32 {
 pub const ARM64_SVC_HLE_INSN: u32 = encode_arm64_svc(SVC_IMM_HLE_TRAMPOLINE);
 pub const ARM64_SVC_JNI_INSN: u32 = encode_arm64_svc(SVC_IMM_JNI_TRAMPOLINE);
 pub const ARM64_SVC_RET_INSN: u32 = encode_arm64_svc(SVC_IMM_RET_MAGIC);
+pub const ARM64_SVC_HLE_BY_INDEX_INSN: u32 = encode_arm64_svc(SVC_IMM_HLE_BY_INDEX);
+
+/// Decodes `SVC #imm16` from a raw AArch64 instruction word (`None` if it is not an `SVC`).
+#[inline]
+pub const fn decode_arm64_svc_imm(insn: u32) -> Option<u16> {
+    if insn & 0xFFE0_001F == 0xD400_0001 {
+        Some(((insn >> 5) & 0xFFFF) as u16)
+    } else {
+        None
+    }
+}
 
 /// 支持的 CPU 执行后端类型
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -378,12 +395,52 @@ impl<D> CpuBackend for Unicorn<'_, D> {
     }
 
     fn mem_protect(&mut self, addr: u64, size: u64, prot: Prot) -> EmuResult<()> {
-        Ok(Unicorn::mem_protect(self, addr, size, prot)?)
+        if size == 0 {
+            return Ok(());
+        }
+        let end = addr.saturating_add(size);
+        // 1. Pre-protect TB invalidation across any currently mapped EXEC regions overlapping
+        //    [addr, end), breaking TB chains before EXEC can be removed.
+        let _ = <Self as CpuBackend>::flush_cache(self, addr, end);
+        // 2. Apply Unicorn region split + permission update (atomically validates alignment & mapping).
+        Unicorn::mem_protect(self, addr, size, prot)?;
+        // 3. Flush QEMU softmmu TLB so updated R/W/X bits take effect immediately
+        //    (Unicorn skips TLB flush on exact-region mprotect and RW->RWX transitions).
+        let _ = Unicorn::ctl_flush_tlb(self);
+        // 4. Post-protect TB invalidation whenever EXEC is enabled (covers RW -> RX/RWX where
+        //    pre-protect `get_page_addr_code` could not resolve non-executable pages).
+        if (prot.0 & Prot::EXEC.0) != 0 {
+            let _ = <Self as CpuBackend>::flush_cache(self, addr, end);
+        }
+        Ok(())
     }
 
     fn flush_cache(&mut self, begin: u64, end: u64) -> EmuResult<()> {
-        if end > begin {
-            let _ = Unicorn::ctl_remove_cache(self, begin, end);
+        if end <= begin {
+            return Ok(());
+        }
+        let aligned_begin = begin & !0xFFF;
+        let aligned_end = end
+            .checked_add(0xFFF)
+            .map(|v| v & !0xFFF)
+            .unwrap_or(u64::MAX);
+        // `uc_invalidate_tb` translates `begin` once and assumes contiguous `ram_addr_t` across
+        // `[begin, end)`, which breaks across split/adjacent `MemoryRegion`s. Intersect against
+        // mapped EXEC regions so each `ctl_remove_cache` stays strictly within one `RAMBlock`.
+        if let Ok(regions) = Unicorn::mem_regions(self) {
+            for r in regions {
+                if (r.perms & Prot::EXEC.0) == 0 {
+                    continue;
+                }
+                let r_end = r.end.saturating_add(1);
+                let lo = aligned_begin.max(r.begin);
+                let hi = aligned_end.min(r_end);
+                if hi > lo {
+                    let _ = Unicorn::ctl_remove_cache(self, lo, hi);
+                }
+            }
+        } else {
+            let _ = Unicorn::ctl_remove_cache(self, aligned_begin, aligned_end);
         }
         Ok(())
     }

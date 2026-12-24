@@ -44,6 +44,52 @@ pub const fn align_up(size: u64, align: u64) -> u64 {
     (size + align - 1) & !(align - 1)
 }
 
+/// 溢出安全的向上对齐（2 的幂次边界）
+#[inline]
+pub const fn align_up_checked(size: u64, align: u64) -> Option<u64> {
+    match size.checked_add(align - 1) {
+        Some(v) => Some(v & !(align - 1)),
+        None => None,
+    }
+}
+
+/// 解析 Linux AArch64 `PROT_*` 标志位为 Unicorn `Prot`（严格校验未知位与 `PROT_GROWSDOWN|PROT_GROWSUP` 冲突）
+///
+/// 兼容 ARM64 扩展标志 `PROT_BTI (0x10)` / `PROT_MTE (0x20)` 与 `PROT_SEM (0x8)`，
+/// 并且精确保留 `PROT_NONE (0)` -> `Prot::NONE`。
+#[inline]
+pub fn parse_linux_prot(prot: u64) -> Result<Prot, i64> {
+    const PROT_READ: u64 = 0x1;
+    const PROT_WRITE: u64 = 0x2;
+    const PROT_EXEC: u64 = 0x4;
+    const PROT_SEM: u64 = 0x8;
+    const PROT_BTI: u64 = 0x10;
+    const PROT_MTE: u64 = 0x20;
+    const PROT_GROWSDOWN: u64 = 0x0100_0000;
+    const PROT_GROWSUP: u64 = 0x0200_0000;
+    const VALID_MASK: u64 =
+        PROT_READ | PROT_WRITE | PROT_EXEC | PROT_SEM | PROT_BTI | PROT_MTE | PROT_GROWSDOWN | PROT_GROWSUP;
+
+    if (prot & !VALID_MASK) != 0 {
+        return Err(crate::os::vfs::EINVAL);
+    }
+    if (prot & PROT_GROWSDOWN) != 0 && (prot & PROT_GROWSUP) != 0 {
+        return Err(crate::os::vfs::EINVAL);
+    }
+
+    let mut p = Prot::NONE;
+    if (prot & PROT_READ) != 0 {
+        p |= Prot::READ;
+    }
+    if (prot & PROT_WRITE) != 0 {
+        p |= Prot::WRITE;
+    }
+    if (prot & PROT_EXEC) != 0 {
+        p |= Prot::EXEC;
+    }
+    Ok(p)
+}
+
 /// 虚拟内存映射区间元数据（用于 MMU 管理与合成 `/proc/self/maps`）
 #[derive(Debug, Clone)]
 pub struct VmaRegion {
@@ -62,6 +108,57 @@ impl VmaRegion {
         let x = if (self.perms.0 & Prot::EXEC.0) != 0 { 'x' } else { '-' };
         format!("{r}{w}{x}p")
     }
+
+    /// 内部稳定标签（用于 VMA 合并、快照/磁带序列化、崩溃报告与地址识别），不直接呈现给访客。
+    pub fn internal_label(&self) -> &str {
+        &self.label
+    }
+
+    /// 该区间是否由（访客）文件路径支持，而非匿名/特殊映射。
+    /// 文件路径不以 `[` 开头；匿名/特殊映射以 `[` 开头或为空。
+    pub fn is_file_backed(&self) -> bool {
+        !self.label.is_empty() && !self.label.starts_with('[')
+    }
+
+    /// 呈现给访客的 `/proc/<pid>/maps` 名称列。
+    /// 模拟器内部标签 `[emu:*]` 与通用匿名占位符 `[anon]` 均以「未命名匿名映射」（空串）呈现，
+    /// 这正是 Linux 内核打印匿名 VMA 的方式（名称列留空）。内核伪名（`[stack]`/`[heap]`/`[vdso]` 等）、
+    /// `prctl(PR_SET_VMA_ANON_NAME)` 形式的 `[anon:*]` 名称与真实文件路径按原样呈现。
+    pub fn display_name(&self) -> &str {
+        let l = self.label.as_str();
+        if l.is_empty() || l == "[anon]" || l.starts_with("[emu:") {
+            return "";
+        }
+        l
+    }
+}
+
+/// 为访客文件路径生成确定性且貌似合理的 `(major, minor, inode)`，供 `/proc/<pid>/maps`
+/// 与 `stat()` 共用以保证两者一致（同一文件的各段共享 inode）。
+///
+/// 真实设备号/inode 号与宿主挂载相关、无法引用公开来源；此处为稳定的合成值，刻意模仿现代
+/// Android 动态分区（device-mapper，主设备号 253 = `0xfd`）的 `/system`（只读镜像）与
+/// `/data`（userdata）布局。见 `git diff` 说明与报告中的理由说明。
+pub fn guest_file_identity(path: &str) -> (u32, u32, u64) {
+    let (major, minor) = if path.starts_with("/system")
+        || path.starts_with("/apex")
+        || path.starts_with("/vendor")
+        || path.starts_with("/product")
+    {
+        (0xfdu32, 0x00u32) // 只读系统镜像（dm-verity）
+    } else if path.starts_with("/data") {
+        (0xfdu32, 0x05u32) // userdata
+    } else {
+        (0xfdu32, 0x0bu32) // 其它（如 /data/local/tmp 之外的临时路径）
+    };
+    // FNV-1a over the path -> 非零、7-8 位的貌似合理 inode；同一路径稳定复现。
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in path.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    let ino = (h % 90_000_000) + 1_000_000;
+    (major, minor, ino)
 }
 
 /// 带空闲块合并（Coalescing Free-List）的模拟堆分配器
@@ -324,6 +421,11 @@ pub struct MemoryManager {
     next_alloc_seq: u64,
     /// 虚拟内存布局变更代际（每次 map/mmap/munmap/mprotect/restore_from_tape 递增，供微快照校验）
     layout_epoch: u64,
+    /// Synthetic system-library syscall-wrapper `svc #0` address -> HLE trampoline slot index.
+    /// Populated by `sys_stubs::install_system_stub_elfs`; consulted by both SVC dispatchers so an
+    /// in-image bionic wrapper's `svc #0` runs the function's HLE slot (identical to the dispatcher
+    /// body), while `svc #0` anywhere else keeps the real Linux-syscall path.
+    stub_svc_slots: HashMap<u64, u64>,
 }
 
 impl MemoryManager {
@@ -343,7 +445,20 @@ impl MemoryManager {
             active_heap_allocs: HashMap::new(),
             next_alloc_seq: 1,
             layout_epoch: 0,
+            stub_svc_slots: HashMap::new(),
         }
+    }
+
+    /// Records a synthetic libc syscall-wrapper's `svc #0` address -> its HLE slot index.
+    #[inline]
+    pub fn record_stub_svc_slot(&mut self, svc_addr: u64, slot_idx: u64) {
+        self.stub_svc_slots.insert(svc_addr, slot_idx);
+    }
+
+    /// Returns the HLE slot index for a synthetic libc syscall-wrapper `svc #0` at `addr`, if any.
+    #[inline]
+    pub fn stub_svc_slot(&self, addr: u64) -> Option<u64> {
+        self.stub_svc_slots.get(&addr).copied()
     }
 
     /// 初始化并向 Unicorn 映射模拟堆区域（RW 权限）
@@ -435,18 +550,38 @@ impl MemoryManager {
         label: impl Into<String>,
         file_offset: u64,
     ) -> EmuResult<u64> {
-        let aligned_size = align_up(size.max(PAGE_SIZE), PAGE_SIZE);
+        let aligned_size = align_up_checked(size.max(PAGE_SIZE), PAGE_SIZE).ok_or(
+            EmuError::OutOfMemory {
+                requested: size,
+                available: 0,
+            },
+        )?;
         let target_addr = if hint_addr == 0 {
-            let addr = align_up(self.mmap_cursor, PAGE_SIZE);
-            let next = addr.saturating_add(aligned_size);
-            if next > MMAP_LIMIT {
-                return Err(EmuError::OutOfMemory {
+            let find_free_gap = |start_cursor: u64| -> Option<u64> {
+                let mut candidate = align_up(start_cursor, PAGE_SIZE);
+                for r in self.regions.values() {
+                    if candidate.checked_add(aligned_size)? <= r.start {
+                        break;
+                    }
+                    if candidate < r.end {
+                        candidate = align_up_checked(r.end, PAGE_SIZE)?;
+                    }
+                }
+                let next = candidate.checked_add(aligned_size)?;
+                if next <= MMAP_LIMIT {
+                    Some(candidate)
+                } else {
+                    None
+                }
+            };
+            let candidate = find_free_gap(self.mmap_cursor)
+                .or_else(|| find_free_gap(MMAP_BASE))
+                .ok_or(EmuError::OutOfMemory {
                     requested: aligned_size,
-                    available: MMAP_LIMIT.saturating_sub(addr),
-                });
-            }
-            self.mmap_cursor = next;
-            addr
+                    available: MMAP_LIMIT.saturating_sub(self.mmap_cursor),
+                })?;
+            self.mmap_cursor = candidate.saturating_add(aligned_size);
+            candidate
         } else {
             align_down(hint_addr, PAGE_SIZE)
         };
@@ -461,7 +596,11 @@ impl MemoryManager {
             return Ok(());
         }
         let start = align_down(addr, PAGE_SIZE);
-        let end = align_up(addr + size, PAGE_SIZE);
+        let raw_end = addr
+            .checked_add(size)
+            .ok_or_else(|| EmuError::Backend("munmap 地址范围溢出".to_string()))?;
+        let end = align_up_checked(raw_end, PAGE_SIZE)
+            .ok_or_else(|| EmuError::Backend("munmap 对齐地址溢出".to_string()))?;
 
         let mut cur = start;
         while cur < end {
@@ -471,6 +610,7 @@ impl MemoryManager {
                 while cur < end && self.mapped_pages.remove(&cur) {
                     cur += PAGE_SIZE;
                 }
+                let _ = uc.flush_cache(run_start, cur);
                 uc.mem_unmap(run_start, cur - run_start)?;
             } else {
                 cur += PAGE_SIZE;
@@ -482,7 +622,7 @@ impl MemoryManager {
         Ok(())
     }
 
-    /// 模拟 Linux `mprotect`：修改已映射页的读写执行权限并同步更新 VMA 区间
+    /// 模拟 Linux `mprotect`：修改已映射页的读写执行权限、刷新 TLB/JIT 缓存并同步更新/合并 VMA 区间
     pub fn mprotect<B: CpuBackend + ?Sized>(
         &mut self,
         uc: &mut B,
@@ -494,11 +634,30 @@ impl MemoryManager {
             return Ok(());
         }
         let start = align_down(addr, PAGE_SIZE);
-        let end = align_up(addr + size, PAGE_SIZE);
+        let raw_end = addr
+            .checked_add(size)
+            .ok_or_else(|| EmuError::Backend("mprotect 地址范围溢出".to_string()))?;
+        let end = align_up_checked(raw_end, PAGE_SIZE)
+            .ok_or_else(|| EmuError::Backend("mprotect 对齐地址溢出".to_string()))?;
 
+        // 非 Unicorn 后端的 `mem_protect` 不校验页表存在性，提前校验 `mapped_pages` 保证原子性（返回 ENOMEM）
+        if uc.kind() != crate::backend::BackendKind::Unicorn && !self.mapped_pages.is_empty() {
+            let mut p = start;
+            while p < end {
+                if !self.mapped_pages.contains(&p) {
+                    return Err(EmuError::UnmappedMemory {
+                        addr: p,
+                        size: PAGE_SIZE as usize,
+                    });
+                }
+                p += PAGE_SIZE;
+            }
+        }
+
+        // Unicorn 后端内部已完成原子映射检查、区段分裂、TLB 刷新与按区段 TB 失效
         uc.mem_protect(start, end - start, perms)?;
 
-        // 更新受影响区间的权限（支持区间分裂）
+        // 更新受影响区间的权限（支持区间分裂与匿名偏移保持）
         let overlapping: Vec<VmaRegion> = self
             .regions
             .values()
@@ -508,6 +667,7 @@ impl MemoryManager {
 
         for r in overlapping {
             self.regions.remove(&r.start);
+            let is_anon = r.label.starts_with('[') && r.file_offset == 0;
             if r.start < start {
                 self.regions.insert(
                     r.start,
@@ -519,6 +679,11 @@ impl MemoryManager {
             }
             let mid_start = r.start.max(start);
             let mid_end = r.end.min(end);
+            let mid_off = if is_anon {
+                0
+            } else {
+                r.file_offset + (mid_start - r.start)
+            };
             self.regions.insert(
                 mid_start,
                 VmaRegion {
@@ -526,23 +691,101 @@ impl MemoryManager {
                     end: mid_end,
                     perms,
                     label: r.label.clone(),
-                    file_offset: r.file_offset + (mid_start - r.start),
+                    file_offset: mid_off,
                 },
             );
             if r.end > end {
+                let tail_off = if is_anon {
+                    0
+                } else {
+                    r.file_offset + (end - r.start)
+                };
                 self.regions.insert(
                     end,
                     VmaRegion {
                         start: end,
-                        file_offset: r.file_offset + (end - r.start),
+                        file_offset: tail_off,
                         ..r
                     },
                 );
             }
         }
+        self.coalesce_adjacent_vmas(start, end);
         self.layout_epoch = self.layout_epoch.wrapping_add(1);
 
         Ok(())
+    }
+
+    /// 合并 `[start, end)` 边界附近具有相同标签、权限与连续文件偏移的相邻 VMA，避免高频 `mprotect` 碎片化
+    fn coalesce_adjacent_vmas(&mut self, start: u64, end: u64) {
+        let can_merge = |a: &VmaRegion, b: &VmaRegion| -> bool {
+            if a.end != b.start || a.perms != b.perms || a.label != b.label {
+                return false;
+            }
+            if a.label.starts_with('[') && a.file_offset == 0 && b.file_offset == 0 {
+                true
+            } else {
+                a.file_offset.checked_add(a.end - a.start) == Some(b.file_offset)
+            }
+        };
+
+        // 扫描左邻居（紧邻 `start` 之前）以及 `[start, end]` 范围内的所有 VMA
+        let mut keys: Vec<u64> = Vec::new();
+        if let Some((&prev_k, _)) = self.regions.range(..start).next_back() {
+            keys.push(prev_k);
+        }
+        for (&k, _) in self.regions.range(start..=end) {
+            keys.push(k);
+        }
+
+        let mut prev_key: Option<u64> = None;
+        for k in keys {
+            let Some(cur) = self.regions.get(&k).cloned() else {
+                continue;
+            };
+            if let Some(pk) = prev_key {
+                if let Some(prev) = self.regions.get(&pk).cloned() {
+                    if can_merge(&prev, &cur) {
+                        self.regions.remove(&k);
+                        if let Some(slot) = self.regions.get_mut(&pk) {
+                            slot.end = cur.end;
+                        }
+                        continue;
+                    }
+                }
+            }
+            prev_key = Some(k);
+        }
+    }
+
+    /// O(log N) 判断 `[addr, addr + len)` 是否与任意带 `Prot::EXEC` 权限的 VMA 重叠
+    /// （供 HLE `memcpy`/`memset`/`read` 与 JS `memWrite*` 按需刷新 JIT 缓存）
+    pub fn has_exec_overlap(&self, addr: u64, len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let end = addr.saturating_add(len);
+        if let Some((_, prev)) = self.regions.range(..addr).next_back() {
+            if prev.end > addr && (prev.perms.0 & Prot::EXEC.0) != 0 {
+                return true;
+            }
+        }
+        for (_, r) in self.regions.range(addr..end) {
+            if (r.perms.0 & Prot::EXEC.0) != 0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 查询包含 `addr` 的 VMA 权限
+    pub fn page_perms(&self, addr: u64) -> Option<Prot> {
+        let (_, r) = self.regions.range(..=addr).next_back()?;
+        if addr < r.end {
+            Some(r.perms)
+        } else {
+            None
+        }
     }
 
     /// 模拟 Linux `brk` 系统调用：查询或扩展堆边界
@@ -556,18 +799,59 @@ impl MemoryManager {
         self.brk_cursor
     }
 
-    /// 合成标准 Linux `/proc/self/maps` 内容（供反调试与 VFS 动态返回）
+    /// 合成标准 Linux `/proc/self/maps` 内容（供反调试与 VFS 动态返回），呈现为设备真实可见的名称。
+    ///
+    /// 行格式精确复刻内核 `fs/proc/task_mmu.c:show_vma_header_prefix` 与 `fs/seq_file.c:seq_pad`：
+    /// 前缀 `start-end perms pgoff maj:min ino `（含单个尾随空格），命名区间再用空格补齐到第 72 列后
+    /// 接一个空格与名称；匿名未命名区间无名称列（行以单个尾随空格结束）。文件支持区间使用
+    /// `guest_file_identity` 的确定性 `dev:inode`，匿名区间沿用 `00:00 0`。
     pub fn format_proc_maps(&self) -> String {
+        self.render_proc_maps(false)
+    }
+
+    /// 与 `format_proc_maps` 相同，但保留模拟器内部 VMA 标签（`[emu:*]`、`[anon]`）。
+    /// 专供模拟器自身的崩溃/诊断报告使用，不会返回给访客。
+    pub fn format_proc_maps_internal(&self) -> String {
+        self.render_proc_maps(true)
+    }
+
+    fn render_proc_maps(&self, internal_labels: bool) -> String {
+        /// 内核 `seq_setwidth(m, 25 + sizeof(void*)*6 - 1)`，aarch64 下 `sizeof(void*)==8` -> 72。
+        const NAME_PAD_COLUMN: usize = 72;
         let mut out = String::new();
         for r in self.regions.values() {
-            out.push_str(&format!(
-                "{:08x}-{:08x} {} {:08x} 00:00 0          {}\n",
+            let name = if internal_labels {
+                r.internal_label()
+            } else {
+                r.display_name()
+            };
+            let (maj, min, ino) = if r.is_file_backed() {
+                guest_file_identity(r.internal_label())
+            } else {
+                (0, 0, 0)
+            };
+            // 前缀（含尾随空格），地址/偏移按内核 `seq_put_hex_ll(..,8)` 最小 8 位零填充，
+            // dev 的 maj:min 各 2 位零填充，inode 为十进制不填充。
+            let prefix = format!(
+                "{:08x}-{:08x} {} {:08x} {:02x}:{:02x} {} ",
                 r.start,
                 r.end,
                 r.perms_str(),
                 r.file_offset,
-                r.label
-            ));
+                maj,
+                min,
+                ino,
+            );
+            out.push_str(&prefix);
+            if !name.is_empty() {
+                // seq_pad：补齐到第 72 列后再接一个空格，然后是名称。
+                if prefix.len() < NAME_PAD_COLUMN {
+                    out.push_str(&" ".repeat(NAME_PAD_COLUMN - prefix.len()));
+                }
+                out.push(' ');
+                out.push_str(name);
+            }
+            out.push('\n');
         }
         out
     }
@@ -575,6 +859,11 @@ impl MemoryManager {
     /// 查询所有已记录的 VMA 区间
     pub fn regions(&self) -> impl Iterator<Item = &VmaRegion> {
         self.regions.values()
+    }
+
+    /// The region that holds `addr`.
+    pub fn region_at(&self, addr: u64) -> Option<&VmaRegion> {
+        self.regions.range(..=addr).next_back().map(|(_, r)| r).filter(|r| addr < r.end)
     }
 
     fn record_vma(&mut self, new_vma: VmaRegion) {
@@ -778,7 +1067,13 @@ impl MemoryManager {
     /// 带块头元数据的 HLE `malloc`（支持 `realloc` 读取原块大小，并可被 `hle_free` 回收复用）
     pub fn hle_malloc<B: CpuBackend + ?Sized>(&mut self, uc: &mut B, size: u64) -> EmuResult<u64> {
         let alloc_sz = size.max(1);
-        let raw_addr = self.heap.alloc(HEAP_HEADER_SIZE + alloc_sz, 16)?;
+        let total = HEAP_HEADER_SIZE
+            .checked_add(alloc_sz)
+            .ok_or(EmuError::OutOfMemory {
+                requested: size,
+                available: 0,
+            })?;
+        let raw_addr = self.heap.alloc(total, 16)?;
         self.write_u64(uc, raw_addr, HEAP_BLOCK_MAGIC)?;
         self.write_u64(uc, raw_addr + 8, alloc_sz)?;
         Ok(raw_addr + HEAP_HEADER_SIZE)
@@ -807,10 +1102,21 @@ impl MemoryManager {
         nmemb: u64,
         size: u64,
     ) -> EmuResult<u64> {
-        let total = nmemb.saturating_mul(size).max(1);
+        let total_raw = nmemb.checked_mul(size).ok_or(EmuError::OutOfMemory {
+            requested: u64::MAX,
+            available: 0,
+        })?;
+        let total = total_raw.max(1);
         let ptr = self.hle_malloc(uc, total)?;
-        let zeros = vec![0u8; total as usize];
-        self.write(uc, ptr, &zeros)?;
+        let zero_chunk = [0u8; 4096];
+        let mut remaining = total as usize;
+        let mut cur = ptr;
+        while remaining > 0 {
+            let n = remaining.min(zero_chunk.len());
+            self.write(uc, cur, &zero_chunk[..n])?;
+            cur += n as u64;
+            remaining -= n;
+        }
         Ok(ptr)
     }
 

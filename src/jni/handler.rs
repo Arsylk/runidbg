@@ -1957,11 +1957,6 @@ pub fn default_call_static_object_method(
                 .and_then(|v| v.as_object())
                 .and_then(|r| ctx.objects.get_string(r))
                 .unwrap_or("");
-            let def = args
-                .get(1)
-                .and_then(|v| v.as_object())
-                .and_then(|r| ctx.objects.get_string(r))
-                .map(str::to_string);
             let val = match key {
                 "os.name" => Some("Linux".to_string()),
                 "os.arch" => Some("aarch64".to_string()),
@@ -1971,7 +1966,13 @@ pub fn default_call_static_object_method(
                 "file.separator" => Some("/".to_string()),
                 "line.separator" => Some("\n".to_string()),
                 "http.agent" => Some("Dalvik/2.1.0 (Linux; U; Android 14; Pixel 8 Pro Build/AP2A.240805.005)".to_string()),
-                _ => def,
+                // An unknown key is NOT ours to answer: returning `Some(NULL)` here would mask
+                // the property and stop the bridge from forwarding to the host VM, which owns
+                // the full system-property model (including runtime `System.setProperty`
+                // values and the two-argument default). Return `None` so the caller's
+                // `invoke_unhandled` host forward runs. Packers stash a decrypted class prefix
+                // this way and read it back from native, so masking it breaks their unpacking.
+                _ => return None,
             };
             Some(match val {
                 Some(s) => ctx.objects.add_string(s),

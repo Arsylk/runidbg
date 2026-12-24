@@ -214,7 +214,7 @@ impl CrashReport {
         }
 
         let vma_summary: Vec<String> = mem
-            .format_proc_maps()
+            .format_proc_maps_internal()
             .lines()
             .take(32)
             .map(ToString::to_string)

@@ -45,8 +45,14 @@ console.log("RegisteredNatives:", JSON.stringify(emu.jni.registeredNatives()));
 console.log("EnvDiag:", JSON.stringify(emu.diag.report(), null, 2));
 ```
 
-### Patching Missing Environment Reported by `EnvDiag`
-- `missingFiles`: `emu.vfs.writeFile(path, content)` or `emu.vfs.mountOverlay(guestDir, hostDir)`
+### Patching Missing Environment Reported by `EnvDiag` & Unified RW VFS
+- `missingFiles`: `emu.vfs.writeFile(path, content)` / `emu.vfs.mountOverlay(guestDir, hostDir)`
+- **Shared RW Rootfs & Whiteouts** (used standalone or for two-process `dexrs` co-emulation over `/dev/shm` `tmpfs`):
+  - `emu.vfs.mountRoot("/dev/shm/session/rootfs")` — routes guest read/write/stat/mkdir/unlink/rename/readdir through a confined host directory (creating/modifying real files atomically so sibling processes see them immediately and outputs survive emulator crashes).
+  - `emu.vfs.hide("/system/bin/su")` — adds a VFS whiteout (`ENOENT` even if present in `mountRoot` or built-in overlays).
+  - `emu.vfs.unlink(path)` / `emu.vfs.mkdir(path)` / `emu.vfs.exists(path)` / `emu.vfs.listDir(path)`.
+  - `emu.vfs.setPackageName("com.example.app")` — updates canonical `/data/data/<pkg>` → `/data/user/0/<pkg>` path aliasing at runtime.
+  - All `emu.vfs.*` helpers (`setProperty`, `writeFile`/`writeText`/`writeBytes`, `readFile`, `mountRoot`, `hide`, `unlink`, `mkdir`, `exists`, `listDir`, `setPackageName`) are re-entrancy-safe inside hooks and JNI callbacks.
 - `missingProperties`: `emu.vfs.setProperty(key, val)` or `emu.vfs.setDevice(...)`
 - `missingSyscalls`: `emu.hook.syscall(nr, (ctx, nr) => retVal)`
 - `missingJni`: `emu.jni.hook("pkg/Class", { method(a, b) { ... } })`
@@ -229,3 +235,21 @@ Expose an initialized emulator script as a multi-worker local service:
 ```bash
 runidbg-cli serve ./worker.js --listen 127.0.0.1:8080 --workers auto --timeout-ms 30000
 ```
+
+## Call log (`emu.calls`)
+
+Start here with an unknown library: every libc, JNI and raw system call with arguments, result and caller.
+
+```js
+emu.calls.start({
+  libname: ["libfoo.so", "[anon]"],        // calling libraries; [anon] = unpacked code. Omit for all.
+  exclude: { categories: ["str"] },        // wins; also libname, functions
+  output: "calls.log",                     // default: stderr
+});
+const m = emu.load("libfoo.so");           // constructors are logged too
+emu.jniOnLoad(m);
+emu.calls.stop();
+```
+
+Without a script: `runidbg-cli calls libfoo.so [--include a,b] [--exclude a,b] [--config clog.json] [--out file]`.
+Noisy functions (`malloc`, `memcpy`, `strlen`, mutexes, `ExceptionCheck`, ...) are off, and a call site is only counted after 200 lines, unless `functions` names the function.

@@ -371,8 +371,9 @@ fn proc_status_seccomp_task_dir_popen_egl_and_auxv_hle() {
     // 读 /proc/self/status 验证 Seccomp:\t2
     let fp_s = emu.call_address(fn_fopen, &[p_status, p_mode_r]).unwrap();
     assert_ne!(fp_s, 0);
+    // 完整 /proc/self/status 现为完整内核字段集（>512B），Seccomp 行落在 Vm*/Sig*/Cap* 之后，需读取足量字节。
     let n_s = emu
-        .call_address(fn_fread, &[out_buf, 1, 512, fp_s])
+        .call_address(fn_fread, &[out_buf, 1, 4096, fp_s])
         .unwrap() as usize;
     let status_text = String::from_utf8(emu.uc().mem_read_as_vec(out_buf, n_s).unwrap()).unwrap();
     assert!(status_text.contains("Seccomp:\t2\n"), "status={status_text}");
@@ -546,4 +547,150 @@ fn js_mem_u8_u16_vfs_auxv_popen_and_hook_error() {
         emu.call(code2);
     "#;
     JsRunner::run_source_with_args(script, &[]).expect("JS P2 test failed");
+}
+
+/// A minimal AArch64 library exporting `tag`, a function that returns `value`.
+fn tagged_so(soname: Option<&str>, value: u16) -> Vec<u8> {
+    let mut img = vec![0u8; 0x1000];
+    let mut put = |off: usize, bytes: &[u8]| img[off..off + bytes.len()].copy_from_slice(bytes);
+    put(0, b"\x7fELF\x02\x01\x01");
+    put(16, &3u16.to_le_bytes()); // ET_DYN
+    put(18, &183u16.to_le_bytes()); // EM_AARCH64
+    put(20, &1u32.to_le_bytes());
+    put(32, &64u64.to_le_bytes()); // e_phoff
+    for (off, v) in [(52, 64u16), (54, 56), (56, 2)] {
+        put(off, &v.to_le_bytes());
+    }
+    let mut strtab = b"\0tag\0".to_vec();
+    let soname_off = strtab.len() as u64;
+    strtab.extend_from_slice(soname.unwrap_or_default().as_bytes());
+    strtab.push(0);
+    let mut dynamic = vec![
+        (4u64, 0x500u64),            // DT_HASH
+        (5, 0x300),                  // DT_STRTAB
+        (6, 0x400),                  // DT_SYMTAB
+        (10, strtab.len() as u64),   // DT_STRSZ
+        (11, 24),                    // DT_SYMENT
+    ];
+    if soname.is_some() {
+        dynamic.push((14, soname_off)); // DT_SONAME
+    }
+    dynamic.push((0, 0));
+    let dyn_size = dynamic.len() as u64 * 16;
+    for (ph, kind, flags, off, size, align) in
+        [(64, 1u32, 7u32, 0u64, 0x1000u64, 0x1000u64), (120, 2, 6, 0x600, dyn_size, 8)]
+    {
+        put(ph, &kind.to_le_bytes());
+        put(ph + 4, &flags.to_le_bytes());
+        for (i, v) in [off, off, off, size, size, align].into_iter().enumerate() {
+            put(ph + 8 + i * 8, &v.to_le_bytes());
+        }
+    }
+    put(0x200, &(0xD280_0000u32 | (u32::from(value) << 5)).to_le_bytes()); // mov x0, #value
+    put(0x204, &0xD65F_03C0u32.to_le_bytes()); // ret
+    put(0x300, &strtab);
+    put(0x400 + 24, &1u32.to_le_bytes()); // st_name "tag"
+    put(0x400 + 28, &[0x12, 0, 1, 0]); // GLOBAL FUNC, st_shndx 1
+    put(0x400 + 32, &0x200u64.to_le_bytes());
+    put(0x400 + 40, &8u64.to_le_bytes());
+    for (i, v) in [1u32, 2, 1, 0, 0].into_iter().enumerate() {
+        put(0x500 + i * 4, &v.to_le_bytes());
+    }
+    for (i, (tag, v)) in dynamic.into_iter().enumerate() {
+        put(0x600 + i * 16, &tag.to_le_bytes());
+        put(0x608 + i * 16, &v.to_le_bytes());
+    }
+    img
+}
+
+/// `dlopen(name)`, then the value its `tag()` returns; `None` when the handle is NULL.
+fn dlopen_tag(emu: &mut AndroidEmulator, name: &str) -> Option<u64> {
+    let (dlopen, dlsym) = (get_hle(emu, "dlopen"), get_hle(emu, "dlsym"));
+    let buf = emu
+        .uc_mut()
+        .get_data_mut()
+        .mem
+        .alloc_heap(0x200)
+        .expect("scratch");
+    emu.uc_mut().mem_write(buf, format!("{name}\0").as_bytes()).unwrap();
+    emu.uc_mut().mem_write(buf + 0x180, b"tag\0").unwrap();
+    let handle = emu.call_address(dlopen, &[buf, 2]).unwrap();
+    if handle == 0 {
+        return None;
+    }
+    let tag = emu.call_address(dlsym, &[handle, buf + 0x180]).unwrap();
+    Some(emu.call_address(tag, &[]).unwrap())
+}
+
+#[test]
+fn loads_tell_libraries_apart_by_content_not_file_name() {
+    let mut emu = AndroidEmulator::builder().build().expect("build emu");
+    let (one, two) = (tagged_so(Some("libx.so"), 1), tagged_so(Some("libx.so"), 2));
+    let a = emu.load_library_bytes("libx.so", &one, true).unwrap();
+    let again = emu.load_library_bytes("libx.so", &one, true).unwrap();
+    assert_eq!(a.base_addr, again.base_addr, "the same file is loaded once");
+    let b = emu.load_library_bytes("libx.so", &two, true).unwrap();
+    assert_ne!(a.base_addr, b.base_addr, "another file of the same name is another library");
+    assert_eq!(emu.call_symbol(&a, "tag", &[]).unwrap(), 1);
+    assert_eq!(emu.call_symbol(&b, "tag", &[]).unwrap(), 2);
+    let b2 = emu.load_library_bytes("libx.so", &two, true).unwrap();
+    assert_eq!(b.base_addr, b2.base_addr);
+    // A path the host does not have names the library that is loaded already.
+    let resident = emu.load_library("/data/user/0/p/.x/libx.so").unwrap();
+    assert_eq!(resident.base_addr, a.base_addr);
+    assert!(emu.load_library("/data/user/0/p/.x/libnone.so").is_err());
+}
+
+#[test]
+fn dlopen_matches_soname_and_path_as_bionic_does() {
+    // The host keeps the extracted library in a directory guest `dlopen` searches.
+    let dir = std::env::temp_dir().join(format!("runidbg-dlopen-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("libpacked_64.so"), tagged_so(Some("libengine.so"), 7)).unwrap();
+    std::fs::write(dir.join("libapk.so"), tagged_so(Some("libapk.so"), 5)).unwrap();
+    let mut emu = AndroidEmulator::builder().add_search_path(&dir).build().expect("build emu");
+    let packed = emu
+        .load_library_bytes("libpacked_64.so", &tagged_so(Some("libengine.so"), 7), true)
+        .unwrap();
+    assert_eq!(dlopen_tag(&mut emu, "libengine.so"), Some(7));
+    assert_eq!(dlopen_tag(&mut emu, "libpacked_64.so"), Some(7), "unknown place: lenient");
+    // Extracted to a directory the linker does not search: only the DT_SONAME finds it.
+    emu.set_module_guest_path(&packed, "/data/data/p/.jiagu/libpacked_64.so");
+    assert_eq!(dlopen_tag(&mut emu, "libpacked_64.so"), None);
+    assert_eq!(dlopen_tag(&mut emu, "libengine.so"), Some(7));
+    assert_eq!(dlopen_tag(&mut emu, "/data/data/p/.jiagu/libpacked_64.so"), Some(7));
+    // In the app's library directory the file is found and recognised.
+    let app = emu
+        .load_library_bytes("libfile.so", &tagged_so(Some("libother.so"), 8), true)
+        .unwrap();
+    emu.set_module_guest_path(&app, "/data/app/~~A==/p-B==/lib/arm64/libfile.so");
+    assert_eq!(dlopen_tag(&mut emu, "libfile.so"), Some(8));
+    // No DT_SONAME: the file name is all there is.
+    let bare = emu.load_library_bytes("libbare.so", &tagged_so(None, 9), true).unwrap();
+    emu.set_module_guest_path(&bare, "/data/data/p/files/libbare.so");
+    assert_eq!(dlopen_tag(&mut emu, "libbare.so"), Some(9));
+    // Not loaded yet, in the search directory.
+    assert_eq!(dlopen_tag(&mut emu, "libapk.so"), Some(5));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn dlopen_of_a_path_loads_the_file_the_guest_wrote() {
+    let mut emu = AndroidEmulator::builder().build().expect("build emu");
+    emu.load_library_bytes("liby.so", &tagged_so(Some("liby.so"), 1), true).unwrap();
+    let path = "/data/data/p/files/liby.so";
+    emu.uc_mut()
+        .get_data_mut()
+        .vfs
+        .add_overlay_file(path, tagged_so(Some("liby.so"), 2));
+    assert_eq!(dlopen_tag(&mut emu, path), Some(2), "not the loaded library of that name");
+    assert_eq!(dlopen_tag(&mut emu, path), Some(2));
+    assert_eq!(dlopen_tag(&mut emu, "liby.so"), Some(1));
+    // Also under the name of a system library.
+    let path = "/data/data/p/files/libdl.so";
+    emu.uc_mut()
+        .get_data_mut()
+        .vfs
+        .add_overlay_file(path, tagged_so(Some("libmine.so"), 3));
+    assert_eq!(dlopen_tag(&mut emu, path), Some(3));
 }

@@ -33,7 +33,7 @@ const VM_SLOT_COUNT: usize = 8;
 /// `JNINativeInterface` 槽位数（JNI 1.6 标准 233 项，含 slot 232 `GetObjectRefType`）
 const ENV_SLOT_COUNT: usize = 233;
 /// `JNIEnv` 跳板在 `JNI_TRAMPOLINE_BASE` 中的起始槽位偏移（前 16 个槽位留给 `JavaVM`）
-const ENV_TRAMPOLINE_SLOT_OFFSET: usize = 16;
+pub(crate) const ENV_TRAMPOLINE_SLOT_OFFSET: usize = 16;
 
 /// ARM64 `RET` 机器码
 const ARM64_RET_INSN: u32 = 0xD65F_03C0;
@@ -741,11 +741,12 @@ impl JniVm {
         std::mem::replace(&mut self.handler, handler)
     }
 
-    /// 查询通过 `RegisterNatives` 动态注册的本地方法
+    /// 查询通过 `RegisterNatives` 动态注册的本地方法（同名重注册时最新记录生效）
     pub fn find_registered_native(&self, class_name: &str, name: &str) -> Option<&RegisteredNative> {
-        let norm = class_name.replace('.', "/");
+        let norm = ObjectTable::normalize_class_name(class_name);
         self.registered_natives
             .iter()
+            .rev()
             .find(|r| r.class_name == norm && r.name == name)
     }
 
@@ -808,6 +809,60 @@ impl JniVm {
             .to_string()
     }
 
+    /// 抛出一个挂起 JNI 异常（供脚本/宿主持有 VM 向上传播 Java 异常）
+    pub fn throw_new(&mut self, cls: &str, msg: &str) {
+        let norm = cls
+            .trim()
+            .strip_prefix('L')
+            .and_then(|s| s.strip_suffix(';'))
+            .unwrap_or(cls.trim())
+            .replace('.', "/");
+        let cls_name = if norm.is_empty() {
+            "java/lang/RuntimeException"
+        } else {
+            &norm
+        };
+        self.throw_exception_msg(cls_name, msg);
+    }
+
+    /// 查询当前挂起 JNI 异常的类名与消息（不清除）
+    pub fn pending_exception_info(&self) -> Option<(String, String)> {
+        if self.pending_exception.is_null() {
+            return None;
+        }
+        match self.objects.get(self.pending_exception) {
+            Some(JObject::String(s)) => {
+                if let Some((cls, msg)) = s.split_once(": ") {
+                    Some((cls.replace('.', "/"), msg.to_string()))
+                } else {
+                    Some(("java/lang/RuntimeException".to_string(), s.clone()))
+                }
+            }
+            Some(JObject::Custom { class_name, fields }) => {
+                let msg = fields
+                    .get("detailMessage")
+                    .or_else(|| fields.get("message"))
+                    .and_then(|v| match v {
+                        JValue::Object(r) => self.objects.get_string(*r).map(str::to_string),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                Some((class_name.replace('.', "/"), msg))
+            }
+            Some(other) => Some((other.class_name().replace('.', "/"), String::new())),
+            None => Some(("java/lang/Throwable".to_string(), String::new())),
+        }
+    }
+
+    /// 清除当前挂起 JNI 异常
+    pub fn clear_exception(&mut self) {
+        let old = self.pending_exception;
+        self.pending_exception = JObjectRef::NULL;
+        if !old.is_null() {
+            self.objects.delete_global(old);
+        }
+    }
+
     fn throw_exception_msg(&mut self, cls: &str, msg: &str) {
         let exc = self.objects.add_string(format!("{cls}: {msg}"));
         let old = self.pending_exception;
@@ -819,6 +874,25 @@ impl JniVm {
         self.pending_exception = exc;
         self.breadcrumbs.push(format!("[JNI] Throw {cls}: {msg}"));
     }
+}
+
+/// 判断给定 JNI 跳板地址是否对应可能触发 `JniHandler`（JS `hook`/`onUnhandled`）的 `JNIEnv` 槽位。
+/// 非处理器槽位（`NewStringUTF`/`GetByteArrayElements`/`RegisterNatives`/`ExceptionCheck` 等）
+/// 仍在 Unicorn 钩子内高速内联执行。
+#[inline]
+pub fn is_handler_jni_slot(slot_addr: u64) -> bool {
+    if slot_addr < JNI_TRAMPOLINE_BASE || !(slot_addr - JNI_TRAMPOLINE_BASE).is_multiple_of(4) {
+        return false;
+    }
+    let raw_slot = ((slot_addr - JNI_TRAMPOLINE_BASE) / 4) as usize;
+    if raw_slot < ENV_TRAMPOLINE_SLOT_OFFSET {
+        return false;
+    }
+    let env_slot = raw_slot - ENV_TRAMPOLINE_SLOT_OFFSET;
+    matches!(
+        env_slot,
+        28..=30 | 34..=93 | 95..=112 | 114..=143 | 145..=162
+    )
 }
 
 /// 统一读取 JNI 三联槽位（`Call*Method` / `V` / `A` 及 `CallNonvirtual*Method`）的变参列表
@@ -2646,32 +2720,67 @@ where
 
         // 215: RegisterNatives
         215 => {
-            let count = (x3 as i32).max(0) as usize;
-            let mut entries = Vec::with_capacity(count);
-            for i in 0..count {
-                let base = x2 + (i as u64) * 24;
-                let name = read_guest_cstr(uc, read_guest_u64(uc, base), 256);
-                let sig = read_guest_cstr(uc, read_guest_u64(uc, base + 8), 512);
-                let fn_ptr = read_guest_u64(uc, base + 16);
-                entries.push((name, sig, fn_ptr));
+            let raw_count = x3 as i32;
+            if raw_count < 0 || (raw_count > 0 && x2 == 0) {
+                JNI_ERR as i64 as u64
+            } else {
+                let count = (raw_count as usize).min(4096);
+                let mut entries = Vec::with_capacity(count);
+                for i in 0..count {
+                    let base = x2 + (i as u64) * 24;
+                    let name = read_guest_cstr(uc, read_guest_u64(uc, base), 256);
+                    let sig = read_guest_cstr(uc, read_guest_u64(uc, base + 8), 512);
+                    let fn_ptr = read_guest_u64(uc, base + 16);
+                    entries.push((name, sig, fn_ptr));
+                }
+                let (vm, _) = get_state(uc.get_data_mut());
+                let class_name =
+                    ObjectTable::normalize_class_name(&vm.resolve_class_name(JObjectRef(x1)));
+                vm.breadcrumbs.push(format!(
+                    "[JNI] RegisterNatives({class_name}, {count} methods)"
+                ));
+                for (name, sig, fn_ptr) in entries {
+                    tracing::debug!(
+                        target: "runidbg::jni",
+                        class = %class_name,
+                        method = %name,
+                        sig = %sig,
+                        fn_ptr = format_args!("0x{fn_ptr:x}"),
+                        "RegisterNatives"
+                    );
+                    if vm.jni_tracer.enabled {
+                        vm.jni_tracer.record(
+                            "RegisterNatives",
+                            class_name.clone(),
+                            x1,
+                            &name,
+                            &sig,
+                            vec![format!("0x{fn_ptr:x}")],
+                            "JNI_OK".to_string(),
+                            false,
+                        );
+                    }
+                    if let Some(existing) = vm.registered_natives.iter_mut().find(|r| {
+                        r.class_name == class_name && r.name == name && r.sig == sig
+                    }) {
+                        existing.fn_ptr = fn_ptr;
+                    } else {
+                        vm.registered_natives.push(RegisteredNative {
+                            class_name: class_name.clone(),
+                            name,
+                            sig,
+                            fn_ptr,
+                        });
+                    }
+                }
+                JNI_OK as u64
             }
-            let (vm, _) = get_state(uc.get_data_mut());
-            let class_name = vm.resolve_class_name(JObjectRef(x1));
-            for (name, sig, fn_ptr) in entries {
-                vm.registered_natives.push(RegisteredNative {
-                    class_name: class_name.clone(),
-                    name,
-                    sig,
-                    fn_ptr,
-                });
-            }
-            JNI_OK as u64
         }
 
         // 216: UnregisterNatives
         216 => {
             let (vm, _) = get_state(uc.get_data_mut());
-            let cls = vm.resolve_class_name(JObjectRef(x1));
+            let cls = ObjectTable::normalize_class_name(&vm.resolve_class_name(JObjectRef(x1)));
             vm.registered_natives.retain(|r| r.class_name != cls);
             JNI_OK as u64
         }
@@ -2975,18 +3084,61 @@ fn resolve_builtin_build_object_field(
         ("android/os/Build", "DISPLAY") => objects.add_string(&dp.build_display),
         ("android/os/Build", "SERIAL") => objects.add_string(&dp.serial_no),
         ("android/os/Build", "CPU_ABI") => objects.add_string(&dp.abi),
+        ("android/os/Build", "CPU_ABI2") => {
+            let second = dp
+                .abi_list
+                .split(',')
+                .map(str::trim)
+                .nth(1)
+                .unwrap_or("");
+            objects.add_string(second)
+        }
+        ("android/os/Build", "SOC_MODEL") => objects.add_string(&dp.soc_platform),
+        ("android/os/Build", "SOC_MANUFACTURER") => {
+            let mfr = if dp.soc_platform == "zuma" {
+                "Google"
+            } else {
+                "Qualcomm"
+            };
+            objects.add_string(mfr)
+        }
         ("android/os/Build", "TYPE") => objects.add_string("user"),
         ("android/os/Build", "TAGS") => objects.add_string("release-keys"),
-        ("android/os/Build", "SUPPORTED_ABIS") | ("android/os/Build", "SUPPORTED_64_BIT_ABIS") => {
+        ("android/os/Build", "SUPPORTED_ABIS") => {
             let refs: Vec<JObjectRef> = dp
                 .abi_list
                 .split(',')
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(|s| objects.add_string(s.trim()))
+                .map(|s| objects.add_string(s))
+                .collect();
+            objects.add_local(JObject::ObjectArray(refs))
+        }
+        ("android/os/Build", "SUPPORTED_64_BIT_ABIS") => {
+            let mut refs: Vec<JObjectRef> = dp
+                .abi_list
+                .split(',')
+                .map(str::trim)
+                .filter(|s| s.contains("64"))
+                .map(|s| objects.add_string(s))
+                .collect();
+            if refs.is_empty() && !dp.abi.is_empty() {
+                refs.push(objects.add_string(&dp.abi));
+            }
+            objects.add_local(JObject::ObjectArray(refs))
+        }
+        ("android/os/Build", "SUPPORTED_32_BIT_ABIS") => {
+            let refs: Vec<JObjectRef> = dp
+                .abi_list
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains("64"))
+                .map(|s| objects.add_string(s))
                 .collect();
             objects.add_local(JObject::ObjectArray(refs))
         }
         ("android/os/Build$VERSION", "RELEASE") => objects.add_string(&dp.android_release),
+        ("android/os/Build$VERSION", "SDK") => objects.add_string(&dp.sdk_int.to_string()),
         ("android/os/Build$VERSION", "INCREMENTAL") => objects.add_string(&dp.incremental),
         ("android/os/Build$VERSION", "SECURITY_PATCH") => objects.add_string(&dp.security_patch),
         ("android/os/Build$VERSION", "CODENAME") => objects.add_string("REL"),

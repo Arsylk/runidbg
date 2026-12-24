@@ -1686,3 +1686,24 @@ fn js_new_object_fields_and_char_array_jni_semantics() {
         .expect("newObject fields and [C char[] JNI semantics test failed");
 }
 
+
+#[test]
+fn js_thread_mode_api() {
+    let script = r#"
+        const emu = Emu.create({ packageName: "com.test.threads", threads: "join",
+                                 threadBudget: { maxInstructions: 12345, timeoutMs: 250 } });
+        if (emu.threads.mode() !== "join") throw new Error("mode " + emu.threads.mode());
+        const info = emu.threads.info();
+        if (info.budget.maxInstructions !== 12345 || info.budget.timeoutMs !== 250) {
+            throw new Error("budget " + JSON.stringify(info.budget));
+        }
+        if (info.pending !== 0 || emu.threads.list().length !== 0) throw new Error("not empty");
+        emu.threads.setMode("safepoint");
+        if (emu.threads.mode() !== "safepoint") throw new Error("setMode failed");
+        if (emu.threads.runPending() !== 0) throw new Error("nothing should run");
+        let threw = false;
+        try { emu.threads.setMode("bogus"); } catch (_) { threw = true; }
+        if (!threw) throw new Error("invalid mode accepted");
+    "#;
+    JsRunner::run_source_with_args(script, &[]).expect("thread mode api");
+}

@@ -659,6 +659,11 @@ impl ObjectTable {
         self.add_local(JObject::CharArray(chars.into()))
     }
 
+    /// 便捷创建 `jshortArray` (`[S`) LocalRef
+    pub fn add_short_array(&mut self, shorts: impl Into<Vec<i16>>) -> JObjectRef {
+        self.add_local(JObject::ShortArray(shorts.into()))
+    }
+
     /// 便捷创建 `jintArray` (`[I`) LocalRef
     pub fn add_int_array(&mut self, ints: impl Into<Vec<i32>>) -> JObjectRef {
         self.add_local(JObject::IntArray(ints.into()))
@@ -667,6 +672,16 @@ impl ObjectTable {
     /// 便捷创建 `jlongArray` (`[J`) LocalRef
     pub fn add_long_array(&mut self, longs: impl Into<Vec<i64>>) -> JObjectRef {
         self.add_local(JObject::LongArray(longs.into()))
+    }
+
+    /// 便捷创建 `jfloatArray` (`[F`) LocalRef
+    pub fn add_float_array(&mut self, floats: impl Into<Vec<f32>>) -> JObjectRef {
+        self.add_local(JObject::FloatArray(floats.into()))
+    }
+
+    /// 便捷创建 `jdoubleArray` (`[D`) LocalRef
+    pub fn add_double_array(&mut self, doubles: impl Into<Vec<f64>>) -> JObjectRef {
+        self.add_local(JObject::DoubleArray(doubles.into()))
     }
 
     /// 便捷创建带元素类型信息的 `jobjectArray`（如 `elem_class = "[C"` -> `"[[C"`，`java/lang/String` -> `"[Ljava/lang/String;"`）
@@ -710,9 +725,24 @@ impl ObjectTable {
         }
     }
 
+    /// 规范化 JNI 类名：将 `Lcom/foo/Bar;` 与 `com.foo.Bar` 统一归一化为斜杠格式 `com/foo/Bar`
+    /// （数组描述符如 `[B` / `[Ljava/lang/String;` 保留原样）
+    pub fn normalize_class_name(name: &str) -> String {
+        let trimmed = name.trim();
+        if !trimmed.starts_with('[')
+            && trimmed.len() >= 3
+            && trimmed.starts_with('L')
+            && trimmed.ends_with(';')
+        {
+            trimmed[1..trimmed.len() - 1].replace('.', "/")
+        } else {
+            trimmed.replace('.', "/")
+        }
+    }
+
     /// 查找或缓存 `jclass` 句柄（类名统一归一化为斜杠格式，如 `com/test/Native`）
     pub fn find_or_create_class(&mut self, name: &str) -> JObjectRef {
-        let normalized = name.replace('.', "/");
+        let normalized = Self::normalize_class_name(name);
         if let Some(&existing) = self.class_cache.get(&normalized) {
             return existing;
         }
@@ -833,9 +863,30 @@ impl ObjectTable {
         }
     }
 
+    pub fn get_shorts(&self, r: JObjectRef) -> Option<&[i16]> {
+        match self.get(r)? {
+            JObject::ShortArray(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
     pub fn get_longs(&self, r: JObjectRef) -> Option<&[i64]> {
         match self.get(r)? {
             JObject::LongArray(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn get_floats(&self, r: JObjectRef) -> Option<&[f32]> {
+        match self.get(r)? {
+            JObject::FloatArray(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    pub fn get_doubles(&self, r: JObjectRef) -> Option<&[f64]> {
+        match self.get(r)? {
+            JObject::DoubleArray(v) => Some(v.as_slice()),
             _ => None,
         }
     }

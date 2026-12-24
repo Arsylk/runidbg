@@ -49,9 +49,35 @@
 
 ---
 
+### 调用日志：直接看一个库在做什么
+
+```sh
+runidbg-cli calls libfoo.so                                   # 运行构造函数与 JNI_OnLoad，实时打印
+runidbg-cli calls libfoo.so --include 'libfoo.so,[anon]'      # 只看这些库发出的调用
+runidbg-cli calls libfoo.so --exclude libbar.so --out calls.log
+runidbg-cli calls libfoo.so --config clog.json                # 直接使用 libclog 的配置文件
+```
+
+每个 libc / JNI / 裸 `svc` 调用一行，含参数、返回值、`errno` 与调用位置（`库名!0x偏移`）。脚本中使用 `emu.calls.start({ libname, functions, categories, exclude, dump_bytes, output })`（在 `emu.load` 之前）与 `emu.calls.stop()`。`[anon]` 表示不属于任何库的代码（如解包出的第二阶段）。默认已过滤高频噪声；显式列出函数名即可恢复显示。
+
 ## Quick Start
 
-直接下载 [GitHub Releases](https://github.com/tiwe0/runidbg/releases/latest) 预编译二进制（`macOS arm64` / `Linux x86_64 & arm64` / `Windows x86_64`），或从源码构建 `cargo build --release --bin runidbg-cli`：
+直接下载 [GitHub Releases](https://github.com/tiwe0/runidbg/releases/latest) 预编译二进制（`macOS arm64` / `Linux x86_64 & arm64` / `Windows x86_64`），或从源码构建：
+
+```bash
+# 默认构建
+cargo build --release --bin runidbg-cli
+
+# Linux 兜底：若链接报错
+#   error: could not find native static library `unicorn`, perhaps an -L flag is missing?
+# 说明 pkg-config 找到的系统 libunicorn 缺少可用静态库。强制从源码（cmake）编译内置
+# Unicorn 并链接 libatomic：
+PKG_CONFIG_LIBDIR=/nonexistent-force-cmake \
+RUSTFLAGS="-C link-arg=-latomic" \
+cargo build --release --bin runidbg-cli
+```
+
+下面的示例展示脚本 API：
 
 ```javascript
 // sign.js — 6 行跑通 Android ARM64 .so 仿真并导出零泄漏 RPC

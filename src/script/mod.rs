@@ -35,6 +35,7 @@ pub(super) struct EmuEntry {
     pub(super) native_hooks: Rc<RefCell<JsNativeHookTable>>,
     pub(super) modules: Rc<RefCell<Vec<Option<LoadedModule>>>>,
     pub(super) snapshots: Vec<EmuSnapshot>,
+    pub(super) call_depth: usize,
 }
 
 #[derive(Default)]

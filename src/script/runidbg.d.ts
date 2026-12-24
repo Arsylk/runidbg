@@ -72,6 +72,10 @@ interface EmuOptions {
   packageName?: string;
   searchPaths?: string[];
   hleAccel?: boolean;
+  /** Guest pthread model: "safepoint" (default; never-joined threads run after top-level calls) or "join". */
+  threads?: "safepoint" | "join";
+  /** Per-thread budget for safe-point thread runs. */
+  threadBudget?: ThreadBudget;
   heapSize?: number;
   device?: DevicePresetName | DeviceProfileConfig;
   realClock?: boolean;
@@ -309,6 +313,11 @@ interface HookNamespace {
 interface LoadOptions {
   /** 是否在加载后立即执行 DT_INIT / .init_array 构造器（默认 true；设为 false 可先挂 Hook 再手动调用 mod.runInit()） */
   runInit?: boolean;
+  /**
+   * 该库在设备上的路径（即传给 `System.load(path)` 的路径）。
+   * 决定 Guest `dlopen("libfoo.so")` 能否按文件名找到它：若其 `DT_SONAME` 不同且所在目录不在链接器搜索路径内，则与真机一致返回 NULL。
+   */
+  guestPath?: string;
 }
 
 interface ModuleHandle {
@@ -421,10 +430,24 @@ interface JniNamespace {
   newByteArray(bytes: Uint8Array | number[]): number;
   /** 创建 `[C` (`jcharArray`, UTF-16) 对象 */
   newCharArray(input: string | Uint16Array | number[]): number;
+  /** 创建 `[S` (`jshortArray`) 对象 */
+  newShortArray(input: Int16Array | number[]): number;
   /** 创建 `[I` (`jintArray`) 对象 */
   newIntArray(input: Int32Array | number[]): number;
   /** 创建 `[J` (`jlongArray`) 对象 */
   newLongArray(input: BigInt64Array | Array<number | bigint>): number;
+  /** 创建 `[F` (`jfloatArray`) 对象 */
+  newFloatArray(input: Float32Array | number[]): number;
+  /** 创建 `[D` (`jdoubleArray`) 对象 */
+  newDoubleArray(input: Float64Array | number[]): number;
+  getShorts(ref: number | bigint): Int16Array | null;
+  getFloats(ref: number | bigint): Float32Array | null;
+  getDoubles(ref: number | bigint): Float64Array | null;
+  newDirectByteBuffer(addr: number | bigint, capacity: number): number;
+  getDirectBuffer(ref: number | bigint): { addr: number; capacity: number } | null;
+  throwNew(className: string, message?: string): void;
+  getException(): { className: string; message: string } | null;
+  clearException(): void;
   /**
    * 创建自定义 Java 对象实例并可选预置实例字段（`fields` 支持 JNI 对象句柄、`string`、
    * `Uint8Array`/`Uint16Array`/`Int32Array`/`BigInt64Array`、`number`、`boolean`、`bigint`；
@@ -539,6 +562,10 @@ interface MemNamespace {
   patchAsm(addr: number | bigint | string, source: string): number;
   /** Inline Hook 跳转辅助：在 `fromAddr` 写入 4B 短跳 `B`（±128MB 内）或 16B 绝对跳板 `LDR X16, #8; BR X16; .quad target` */
   inlineJump(fromAddr: number | bigint | string, targetAddr: number | bigint | string): number;
+  /** 修改已映射内存页权限（同步更新 `/proc/self/maps` 并刷新后端 TLB / JIT 翻译块缓存）；`perms` 支持 `"rwx"`/`"rx"`/`"rw"`/`"---"` 或 Linux `PROT_*` 掩码 */
+  protect(addr: number | bigint | string, size: number | bigint, perms: string | number | bigint): void;
+  /** 显式刷新 `[addr, addr + size)` 区间的 JIT 指令翻译块缓存（自修改代码 / 热补丁后立即生效） */
+  flushCache(addr: number | bigint | string, size: number | bigint): void;
 }
 
 interface VirtualNicConfig {
@@ -601,6 +628,13 @@ interface VfsNamespace {
   writeFile(guestPath: string, data: string | Uint8Array): void;
   readFile(guestPath: string): Uint8Array | null;
   mountOverlay(guestDir: string, hostDir: string): void;
+  mountRoot(hostDir: string): void;
+  unlink(guestPath: string): boolean;
+  hide(guestPath: string): void;
+  mkdir(guestPath: string): boolean;
+  exists(guestPath: string): boolean;
+  listDir(guestPath: string): string[] | null;
+  setPackageName(pkg: string): void;
   /** 设置虚拟时间（Unix 秒，或 `{ sec, nsec }` 精确结构），同时关闭 `useRealClock` */
   setTime(unixSecs: number | { sec: number | bigint | string; nsec?: number | bigint | string }): void;
   /** 精确设置虚拟时间戳（Unix 纳秒，`bigint` / 十进制字符串 / 安全整数，零精度损失） */
@@ -650,6 +684,48 @@ interface TraceNamespace {
   /** 查询当前是否处于录制开启状态（无锁，支持回调内重入调用） */
   isActive(): boolean;
   stop(): TraceStats;
+}
+
+/** Which calls to log. Names are exact; library names may hold `*`. */
+interface CallLogFilter {
+  /** Calling libraries, by file name or path. `[anon]` is code outside every library (unpacked or generated). */
+  libname?: string[];
+  /** libc, system call (`openat`) or JNI (`FindClass`) names. An alias counts as its base function: `read` covers `__read_chk`. */
+  functions?: string[];
+  categories?: Array<
+    | "file" | "stdio" | "mem" | "proc" | "signal" | "dynamic" | "env" | "net" | "time" | "thread" | "str" | "sys" | "misc"
+    | "syscall"
+    | "methods" | "fields" | "lookups" | "strings" | "arrays" | "refs" | "exceptions" | "natives" | "jni"
+  >;
+}
+
+/** The keys are the ones of libclog's `clog.json`, which can be passed as it is. */
+interface CallLogOptions extends CallLogFilter {
+  /** Wins over the lists above. */
+  exclude?: CallLogFilter;
+  /** Bytes shown of a buffer (default 64, at most 4096; 0 shows its address only). */
+  dump_bytes?: number;
+  /** File to write instead of standard error. */
+  output?: string;
+  /** Default: only on a terminal, and not with `NO_COLOR`. */
+  color?: boolean;
+  /** Text before each line. */
+  prefix?: string;
+}
+
+/** Log of every libc, JNI and raw system call the guest makes, with arguments, result and caller. */
+interface CallLogNamespace {
+  /**
+   * Starts the log, on any backend. Call it before `emu.load` to see the constructors too.
+   *
+   * Without options it logs the calls of the loaded libraries and of unpacked code, but not those of
+   * the C++ runtime, nor functions called so often that they hide the rest (`malloc`, `memcpy`,
+   * `strlen`, `pthread_mutex_lock`, `ExceptionCheck`, ...). Naming a library, function or category
+   * brings it back.
+   */
+  start(options?: CallLogOptions): void;
+  /** Stops the log and gives the number of lines written. */
+  stop(): number;
 }
 
 interface DiagReport {
@@ -877,9 +953,16 @@ interface EmuHandle {
   loadApk(path: string): ApkHandle;
   jniOnLoad(mod: ModuleHandle): number | null;
   call(addr: number | bigint, ...args: Array<number | bigint>): number;
+  callAapcs(
+    addr: number | bigint | string,
+    intArgs?: Array<number | bigint | string>,
+    fpArgs?: Array<number | bigint | string>,
+    stackArgs?: Array<number | bigint | string>
+  ): { x0: string; d0: string };
   stop(): void;
   lastCrash(): CrashReport | null;
   setLimits(limits?: { timeoutMs?: number; maxInstructions?: number }): void;
+  readonly threads: ThreadsNamespace;
   readonly diag: DiagNamespace;
   readonly regs: RegsNamespace;
   readonly hook: HookNamespace;
@@ -888,6 +971,7 @@ interface EmuHandle {
   readonly vfs: VfsNamespace;
   readonly net: NetNamespace;
   readonly trace: TraceNamespace;
+  readonly calls: CallLogNamespace;
   snapshot(): number;
   restore(snapshotId: number): void;
   /** 将当前完整状态保存为 `.rtape` 磁盘磁带（首个全量稀疏基线检查点） */
@@ -1575,4 +1659,36 @@ declare namespace Emu {
   function inspectTape(path: string): TapeSummary;
   /** 打开含二期时间旅行事件日志的 `.rtape` 磁带，进行指令级 seek / 单步回退 / 反向内存观察点追踪 */
   function openTimeTravel(path: string): TimeTravelHandle;
+}
+
+interface ThreadBudget {
+  maxInstructions?: number;
+  timeoutMs?: number;
+  maxSegments?: number;
+  maxThreadsPerSafePoint?: number;
+  maxTotalRuns?: number;
+}
+
+interface ThreadRunReport {
+  tid: number;
+  startRoutine: string;
+  arg: string;
+  detached: boolean;
+  safePoint: number;
+  outcome: "returned" | "exited" | "budget_exhausted" | "stopped" | "crashed";
+  retval?: string;
+  pc?: string;
+  detail?: string;
+  wallUs: number;
+}
+
+interface ThreadsNamespace {
+  mode(): "safepoint" | "join";
+  setMode(mode: "safepoint" | "join"): void;
+  info(): { mode: string; pending: number; budget: Required<ThreadBudget>; runs: ThreadRunReport[] };
+  list(): ThreadRunReport[];
+  pendingCount(): number;
+  setBudget(budget: ThreadBudget): void;
+  /** Runs pending threads now (top level only); returns the number of threads run. */
+  runPending(): number;
 }

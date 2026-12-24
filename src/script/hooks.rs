@@ -11,6 +11,7 @@ use unicorn_engine::{RegisterARM64, UcHookId, Unicorn};
 
 use crate::backend::{BackendWithData, CpuBackend};
 use crate::emulator::EmuState;
+use crate::loader::trampoline::{dispatch_trampoline_slot_after_attach, TrampolineTable};
 use crate::script::jni_bridge::current_js_ctx;
 
 thread_local! {
@@ -631,6 +632,9 @@ impl JsNativeHookTable {
                 }
             })
             .map_err(|e| anyhow::anyhow!("add_replace_hook 失败: {e:?}"))?;
+        if TrampolineTable::is_trampoline_slot_addr(addr) {
+            uc.get_data_mut().trampolines.suppress_slot(addr);
+        }
         flush_tb_page(uc, addr, addr);
 
         let id = self.alloc_id();
@@ -768,11 +772,37 @@ impl JsNativeHookTable {
                             }
                         }) {
                             state_ref.borrow_mut().lr_hooks.insert(lr, lr_uc_id);
+                            flush_tb_page(uc, lr, lr);
+                        }
+                    }
+                }
+
+                // 若挂在 HLE 跳板槽位上，前置跳板 Hook 已将内置 HLE 延后至所有 `onEnter` 之后；
+                // 待本轮最后一个 `onEnter` 结束且未被 `replace`/停机/`pc` 重定向截断时补执行内置 HLE。
+                if TrampolineTable::is_trampoline_slot_addr(pc) {
+                    let should_run_hle = {
+                        let st = uc.get_data_mut();
+                        let ready = st.trampolines.advance_deferred_attach(pc);
+                        ready
+                            && !st.trampolines.is_slot_suppressed(pc)
+                            && !st.tt_stopped_at_pc
+                            && !st.manual_stop
+                    };
+                    if should_run_hle && uc.reg_read(RegisterARM64::PC).unwrap_or(0) == pc {
+                        if crate::calllog::dispatch_hle(uc, pc, |uc| {
+                            dispatch_trampoline_slot_after_attach(uc, pc, &mut |s: &mut EmuState| {
+                                (&mut s.trampolines, &mut s.mem, &mut s.vfs)
+                            })
+                        }) {
+                            crate::emulator::flush_trampoline_hle_trace_events(uc);
                         }
                     }
                 }
             })
             .map_err(|e| anyhow::anyhow!("add_attach_hook 失败: {e:?}"))?;
+        if TrampolineTable::is_trampoline_slot_addr(addr) {
+            uc.get_data_mut().trampolines.register_deferred_attach(addr);
+        }
         flush_tb_page(uc, addr, addr);
 
         let id = self.alloc_id();
@@ -893,6 +923,9 @@ impl JsNativeHookTable {
         }
         if let Some(rec) = self.replace_hooks.remove(&hook_id) {
             let _ = uc.remove_hook(rec.uc_id);
+            if TrampolineTable::is_trampoline_slot_addr(rec.addr) {
+                uc.get_data_mut().trampolines.unsuppress_slot(rec.addr);
+            }
             let _ = uc.mem_write(rec.addr, &rec.orig_insn);
             flush_tb_page(uc, rec.addr, rec.addr);
             *rec.callback.borrow_mut() = None;
@@ -900,6 +933,11 @@ impl JsNativeHookTable {
         }
         if let Some(rec) = self.attach_hooks.remove(&hook_id) {
             let _ = uc.remove_hook(rec.entry_uc_id);
+            if TrampolineTable::is_trampoline_slot_addr(rec.addr) {
+                uc.get_data_mut()
+                    .trampolines
+                    .unregister_deferred_attach(rec.addr);
+            }
             flush_tb_page(uc, rec.addr, rec.addr);
             let mut st = rec.state.borrow_mut();
             for (lr, lr_hid) in st.lr_hooks.drain() {
@@ -933,11 +971,19 @@ impl JsNativeHookTable {
         }
         for (_, rec) in self.replace_hooks.drain() {
             let _ = uc.remove_hook(rec.uc_id);
+            if TrampolineTable::is_trampoline_slot_addr(rec.addr) {
+                uc.get_data_mut().trampolines.unsuppress_slot(rec.addr);
+            }
             let _ = uc.mem_write(rec.addr, &rec.orig_insn);
             *rec.callback.borrow_mut() = None;
         }
         for (_, rec) in self.attach_hooks.drain() {
             let _ = uc.remove_hook(rec.entry_uc_id);
+            if TrampolineTable::is_trampoline_slot_addr(rec.addr) {
+                uc.get_data_mut()
+                    .trampolines
+                    .unregister_deferred_attach(rec.addr);
+            }
             let mut st = rec.state.borrow_mut();
             for (_, lr_hid) in st.lr_hooks.drain() {
                 let _ = uc.remove_hook(lr_hid);

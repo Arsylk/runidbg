@@ -11,7 +11,7 @@ use rquickjs::{
 use unicorn_engine::Unicorn;
 
 use crate::backend::{BackendKind, BackendWithData, CpuBackend};
-use crate::emulator::{EmuState, DEFAULT_HEAP_BASE};
+use crate::emulator::{CallStep, EmuState, DEFAULT_HEAP_BASE};
 use crate::jni::{JObject, JObjectRef, JValue};
 use crate::loader::LoadedModule;
 use crate::memory::read_guest_cstr;
@@ -25,7 +25,9 @@ use super::hooks::{
     with_active_uc, JsNativeHookTable, SYSCALL_WILDCARD,
 };
 use super::jni_bridge::{
-    current_js_ctx, with_active_objects, JsCtxGuard, JsHookTable, JsJniHandler, CURRENT_JS_CTX,
+    convert_deferred_js_result, current_js_ctx, execute_deferred_js_call, with_active_objects,
+    with_defer_js_capture, DeferredJniReturn, DeferredJsTarget, JsCtxGuard, JsHookTable,
+    JsJniHandler, CURRENT_JS_CTX,
 };
 use super::{EmuEntry, SharedHost, SharedLogSink};
 
@@ -88,6 +90,324 @@ fn with_unicorn_only<R>(
 
 fn throw_err(ctx: &Ctx<'_>, msg: impl std::fmt::Display) -> JsError {
     Exception::throw_message(ctx, &msg.to_string())
+}
+
+const MAX_REENTRANT_CALL_DEPTH: usize = 16;
+
+fn parse_u64_str(s: &str) -> Result<u64, String> {
+    let t = s.trim();
+    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).map_err(|e| format!("无效 u64 十六进制 `{s}`: {e}"))
+    } else if let Some(neg) = t.strip_prefix('-') {
+        neg.parse::<i64>()
+            .map(|v| (-v) as u64)
+            .or_else(|_| t.parse::<i64>().map(|v| v as u64))
+            .map_err(|e| format!("无效有符号整数 `{s}`: {e}"))
+    } else {
+        t.parse::<u64>()
+            .map_err(|e| format!("无效 u64 十进制 `{s}`: {e}"))
+    }
+}
+
+/// 统一可重入 ARM64 调用引擎（供 `emuCallAddr`/`emuCallAapcs`/`modCallSymbol`/`emuJniOnLoad`/`modRunInit`/`emuLoad` 共用）：
+/// - 当 `call_depth > 0`（从 JNI 回调内重入调用）时，先捕获外层完整 `CpuSnapshot` 与栈指针并在低位分配独立 16 字节对齐栈帧；
+/// - 每次遇到延迟 JNI 处理器跳板时先释放 `ScriptHost` 借用再执行 JS 回调（从而允许 JS 自由重入 `emu.call` / `emu.load` / `emu.mem` / `emu.vfs`）；
+/// - 无论正常返回还是异常/崩溃退出，均确保恢复外层 `CpuSnapshot` 并递减 `call_depth`。
+fn run_emu_call_reentrant<'js>(
+    ctx: &Ctx<'js>,
+    host: &SharedHost,
+    emu_id: usize,
+    pc: u64,
+    int_args: &[u64],
+    fp_args: &[u64],
+    stack_args: &[u64],
+) -> rquickjs::Result<(u64, u64)> {
+    let saved_frame = {
+        let mut h = host.try_borrow_mut().map_err(|_| {
+            throw_err(
+                ctx,
+                "当前处于原生 Hook 回调上下文（Unicorn 正在执行指令），不支持直接重入 `emu.call`",
+            )
+        })?;
+        let entry = h
+            .emus
+            .get_mut(emu_id)
+            .ok_or_else(|| throw_err(ctx, "无效的 emuId"))?;
+        if entry.call_depth >= MAX_REENTRANT_CALL_DEPTH {
+            return Err(throw_err(
+                ctx,
+                format!("可重入原生调用嵌套超过上限 {MAX_REENTRANT_CALL_DEPTH}"),
+            ));
+        }
+        let saved = if entry.call_depth > 0 {
+            Some(
+                entry
+                    .emu
+                    .capture_reentrant_frame()
+                    .map_err(|e| throw_err(ctx, e))?,
+            )
+        } else {
+            None
+        };
+        if let Err(e) = entry
+            .emu
+            .prepare_call_address_aapcs(pc, int_args, fp_args, stack_args)
+        {
+            if let Some((snap, cpu, timeout, max_insns)) = saved {
+                let _ = entry
+                    .emu
+                    .restore_reentrant_frame(snap, cpu, timeout, max_insns);
+            }
+            return Err(throw_err(ctx, e));
+        }
+        entry.call_depth += 1;
+        saved
+    };
+
+    let call_res: rquickjs::Result<(u64, u64)> =
+        match drive_emu_call_loop(ctx, host, emu_id, pc, false) {
+            Ok(v) => Ok(v),
+            Err(CallLoopError::Emu(e)) => Err(throw_err(ctx, e)),
+            Err(CallLoopError::Js(e)) => Err(e),
+        };
+
+    if let Ok(mut h) = host.try_borrow_mut() {
+        if let Some(entry) = h.emus.get_mut(emu_id) {
+            entry.call_depth = entry.call_depth.saturating_sub(1);
+            if let Some((snap, cpu, timeout, max_insns)) = saved_frame {
+                let _ = entry
+                    .emu
+                    .restore_reentrant_frame(snap, cpu, timeout, max_insns);
+            }
+        }
+    }
+
+    if call_res.is_ok() {
+        // Safe point (only effective for the outermost call, `call_depth == 0`).
+        run_safe_point_threads_js(ctx, host, emu_id);
+    }
+
+    call_res
+}
+
+/// Error of the shared native call driver loop: a guest/emulator error (not yet thrown into
+/// JS, so safe-point thread runs can classify it) or an already-thrown JS exception.
+enum CallLoopError {
+    Emu(crate::error::EmuError),
+    Js(JsError),
+}
+
+/// Drives a prepared native call (or a safe-point thread run when `thread_run`) until it
+/// returns, dispatching deferred JNI slots to JS with the host borrow released.
+fn drive_emu_call_loop<'js>(
+    ctx: &Ctx<'js>,
+    host: &SharedHost,
+    emu_id: usize,
+    pc: u64,
+    thread_run: bool,
+) -> Result<(u64, u64), CallLoopError> {
+    let mut start_pc = pc;
+    loop {
+        let step = {
+            let mut h = host
+                .try_borrow_mut()
+                .map_err(|_| CallLoopError::Js(throw_err(ctx, "ScriptHost 借用冲突")))?;
+            let entry = h
+                .emus
+                .get_mut(emu_id)
+                .ok_or_else(|| CallLoopError::Js(throw_err(ctx, "无效的 emuId")))?;
+            entry.emu.step_call_until_stop(start_pc)
+        };
+
+        match step {
+            Ok(CallStep::Returned(x0)) => {
+                let mut h = host
+                    .try_borrow_mut()
+                    .map_err(|_| CallLoopError::Js(throw_err(ctx, "ScriptHost 借用冲突")))?;
+                let entry = h
+                    .emus
+                    .get_mut(emu_id)
+                    .ok_or_else(|| CallLoopError::Js(throw_err(ctx, "无效的 emuId")))?;
+                if let Some(uc) = entry.emu.try_uc_mut() {
+                    let nh = Rc::clone(&entry.native_hooks);
+                    JsNativeHookTable::flush_ret_magic_leaves(&nh, emu_id, uc);
+                }
+                let final_x0 = entry
+                    .emu
+                    .cpu()
+                    .reg_read(unicorn_engine::RegisterARM64::X0)
+                    .unwrap_or(x0);
+                let final_d0 = entry
+                    .emu
+                    .cpu()
+                    .reg_read(unicorn_engine::RegisterARM64::D0)
+                    .unwrap_or(0);
+                break Ok((final_x0, final_d0));
+            }
+            Ok(CallStep::PendingJniSlot(slot_addr)) => {
+                if thread_run {
+                    let charged = {
+                        let mut h = host.try_borrow_mut().map_err(|_| {
+                            CallLoopError::Js(throw_err(ctx, "ScriptHost 借用冲突"))
+                        })?;
+                        let entry = h.emus.get_mut(emu_id).ok_or_else(|| {
+                            CallLoopError::Js(throw_err(ctx, "无效的 emuId"))
+                        })?;
+                        entry.emu.charge_thread_segment()
+                    };
+                    if let Err(e) = charged {
+                        break Err(CallLoopError::Emu(e));
+                    }
+                }
+                let (captured, resume_lr, logged) = {
+                    let mut h = host
+                        .try_borrow_mut()
+                        .map_err(|_| CallLoopError::Js(throw_err(ctx, "ScriptHost 借用冲突")))?;
+                    let entry = h
+                        .emus
+                        .get_mut(emu_id)
+                        .ok_or_else(|| CallLoopError::Js(throw_err(ctx, "无效的 emuId")))?;
+                    let mut logged = crate::calllog::begin_jni(entry.emu.cpu_mut(), slot_addr);
+                    let (_, cap) = with_defer_js_capture(|| {
+                        crate::jni::env::dispatch_jni_slot_with_clock(
+                            entry.emu.cpu_mut(),
+                            slot_addr,
+                            &mut |s| (&mut s.jni, &mut s.mem, &mut s.vfs),
+                        )
+                    });
+                    let lr = entry
+                        .emu
+                        .cpu()
+                        .reg_read(unicorn_engine::RegisterARM64::LR)
+                        .unwrap_or(crate::cpu::RET_MAGIC_ADDR);
+                    // With a script handler, the call ends once that gave the result.
+                    if cap.is_none() {
+                        crate::calllog::finish_jni(entry.emu.cpu_mut(), logged.take());
+                    }
+                    (cap, lr, logged)
+                };
+
+                if let Some(call) = captured {
+                    let (cls_name, sig) = match &call.target {
+                        DeferredJsTarget::Hook { norm_cls, sig, .. } => {
+                            (norm_cls.as_str(), sig.as_str())
+                        }
+                        DeferredJsTarget::Unhandled { norm_cls, sig, .. } => {
+                            (norm_cls.as_str(), sig.as_str())
+                        }
+                    };
+                    let ret_kind = DeferredJniReturn::from_slot(slot_addr, cls_name, sig);
+                    // Host borrow is completely released here: JS may freely call `emu.call` / `emu.load` / `emu.jniOnLoad`.
+                    let js_ret = execute_deferred_js_call(ctx, &call);
+
+                    let manual_stop = {
+                        let mut h = host
+                            .try_borrow_mut()
+                            .map_err(|_| CallLoopError::Js(throw_err(ctx, "ScriptHost 借用冲突")))?;
+                        let entry = h
+                            .emus
+                            .get_mut(emu_id)
+                            .ok_or_else(|| CallLoopError::Js(throw_err(ctx, "无效的 emuId")))?;
+                        let (x0, fp_opt) = convert_deferred_js_result(
+                            js_ret,
+                            &ret_kind,
+                            &mut entry.emu.jni_mut().objects,
+                            call.pre_next_handle,
+                        );
+                        let cpu = entry.emu.cpu_mut();
+                        let _ = cpu.reg_write(unicorn_engine::RegisterARM64::X0, x0);
+                        if let Some((is_double, bits)) = fp_opt {
+                            if is_double {
+                                let _ = cpu.reg_write(unicorn_engine::RegisterARM64::D0, bits);
+                            } else {
+                                let _ = cpu.reg_write(unicorn_engine::RegisterARM64::S0, bits);
+                            }
+                        }
+                        crate::calllog::finish_jni(cpu, logged);
+                        cpu.get_data().manual_stop
+                    };
+                    if manual_stop {
+                        let mut h = host
+                            .try_borrow_mut()
+                            .map_err(|_| CallLoopError::Js(throw_err(ctx, "ScriptHost 借用冲突")))?;
+                        let entry = h
+                            .emus
+                            .get_mut(emu_id)
+                            .ok_or_else(|| CallLoopError::Js(throw_err(ctx, "无效的 emuId")))?;
+                        let x0 = entry
+                            .emu
+                            .cpu()
+                            .reg_read(unicorn_engine::RegisterARM64::X0)
+                            .unwrap_or(0);
+                        let d0 = entry
+                            .emu
+                            .cpu()
+                            .reg_read(unicorn_engine::RegisterARM64::D0)
+                            .unwrap_or(0);
+                        break Ok((x0, d0));
+                    }
+                }
+                start_pc = resume_lr;
+            }
+            Err(e) => break Err(CallLoopError::Emu(e)),
+        }
+    }
+}
+
+/// Safe point for script-driven calls: runs pending guest threads (see
+/// [`crate::os::threads`]) once the outermost native call returned. Thread outcomes never
+/// propagate to the caller.
+fn run_safe_point_threads_js<'js>(ctx: &Ctx<'js>, host: &SharedHost, emu_id: usize) {
+    let due = match host.try_borrow_mut() {
+        Ok(mut h) => match h.emus.get_mut(emu_id) {
+            Some(entry) if entry.call_depth == 0 => entry.emu.enter_thread_safe_point(),
+            _ => false,
+        },
+        Err(_) => false,
+    };
+    if !due {
+        return;
+    }
+    loop {
+        let start = {
+            let Ok(mut h) = host.try_borrow_mut() else { return };
+            let Some(entry) = h.emus.get_mut(emu_id) else { return };
+            match entry.emu.begin_thread_run() {
+                Ok(Some(pc)) => {
+                    // Nested `emu.call` from a JS hook during the thread run must save/restore
+                    // the thread's frame like any re-entrant call.
+                    entry.call_depth += 1;
+                    pc
+                }
+                Ok(None) => return,
+                Err(e) => {
+                    tracing::warn!(target: "runidbg::thread", "cannot start thread run: {e}");
+                    return;
+                }
+            }
+        };
+        let res = drive_emu_call_loop(ctx, host, emu_id, start, true);
+        let res = match res {
+            Ok(_) => Ok(()),
+            Err(CallLoopError::Emu(e)) => Err(e),
+            Err(CallLoopError::Js(err)) => {
+                // Swallow the pending JS exception: the thread's failure is not the caller's.
+                let exc = ctx.catch();
+                Err(crate::error::EmuError::Backend(format!("script error in thread: {err} {exc:?}")))
+            }
+        };
+        let Ok(mut h) = host.try_borrow_mut() else { return };
+        let Some(entry) = h.emus.get_mut(emu_id) else { return };
+        entry.call_depth = entry.call_depth.saturating_sub(1);
+        if let Some(uc) = entry.emu.try_uc_mut() {
+            let nh = Rc::clone(&entry.native_hooks);
+            JsNativeHookTable::flush_ret_magic_leaves(&nh, emu_id, uc);
+        }
+        if let Err(e) = entry.emu.finish_thread_run(res) {
+            tracing::warn!(target: "runidbg::thread", "cannot finish thread run: {e}");
+            return;
+        }
+    }
 }
 
 fn tape_checkpoint_to_js<'js>(
@@ -887,7 +1207,8 @@ pub(super) fn register_native_bridge<'js>(
                     for p in search_paths {
                         builder = builder.add_search_path(p);
                     }
-                    let emu = builder.build().map_err(|e| throw_err(&ctx, e))?;
+                    let mut emu = builder.build().map_err(|e| throw_err(&ctx, e))?;
+                    emu.enable_deferred_jni_slots(true);
                     {
                         let mut hb = hooks.borrow_mut();
                         hb.diag = emu.diag().clone();
@@ -911,6 +1232,7 @@ pub(super) fn register_native_bridge<'js>(
                         native_hooks,
                         modules,
                         snapshots: Vec::new(),
+                        call_depth: 0,
                     });
                     Ok(id)
                 },
@@ -918,7 +1240,7 @@ pub(super) fn register_native_bridge<'js>(
         )?;
     }
 
-    // emuLoad(emuId, path, runInit) -> { id, name, base, size }
+    // emuLoad(emuId, path, runInit, guestPath) -> { id, name, base, size }; guestPath "" = unknown
     {
         let host = Rc::clone(host);
         native.set(
@@ -928,31 +1250,46 @@ pub(super) fn register_native_bridge<'js>(
                 move |ctx: Ctx<'js>,
                       emu_id: usize,
                       path: String,
-                      run_init: bool|
+                      run_init: bool,
+                      guest_path: String|
                       -> rquickjs::Result<Object<'js>> {
                     let _guard = JsCtxGuard::enter(&ctx);
-                    let mut h = host.try_borrow_mut().map_err(|_| {
-        throw_err(
-            &ctx,
-            "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用（请改用支持重入的 getString/getField/setField/getByteArray/newString/describeObject 等接口）",
-        )
-    })?;
-                    let entry = h
-                        .emus
-                        .get_mut(emu_id)
-                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
-                    let module = entry
-                        .emu
-                        .load_library_with_init(&path, run_init)
-                        .map_err(|e| throw_err(&ctx, e))?;
-                    let mut mods = entry.modules.borrow_mut();
-                    let mod_id = mods.len();
+                    let (mod_id, name, base, size, init_fns) = {
+                        let mut h = host.try_borrow_mut().map_err(|_| {
+                            throw_err(
+                                &ctx,
+                                "当前处于原生 Hook 回调上下文，不可直接调用 `emu.load`",
+                            )
+                        })?;
+                        let entry = h
+                            .emus
+                            .get_mut(emu_id)
+                            .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                        let (module, inits) = entry
+                            .emu
+                            .load_library_collect_inits(&path)
+                            .map_err(|e| throw_err(&ctx, e))?;
+                        if !guest_path.is_empty() {
+                            entry.emu.set_module_guest_path(&module, &guest_path);
+                        }
+                        let mut mods = entry.modules.borrow_mut();
+                        let mod_id = mods.len();
+                        let name = module.name.clone();
+                        let base = module.base_addr;
+                        let size = module.image_size;
+                        mods.push(Some(module));
+                        (mod_id, name, base, size, inits)
+                    };
+                    if run_init {
+                        for init_fn in init_fns {
+                            let _ = run_emu_call_reentrant(&ctx, &host, emu_id, init_fn, &[], &[], &[]);
+                        }
+                    }
                     let obj = Object::new(ctx.clone())?;
                     obj.set("id", mod_id)?;
-                    obj.set("name", module.name.as_str())?;
-                    obj.set("base", module.base_addr as f64)?;
-                    obj.set("size", module.image_size as f64)?;
-                    mods.push(Some(module));
+                    obj.set("name", name.as_str())?;
+                    obj.set("base", base as f64)?;
+                    obj.set("size", size as f64)?;
                     Ok(obj)
                 },
             )?,
@@ -968,29 +1305,29 @@ pub(super) fn register_native_bridge<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'_>, emu_id: usize, mod_id: usize| -> rquickjs::Result<()> {
                     let _guard = JsCtxGuard::enter(&ctx);
-                    let mut h = host.try_borrow_mut().map_err(|_| {
-        throw_err(
-            &ctx,
-            "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用（请改用支持重入的 getString/getField/setField/getByteArray/newString/describeObject 等接口）",
-        )
-    })?;
-                    let entry = h
-                        .emus
-                        .get_mut(emu_id)
-                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
-                    let module = entry
-                        .modules
-                        .borrow()
-                        .get(mod_id)
-                        .and_then(|m| m.clone())
-                        .ok_or_else(|| throw_err(&ctx, "无效或已随磁带倒带失效的 modId"))?;
-                    entry
-                        .emu
-                        .run_module_init_array(&module)
-                        .map_err(|e| throw_err(&ctx, e))?;
-                    if let Some(uc) = entry.emu.try_uc_mut() {
-                        let nh = Rc::clone(&entry.native_hooks);
-                        JsNativeHookTable::flush_ret_magic_leaves(&nh, emu_id, uc);
+                    let init_fns: Vec<u64> = {
+                        let h = host.try_borrow().map_err(|_| {
+                            throw_err(&ctx, "当前处于原生 Hook 回调上下文，不可直接调用 `runInit`")
+                        })?;
+                        let entry = h
+                            .emus
+                            .get(emu_id)
+                            .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                        let module = entry
+                            .modules
+                            .borrow()
+                            .get(mod_id)
+                            .and_then(|m| m.clone())
+                            .ok_or_else(|| throw_err(&ctx, "无效或已随磁带倒带失效的 modId"))?;
+                        module
+                            .init_array
+                            .iter()
+                            .copied()
+                            .filter(|&a| a != 0)
+                            .collect()
+                    };
+                    for init_fn in init_fns {
+                        let _ = run_emu_call_reentrant(&ctx, &host, emu_id, init_fn, &[], &[], &[]);
                     }
                     Ok(())
                 },
@@ -1007,27 +1344,34 @@ pub(super) fn register_native_bridge<'js>(
                 ctx.clone(),
                 move |ctx: Ctx<'_>, emu_id: usize, mod_id: usize| -> rquickjs::Result<i32> {
                     let _guard = JsCtxGuard::enter(&ctx);
-                    let mut h = host.try_borrow_mut().map_err(|_| {
-        throw_err(
-            &ctx,
-            "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用（请改用支持重入的 getString/getField/setField/getByteArray/newString/describeObject 等接口）",
-        )
-    })?;
-                    let entry = h
-                        .emus
-                        .get_mut(emu_id)
-                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
-                    let module = entry
-                        .modules
-                        .borrow()
-                        .get(mod_id)
-                        .and_then(|m| m.clone())
-                        .ok_or_else(|| throw_err(&ctx, "无效或已随磁带倒带失效的 modId"))?;
-                    let ver = entry
-                        .emu
-                        .call_jni_onload(&module)
-                        .map_err(|e| throw_err(&ctx, e))?;
-                    Ok(ver.unwrap_or(-1))
+                    let target = {
+                        let h = host.try_borrow().map_err(|_| {
+                            throw_err(
+                                &ctx,
+                                "当前处于原生 Hook 回调上下文，不可直接调用 `jniOnLoad`",
+                            )
+                        })?;
+                        let entry = h
+                            .emus
+                            .get(emu_id)
+                            .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                        let module = entry
+                            .modules
+                            .borrow()
+                            .get(mod_id)
+                            .and_then(|m| m.clone())
+                            .ok_or_else(|| throw_err(&ctx, "无效或已随磁带倒带失效的 modId"))?;
+                        match module.find_symbol("JNI_OnLoad") {
+                            Ok(addr) => Some((addr, entry.emu.jni().java_vm_ptr())),
+                            Err(_) => None,
+                        }
+                    };
+                    let Some((addr, vm_ptr)) = target else {
+                        return Ok(-1);
+                    };
+                    let (x0, _) =
+                        run_emu_call_reentrant(&ctx, &host, emu_id, addr, &[vm_ptr, 0], &[], &[])?;
+                    Ok(x0 as i32)
                 },
             )?,
         )?;
@@ -1093,36 +1437,33 @@ pub(super) fn register_native_bridge<'js>(
                       raw_args: Vec<f64>|
                       -> rquickjs::Result<f64> {
                     let _guard = JsCtxGuard::enter(&ctx);
-                    let mut h = host.try_borrow_mut().map_err(|_| {
-        throw_err(
-            &ctx,
-            "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用（请改用支持重入的 getString/getField/setField/getByteArray/newString/describeObject 等接口）",
-        )
-    })?;
-                    let entry = h
-                        .emus
-                        .get_mut(emu_id)
-                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
-                    let module = entry
-                        .modules
-                        .borrow()
-                        .get(mod_id)
-                        .and_then(|m| m.clone())
-                        .ok_or_else(|| throw_err(&ctx, "无效或已随磁带倒带失效的 modId"))?;
+                    let addr = {
+                        let h = host.try_borrow().map_err(|_| {
+                            throw_err(&ctx, "当前处于原生 Hook 回调上下文，不可直接调用符号")
+                        })?;
+                        let entry = h
+                            .emus
+                            .get(emu_id)
+                            .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                        let module = entry
+                            .modules
+                            .borrow()
+                            .get(mod_id)
+                            .and_then(|m| m.clone())
+                            .ok_or_else(|| throw_err(&ctx, "无效或已随磁带倒带失效的 modId"))?;
+                        module
+                            .find_symbol(&sym)
+                            .map_err(|e| throw_err(&ctx, e))?
+                    };
                     let args_u64: Vec<u64> = raw_args.into_iter().map(|v| v as u64).collect();
-                    let _ret = entry
-                        .emu
-                        .call_symbol(&module, &sym, &args_u64)
-                        .map_err(|e| throw_err(&ctx, e))?;
-                    if let Some(uc) = entry.emu.try_uc_mut() {
-                        let nh = Rc::clone(&entry.native_hooks);
-                        JsNativeHookTable::flush_ret_magic_leaves(&nh, emu_id, uc);
-                    }
-                    let final_ret = entry
-                        .emu
-                        .cpu()
-                        .reg_read(unicorn_engine::RegisterARM64::X0)
-                        .unwrap_or(_ret);
+                    let (reg_args, stack_args) = if args_u64.len() > 8 {
+                        (&args_u64[..8], &args_u64[8..])
+                    } else {
+                        (&args_u64[..], &[][..])
+                    };
+                    let (final_ret, _) = run_emu_call_reentrant(
+                        &ctx, &host, emu_id, addr, reg_args, &[], stack_args,
+                    )?;
                     Ok(final_ret as f64)
                 },
             )?,
@@ -1142,31 +1483,71 @@ pub(super) fn register_native_bridge<'js>(
                       raw_args: Vec<f64>|
                       -> rquickjs::Result<f64> {
                     let _guard = JsCtxGuard::enter(&ctx);
-                    let mut h = host.try_borrow_mut().map_err(|_| {
-        throw_err(
-            &ctx,
-            "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用（请改用支持重入的 getString/getField/setField/getByteArray/newString/describeObject 等接口）",
-        )
-    })?;
-                    let entry = h
-                        .emus
-                        .get_mut(emu_id)
-                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
                     let args_u64: Vec<u64> = raw_args.into_iter().map(|v| v as u64).collect();
-                    let _ret = entry
-                        .emu
-                        .call_address(addr as u64, &args_u64)
-                        .map_err(|e| throw_err(&ctx, e))?;
-                    if let Some(uc) = entry.emu.try_uc_mut() {
-                        let nh = Rc::clone(&entry.native_hooks);
-                        JsNativeHookTable::flush_ret_magic_leaves(&nh, emu_id, uc);
-                    }
-                    let final_ret = entry
-                        .emu
-                        .cpu()
-                        .reg_read(unicorn_engine::RegisterARM64::X0)
-                        .unwrap_or(_ret);
+                    let (reg_args, stack_args) = if args_u64.len() > 8 {
+                        (&args_u64[..8], &args_u64[8..])
+                    } else {
+                        (&args_u64[..], &[][..])
+                    };
+                    let (final_ret, _) = run_emu_call_reentrant(
+                        &ctx,
+                        &host,
+                        emu_id,
+                        addr as u64,
+                        reg_args,
+                        &[],
+                        stack_args,
+                    )?;
                     Ok(final_ret as f64)
+                },
+            )?,
+        )?;
+    }
+
+    // emuCallAapcs(emuId, addrStr, intArgStrs[], fpArgStrs[], stackArgStrs[]) -> { x0: string, d0: string }
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "emuCallAapcs",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      emu_id: usize,
+                      addr_str: String,
+                      int_strs: Vec<String>,
+                      fp_strs: Vec<String>,
+                      stack_strs: Vec<String>|
+                      -> rquickjs::Result<Object<'js>> {
+                    let _guard = JsCtxGuard::enter(&ctx);
+                    let addr = parse_u64_str(&addr_str).map_err(|e| throw_err(&ctx, e))?;
+                    let int_args: Vec<u64> = int_strs
+                        .iter()
+                        .map(|s| parse_u64_str(s))
+                        .collect::<Result<_, _>>()
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let fp_args: Vec<u64> = fp_strs
+                        .iter()
+                        .map(|s| parse_u64_str(s))
+                        .collect::<Result<_, _>>()
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let stack_args: Vec<u64> = stack_strs
+                        .iter()
+                        .map(|s| parse_u64_str(s))
+                        .collect::<Result<_, _>>()
+                        .map_err(|e| throw_err(&ctx, e))?;
+                    let (x0, d0) = run_emu_call_reentrant(
+                        &ctx,
+                        &host,
+                        emu_id,
+                        addr,
+                        &int_args,
+                        &fp_args,
+                        &stack_args,
+                    )?;
+                    let out = Object::new(ctx.clone())?;
+                    out.set("x0", x0.to_string())?;
+                    out.set("d0", d0.to_string())?;
+                    Ok(out)
                 },
             )?,
         )?;
@@ -1969,6 +2350,383 @@ pub(super) fn register_native_bridge<'js>(
                         Some(v) => Ok(Some(TypedArray::new(ctx.clone(), v)?)),
                         None => Ok(None),
                     }
+                },
+            )?,
+        )?;
+    }
+
+    // jniNewShortArray(emuId, Int16Array | number[]) -> handle
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "jniNewShortArray",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, emu_id: usize, val: Value<'js>| -> rquickjs::Result<f64> {
+                    let shorts: Vec<i16> = if let Ok(ta) = TypedArray::<i16>::from_value(val.clone())
+                    {
+                        ta.as_bytes()
+                            .map(|b| {
+                                b.as_chunks::<2>()
+                                    .0
+                                    .iter()
+                                    .map(|&c| i16::from_le_bytes(c))
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    } else if let Some(arr) = val.as_array() {
+                        let mut out = Vec::with_capacity(arr.len());
+                        for i in 0..arr.len() {
+                            out.push(arr.get::<f64>(i).unwrap_or(0.0) as i32 as i16);
+                        }
+                        out
+                    } else {
+                        return Err(throw_err(
+                            &ctx,
+                            "jni.newShortArray 期望 Int16Array 或 number[]",
+                        ));
+                    };
+                    if let Some(r) =
+                        with_active_objects(|objs| objs.add_short_array(shorts.clone()).0 as f64)
+                    {
+                        return Ok(r);
+                    }
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        Ok(uc.get_data_mut().jni.objects.add_short_array(shorts).0 as f64)
+                    })
+                },
+            )?,
+        )?;
+    }
+
+    // jniGetShorts(emuId, ref) -> Int16Array | null
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "jniGetShorts",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      emu_id: usize,
+                      r: f64|
+                      -> rquickjs::Result<Option<TypedArray<'js, i16>>> {
+                    let jref = JObjectRef(r as u64);
+                    let shorts = if let Some(res) =
+                        with_active_objects(|objs| objs.get_shorts(jref).map(|v| v.to_vec()))
+                    {
+                        res
+                    } else {
+                        with_uc(&ctx, &host, emu_id, |uc| {
+                            Ok(uc
+                                .get_data()
+                                .jni
+                                .objects
+                                .get_shorts(jref)
+                                .map(|v| v.to_vec()))
+                        })?
+                    };
+                    match shorts {
+                        Some(v) => Ok(Some(TypedArray::new(ctx.clone(), v)?)),
+                        None => Ok(None),
+                    }
+                },
+            )?,
+        )?;
+    }
+
+    // jniNewFloatArray(emuId, Float32Array | number[]) -> handle
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "jniNewFloatArray",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, emu_id: usize, val: Value<'js>| -> rquickjs::Result<f64> {
+                    let floats: Vec<f32> = if let Ok(ta) = TypedArray::<f32>::from_value(val.clone())
+                    {
+                        ta.as_bytes()
+                            .map(|b| {
+                                b.as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .map(|&c| f32::from_le_bytes(c))
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    } else if let Some(arr) = val.as_array() {
+                        let mut out = Vec::with_capacity(arr.len());
+                        for i in 0..arr.len() {
+                            out.push(arr.get::<f64>(i).unwrap_or(0.0) as f32);
+                        }
+                        out
+                    } else {
+                        return Err(throw_err(
+                            &ctx,
+                            "jni.newFloatArray 期望 Float32Array 或 number[]",
+                        ));
+                    };
+                    if let Some(r) =
+                        with_active_objects(|objs| objs.add_float_array(floats.clone()).0 as f64)
+                    {
+                        return Ok(r);
+                    }
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        Ok(uc.get_data_mut().jni.objects.add_float_array(floats).0 as f64)
+                    })
+                },
+            )?,
+        )?;
+    }
+
+    // jniGetFloats(emuId, ref) -> Float32Array | null
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "jniGetFloats",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      emu_id: usize,
+                      r: f64|
+                      -> rquickjs::Result<Option<TypedArray<'js, f32>>> {
+                    let jref = JObjectRef(r as u64);
+                    let floats = if let Some(res) =
+                        with_active_objects(|objs| objs.get_floats(jref).map(|v| v.to_vec()))
+                    {
+                        res
+                    } else {
+                        with_uc(&ctx, &host, emu_id, |uc| {
+                            Ok(uc
+                                .get_data()
+                                .jni
+                                .objects
+                                .get_floats(jref)
+                                .map(|v| v.to_vec()))
+                        })?
+                    };
+                    match floats {
+                        Some(v) => Ok(Some(TypedArray::new(ctx.clone(), v)?)),
+                        None => Ok(None),
+                    }
+                },
+            )?,
+        )?;
+    }
+
+    // jniNewDoubleArray(emuId, Float64Array | number[]) -> handle
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "jniNewDoubleArray",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, emu_id: usize, val: Value<'js>| -> rquickjs::Result<f64> {
+                    let doubles: Vec<f64> =
+                        if let Ok(ta) = TypedArray::<f64>::from_value(val.clone()) {
+                            ta.as_bytes()
+                                .map(|b| {
+                                    b.as_chunks::<8>()
+                                        .0
+                                        .iter()
+                                        .map(|&c| f64::from_le_bytes(c))
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        } else if let Some(arr) = val.as_array() {
+                            let mut out = Vec::with_capacity(arr.len());
+                            for i in 0..arr.len() {
+                                out.push(arr.get::<f64>(i).unwrap_or(0.0));
+                            }
+                            out
+                        } else {
+                            return Err(throw_err(
+                                &ctx,
+                                "jni.newDoubleArray 期望 Float64Array 或 number[]",
+                            ));
+                        };
+                    if let Some(r) =
+                        with_active_objects(|objs| objs.add_double_array(doubles.clone()).0 as f64)
+                    {
+                        return Ok(r);
+                    }
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        Ok(uc.get_data_mut().jni.objects.add_double_array(doubles).0 as f64)
+                    })
+                },
+            )?,
+        )?;
+    }
+
+    // jniGetDoubles(emuId, ref) -> Float64Array | null
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "jniGetDoubles",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      emu_id: usize,
+                      r: f64|
+                      -> rquickjs::Result<Option<TypedArray<'js, f64>>> {
+                    let jref = JObjectRef(r as u64);
+                    let doubles = if let Some(res) =
+                        with_active_objects(|objs| objs.get_doubles(jref).map(|v| v.to_vec()))
+                    {
+                        res
+                    } else {
+                        with_uc(&ctx, &host, emu_id, |uc| {
+                            Ok(uc
+                                .get_data()
+                                .jni
+                                .objects
+                                .get_doubles(jref)
+                                .map(|v| v.to_vec()))
+                        })?
+                    };
+                    match doubles {
+                        Some(v) => Ok(Some(TypedArray::new(ctx.clone(), v)?)),
+                        None => Ok(None),
+                    }
+                },
+            )?,
+        )?;
+    }
+
+    // jniGetDirectBuffer(emuId, ref) -> { addr, capacity } | null
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "jniGetDirectBuffer",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, emu_id: usize, r: f64| -> rquickjs::Result<Value<'js>> {
+                    let jref = JObjectRef(r as u64);
+                    let info = if let Some(res) = with_active_objects(|objs| match objs.get(jref) {
+                        Some(JObject::DirectBuffer { addr, capacity }) => Some((*addr, *capacity)),
+                        _ => None,
+                    }) {
+                        res
+                    } else {
+                        with_uc(&ctx, &host, emu_id, |uc| {
+                            Ok(match uc.get_data().jni.objects.get(jref) {
+                                Some(JObject::DirectBuffer { addr, capacity }) => {
+                                    Some((*addr, *capacity))
+                                }
+                                _ => None,
+                            })
+                        })?
+                    };
+                    match info {
+                        Some((addr, capacity)) => {
+                            let obj = Object::new(ctx.clone())?;
+                            obj.set("addr", addr as f64)?;
+                            obj.set("capacity", capacity as f64)?;
+                            Ok(obj.into_value())
+                        }
+                        None => Ok(Value::new_null(ctx.clone())),
+                    }
+                },
+            )?,
+        )?;
+    }
+
+    // jniNewDirectByteBuffer(emuId, addr, capacity) -> handle
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "jniNewDirectByteBuffer",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>,
+                      emu_id: usize,
+                      addr: f64,
+                      capacity: f64|
+                      -> rquickjs::Result<f64> {
+                    let cap = if capacity > 0.0 { capacity as usize } else { 0 };
+                    let a = addr as u64;
+                    if let Some(r) = with_active_objects(|objs| {
+                        objs.add_local(JObject::DirectBuffer {
+                            addr: a,
+                            capacity: cap,
+                        })
+                        .0 as f64
+                    }) {
+                        return Ok(r);
+                    }
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        Ok(uc
+                            .get_data_mut()
+                            .jni
+                            .objects
+                            .add_local(JObject::DirectBuffer {
+                                addr: a,
+                                capacity: cap,
+                            })
+                            .0 as f64)
+                    })
+                },
+            )?,
+        )?;
+    }
+
+    // jniThrowNew(emuId, className, message) -> void
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "jniThrowNew",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>,
+                      emu_id: usize,
+                      cls: String,
+                      msg: String|
+                      -> rquickjs::Result<()> {
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        uc.get_data_mut().jni.throw_new(&cls, &msg);
+                        Ok(())
+                    })
+                },
+            )?,
+        )?;
+    }
+
+    // jniGetException(emuId) -> { className, message } | null
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "jniGetException",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, emu_id: usize| -> rquickjs::Result<Value<'js>> {
+                    let info = with_uc(&ctx, &host, emu_id, |uc| {
+                        Ok(uc.get_data().jni.pending_exception_info())
+                    })?;
+                    match info {
+                        Some((cls, msg)) => {
+                            let obj = Object::new(ctx.clone())?;
+                            obj.set("className", cls)?;
+                            obj.set("message", msg)?;
+                            Ok(obj.into_value())
+                        }
+                        None => Ok(Value::new_null(ctx.clone())),
+                    }
+                },
+            )?,
+        )?;
+    }
+
+    // jniClearException(emuId) -> void
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "jniClearException",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, emu_id: usize| -> rquickjs::Result<()> {
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        uc.get_data_mut().jni.clear_exception();
+                        Ok(())
+                    })
                 },
             )?,
         )?;
@@ -2900,8 +3658,13 @@ pub(super) fn register_native_bridge<'js>(
                     let slice = bytes.as_bytes().unwrap_or(&[]);
                     with_uc(&ctx, &host, emu_id, |uc| {
                         if !slice.is_empty() {
-                            uc.mem_write(addr as u64, slice)
+                            let a = addr as u64;
+                            let len = slice.len() as u64;
+                            uc.mem_write(a, slice)
                                 .map_err(|e| throw_err(&ctx, format!("mem_write 失败: {e:?}")))?;
+                            if uc.get_data().mem.has_exec_overlap(a, len) {
+                                let _ = uc.flush_cache(a, a.saturating_add(len));
+                            }
                         }
                         Ok(())
                     })
@@ -2990,6 +3753,9 @@ pub(super) fn register_native_bridge<'js>(
                     with_uc(&ctx, &host, emu_id, |uc| {
                         uc.mem_write(a, &[raw])
                             .map_err(|e| throw_err(&ctx, format!("mem_write 失败: {e:?}")))?;
+                        if uc.get_data().mem.has_exec_overlap(a, 1) {
+                            let _ = uc.flush_cache(a, a.saturating_add(1));
+                        }
                         Ok(())
                     })
                 },
@@ -3035,6 +3801,9 @@ pub(super) fn register_native_bridge<'js>(
                     with_uc(&ctx, &host, emu_id, |uc| {
                         uc.mem_write(a, &raw.to_le_bytes())
                             .map_err(|e| throw_err(&ctx, format!("mem_write 失败: {e:?}")))?;
+                        if uc.get_data().mem.has_exec_overlap(a, 2) {
+                            let _ = uc.flush_cache(a, a.saturating_add(2));
+                        }
                         Ok(())
                     })
                 },
@@ -3069,8 +3838,12 @@ pub(super) fn register_native_bridge<'js>(
                 move |ctx: Ctx<'_>, emu_id: usize, addr: f64, v: f64| -> rquickjs::Result<()> {
                     let raw = (v as i64) as u32;
                     with_uc(&ctx, &host, emu_id, |uc| {
-                        uc.mem_write(addr as u64, &raw.to_le_bytes())
+                        let a = addr as u64;
+                        uc.mem_write(a, &raw.to_le_bytes())
                             .map_err(|e| throw_err(&ctx, format!("mem_write 失败: {e:?}")))?;
+                        if uc.get_data().mem.has_exec_overlap(a, 4) {
+                            let _ = uc.flush_cache(a, a.saturating_add(4));
+                        }
                         Ok(())
                     })
                 },
@@ -3110,8 +3883,12 @@ pub(super) fn register_native_bridge<'js>(
                       -> rquickjs::Result<()> {
                     let raw = v.to_i64().unwrap_or(0) as u64;
                     with_uc(&ctx, &host, emu_id, |uc| {
-                        uc.mem_write(addr as u64, &raw.to_le_bytes())
+                        let a = addr as u64;
+                        uc.mem_write(a, &raw.to_le_bytes())
                             .map_err(|e| throw_err(&ctx, format!("mem_write 失败: {e:?}")))?;
+                        if uc.get_data().mem.has_exec_overlap(a, 8) {
+                            let _ = uc.flush_cache(a, a.saturating_add(8));
+                        }
                         Ok(())
                     })
                 },
@@ -3324,6 +4101,64 @@ pub(super) fn register_native_bridge<'js>(
         )?;
     }
 
+    // memProtect(emuId, addr, size, protMask) -> void
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "memProtect",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      emu_id: usize,
+                      addr: Value<'js>,
+                      size: Value<'js>,
+                      prot_mask: Value<'js>|
+                      -> rquickjs::Result<()> {
+                    let a = js_addr_to_u64_strict(&ctx, &addr)?;
+                    let len = js_addr_to_u64_strict(&ctx, &size)?;
+                    let prot_raw = js_addr_to_u64_strict(&ctx, &prot_mask)?;
+                    let perms = crate::memory::parse_linux_prot(prot_raw).map_err(|_| {
+                        throw_err(&ctx, format!("memProtect 非法权限掩码: 0x{prot_raw:x}"))
+                    })?;
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        let mut tmp_mem = std::mem::replace(
+                            &mut uc.get_data_mut().mem,
+                            crate::memory::MemoryManager::new(0, 0),
+                        );
+                        let res = tmp_mem.mprotect(uc, a, len, perms);
+                        uc.get_data_mut().mem = tmp_mem;
+                        res.map_err(|e| throw_err(&ctx, format!("memProtect 失败: {e}")))
+                    })
+                },
+            )?,
+        )?;
+    }
+
+    // memFlushCache(emuId, addr, size) -> void
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "memFlushCache",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      emu_id: usize,
+                      addr: Value<'js>,
+                      size: Value<'js>|
+                      -> rquickjs::Result<()> {
+                    let a = js_addr_to_u64_strict(&ctx, &addr)?;
+                    let len = js_addr_to_u64_strict(&ctx, &size)?;
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        if len > 0 {
+                            let _ = uc.flush_cache(a, a.saturating_add(len));
+                        }
+                        Ok(())
+                    })
+                },
+            )?,
+        )?;
+    }
+
     // ---- VFS APIs ----
     {
         let host = Rc::clone(host);
@@ -3384,18 +4219,10 @@ pub(super) fn register_native_bridge<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'_>, emu_id: usize, k: String, v: String| -> rquickjs::Result<()> {
-                    let mut h = host.try_borrow_mut().map_err(|_| {
-        throw_err(
-            &ctx,
-            "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用（请改用支持重入的 getString/getField/setField/getByteArray/newString/describeObject 等接口）",
-        )
-    })?;
-                    let entry = h
-                        .emus
-                        .get_mut(emu_id)
-                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
-                    entry.emu.vfs_mut().set_property(k, v);
-                    Ok(())
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        uc.get_data_mut().vfs.set_property(k, v);
+                        Ok(())
+                    })
                 },
             )?,
         )?;
@@ -3412,18 +4239,12 @@ pub(super) fn register_native_bridge<'js>(
                       path: String,
                       text: String|
                       -> rquickjs::Result<()> {
-                    let mut h = host.try_borrow_mut().map_err(|_| {
-        throw_err(
-            &ctx,
-            "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用（请改用支持重入的 getString/getField/setField/getByteArray/newString/describeObject 等接口）",
-        )
-    })?;
-                    let entry = h
-                        .emus
-                        .get_mut(emu_id)
-                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
-                    entry.emu.vfs_mut().add_overlay_file(path, text.into_bytes());
-                    Ok(())
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        uc.get_data_mut()
+                            .vfs
+                            .add_overlay_file(path, text.into_bytes());
+                        Ok(())
+                    })
                 },
             )?,
         )?;
@@ -3440,21 +4261,11 @@ pub(super) fn register_native_bridge<'js>(
                       path: String,
                       bytes: TypedArray<'js, u8>|
                       -> rquickjs::Result<()> {
-                    let mut h = host.try_borrow_mut().map_err(|_| {
-        throw_err(
-            &ctx,
-            "当前处于原生/JNI 回调重入上下文，此 API 不可重入调用（请改用支持重入的 getString/getField/setField/getByteArray/newString/describeObject 等接口）",
-        )
-    })?;
-                    let entry = h
-                        .emus
-                        .get_mut(emu_id)
-                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
-                    entry
-                        .emu
-                        .vfs_mut()
-                        .add_overlay_file(path, bytes.as_bytes().unwrap_or(&[]).to_vec());
-                    Ok(())
+                    let raw = bytes.as_bytes().unwrap_or(&[]).to_vec();
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        uc.get_data_mut().vfs.add_overlay_file(path, raw);
+                        Ok(())
+                    })
                 },
             )?,
         )?;
@@ -3470,15 +4281,133 @@ pub(super) fn register_native_bridge<'js>(
                       emu_id: usize,
                       path: String|
                       -> rquickjs::Result<Option<TypedArray<'js, u8>>> {
-                    let h = host.borrow();
-                    let entry = h
-                        .emus
-                        .get(emu_id)
-                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
-                    match entry.emu.cpu().get_data().vfs.get_overlay_file(&path) {
-                        Some(data) => Ok(Some(TypedArray::new(ctx.clone(), data.to_vec())?)),
+                    let data = with_uc(&ctx, &host, emu_id, |uc| {
+                        let r = uc.get_data().vfs.read_overlay_or_rw(&path);
+                        tracing::debug!(target: "runidbg::vfs", path = %path, found = r.as_ref().map_or(-1i64, |d| d.len() as i64), "vfsReadFile");
+                        Ok(r)
+                    })?;
+                    match data {
+                        Some(data) => Ok(Some(TypedArray::new(ctx.clone(), data)?)),
                         None => Ok(None),
                     }
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "vfsMountRoot",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, emu_id: usize, host_dir: String| -> rquickjs::Result<()> {
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        uc.get_data_mut().vfs.mount_rw_root(host_dir);
+                        Ok(())
+                    })
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "vfsUnlink",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, emu_id: usize, path: String| -> rquickjs::Result<bool> {
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        Ok(uc.get_data_mut().vfs.unlink(&path) == 0)
+                    })
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "vfsHide",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, emu_id: usize, path: String| -> rquickjs::Result<()> {
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        uc.get_data_mut().vfs.hide_path(&path);
+                        Ok(())
+                    })
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "vfsMkdir",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, emu_id: usize, path: String| -> rquickjs::Result<bool> {
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        Ok(uc.get_data_mut().vfs.mkdir(&path) == 0)
+                    })
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "vfsExists",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, emu_id: usize, path: String| -> rquickjs::Result<bool> {
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        let d = uc.get_data();
+                        Ok(d.vfs.stat_path(&path, &d.mem).is_ok())
+                    })
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "vfsListDir",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>,
+                      emu_id: usize,
+                      path: String|
+                      -> rquickjs::Result<Option<Vec<String>>> {
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        Ok(uc.get_data().vfs.list_dir(&path).map(|entries| {
+                            entries
+                                .into_iter()
+                                .map(|(name, _)| name)
+                                .filter(|n| n != "." && n != "..")
+                                .collect()
+                        }))
+                    })
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "vfsSetPackageName",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, emu_id: usize, pkg: String| -> rquickjs::Result<()> {
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        uc.get_data_mut().vfs.set_package_name(pkg);
+                        Ok(())
+                    })
                 },
             )?,
         )?;
@@ -4293,6 +5222,51 @@ pub(super) fn register_native_bridge<'js>(
         )?;
     }
 
+    // callLogStart(emuId, options): the options are complete (`bootstrap.js` fills them in)
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "callLogStart",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, emu_id: usize, opts: Object<'js>| -> rquickjs::Result<()> {
+                    let filter = |o: &Object<'js>| -> rquickjs::Result<crate::CallFilter> {
+                        Ok(crate::CallFilter {
+                            libname: o.get("libname")?,
+                            functions: o.get("functions")?,
+                            categories: o.get("categories")?,
+                        })
+                    };
+                    let options = crate::CallLogOptions {
+                        include: filter(&opts)?,
+                        exclude: filter(&opts.get("exclude")?)?,
+                        dump_bytes: opts.get("dump_bytes")?,
+                        output: opts.get::<_, Option<String>>("output")?.map(Into::into),
+                        color: opts.get("color")?,
+                        prefix: opts.get("prefix")?,
+                    };
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        uc.get_data_mut().calls.start(options).map_err(|e| throw_err(&ctx, e))
+                    })
+                },
+            )?,
+        )?;
+    }
+
+    // callLogStop(emuId) -> number of lines written
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "callLogStop",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, emu_id: usize| -> rquickjs::Result<f64> {
+                    with_uc(&ctx, &host, emu_id, |uc| Ok(uc.get_data_mut().calls.stop() as f64))
+                },
+            )?,
+        )?;
+    }
+
     // traceSetActive(emuId, active) -> bool（无锁，支持在任意原生/JNI Hook 回调内安全重入）
     {
         let trace_switches = Rc::clone(&trace_switches);
@@ -4555,12 +5529,15 @@ pub(super) fn register_native_bridge<'js>(
                         native_hooks: Rc::clone(&native_hooks),
                         modules: Rc::clone(&modules),
                     });
+                    let mut emu = emu;
+                    emu.enable_deferred_jni_slots(true);
                     h.emus.push(EmuEntry {
                         emu,
                         hooks,
                         native_hooks,
                         modules,
                         snapshots: Vec::new(),
+                        call_depth: 0,
                     });
                     let out = Object::new(ctx.clone())?;
                     out.set("emuId", id)?;
@@ -5208,6 +6185,161 @@ pub(super) fn register_native_bridge<'js>(
                     };
                     entry.emu.set_execution_limits(timeout_us, max_instructions);
                     Ok(())
+                },
+            )?,
+        )?;
+    }
+
+    // ---- Guest thread execution model (safe-point pthread runs) ----
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "emuThreadSetMode",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, emu_id: usize, mode: String| -> rquickjs::Result<()> {
+                    let mode: crate::os::ThreadMode =
+                        mode.parse().map_err(|e: String| throw_err(&ctx, e))?;
+                    let mut h = host
+                        .try_borrow_mut()
+                        .map_err(|_| throw_err(&ctx, "ScriptHost 借用冲突"))?;
+                    let entry = h
+                        .emus
+                        .get_mut(emu_id)
+                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                    entry.emu.set_thread_mode(mode);
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "emuThreadInfo",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, emu_id: usize| -> rquickjs::Result<Object<'js>> {
+                    let h = host
+                        .try_borrow()
+                        .map_err(|_| throw_err(&ctx, "ScriptHost 借用冲突"))?;
+                    let entry = h
+                        .emus
+                        .get(emu_id)
+                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                    let obj = Object::new(ctx.clone())?;
+                    obj.set("mode", entry.emu.thread_mode().as_str())?;
+                    obj.set("pending", entry.emu.pending_thread_count() as f64)?;
+                    let b = entry.emu.thread_budget();
+                    let bo = Object::new(ctx.clone())?;
+                    bo.set("maxInstructions", b.max_instructions as f64)?;
+                    bo.set("timeoutMs", b.timeout_us as f64 / 1000.0)?;
+                    bo.set("maxSegments", b.max_segments as f64)?;
+                    bo.set("maxThreadsPerSafePoint", b.max_threads_per_safe_point as f64)?;
+                    bo.set("maxTotalRuns", b.max_total_runs as f64)?;
+                    obj.set("budget", bo)?;
+                    let arr = Array::new(ctx.clone())?;
+                    for (i, r) in entry.emu.thread_reports().iter().enumerate() {
+                        let o = Object::new(ctx.clone())?;
+                        o.set("tid", r.tid as f64)?;
+                        o.set("startRoutine", format!("0x{:x}", r.start_routine))?;
+                        o.set("arg", format!("0x{:x}", r.arg))?;
+                        o.set("detached", r.detached)?;
+                        o.set("safePoint", r.safe_point as f64)?;
+                        o.set("outcome", r.outcome.kind())?;
+                        if let Some(v) = r.outcome.retval() {
+                            o.set("retval", format!("0x{v:x}"))?;
+                        }
+                        match &r.outcome {
+                            crate::os::ThreadOutcome::BudgetExhausted { pc, detail }
+                            | crate::os::ThreadOutcome::Stopped { pc, detail }
+                            | crate::os::ThreadOutcome::Crashed { pc, detail } => {
+                                o.set("pc", format!("0x{pc:x}"))?;
+                                o.set("detail", detail.as_str())?;
+                            }
+                            _ => {}
+                        }
+                        o.set("wallUs", r.wall_us as f64)?;
+                        arr.set(i, o)?;
+                    }
+                    obj.set("runs", arr)?;
+                    Ok(obj)
+                },
+            )?,
+        )?;
+    }
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "emuThreadSetBudget",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>,
+                      emu_id: usize,
+                      max_insns: f64,
+                      timeout_ms: f64,
+                      max_segments: f64,
+                      per_safe_point: f64,
+                      max_total: f64|
+                      -> rquickjs::Result<()> {
+                    let mut h = host
+                        .try_borrow_mut()
+                        .map_err(|_| throw_err(&ctx, "ScriptHost 借用冲突"))?;
+                    let entry = h
+                        .emus
+                        .get_mut(emu_id)
+                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                    let mut b = entry.emu.thread_budget();
+                    if max_insns >= 0.0 {
+                        b.max_instructions = max_insns as usize;
+                    }
+                    if timeout_ms >= 0.0 {
+                        b.timeout_us = (timeout_ms * 1000.0) as u64;
+                    }
+                    if max_segments >= 0.0 {
+                        b.max_segments = max_segments as usize;
+                    }
+                    if per_safe_point >= 0.0 {
+                        b.max_threads_per_safe_point = per_safe_point as usize;
+                    }
+                    if max_total >= 0.0 {
+                        b.max_total_runs = max_total as usize;
+                    }
+                    entry.emu.set_thread_budget(b);
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "emuThreadRunPending",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, emu_id: usize| -> rquickjs::Result<f64> {
+                    let before = {
+                        let h = host
+                            .try_borrow()
+                            .map_err(|_| throw_err(&ctx, "ScriptHost 借用冲突"))?;
+                        let entry = h
+                            .emus
+                            .get(emu_id)
+                            .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                        if entry.call_depth > 0 {
+                            return Err(throw_err(
+                                &ctx,
+                                "emu.threads.runPending() 只能在顶层（非原生回调内）调用",
+                            ));
+                        }
+                        entry.emu.thread_reports().len()
+                    };
+                    run_safe_point_threads_js(&ctx, &host, emu_id);
+                    let h = host
+                        .try_borrow()
+                        .map_err(|_| throw_err(&ctx, "ScriptHost 借用冲突"))?;
+                    let after = h.emus.get(emu_id).map(|e| e.emu.thread_reports().len()).unwrap_or(before);
+                    Ok((after - before) as f64)
                 },
             )?,
         )?;

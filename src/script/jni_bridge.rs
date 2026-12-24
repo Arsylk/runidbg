@@ -25,6 +25,322 @@ thread_local! {
     static ACTIVE_OBJECTS: Cell<Option<NonNull<ObjectTable>>> = const { Cell::new(None) };
     /// 进入 JS JNI 回调前的 `ObjectTable.next_handle()` 水位，用于区分“返回既有句柄”与“回调内新建句柄”
     static HOOK_PRE_NEXT_HANDLE: Cell<u64> = const { Cell::new(0) };
+    /// 开启后，`JsJniHandler` 不在 `ScriptHost` 借用期内直接执行 JS，而是捕获为 `DeferredJsCall` 交由外层可重入循环执行
+    static DEFER_JS_MODE: Cell<bool> = const { Cell::new(false) };
+    static DEFERRED_JS_CALL: RefCell<Option<DeferredJsCall>> = const { RefCell::new(None) };
+}
+
+/// 延迟 JNI JS 回调的归属返回类型（根据 `JNIEnv` 跳板槽位精确映射）
+#[derive(Debug, Clone)]
+pub(crate) enum DeferredJniReturn {
+    Object { ret_char_array: bool },
+    NewObject { class_name: String },
+    Boolean,
+    Byte,
+    Char,
+    Short,
+    Int,
+    Long,
+    Float,
+    Double,
+    Void,
+}
+
+impl DeferredJniReturn {
+    pub(crate) fn from_slot(slot_addr: u64, class_name: &str, sig: &str) -> Self {
+        use crate::jni::env::{ENV_TRAMPOLINE_SLOT_OFFSET, JNI_TRAMPOLINE_BASE};
+        let raw_slot = ((slot_addr.saturating_sub(JNI_TRAMPOLINE_BASE)) / 4) as usize;
+        let env_slot = raw_slot.saturating_sub(ENV_TRAMPOLINE_SLOT_OFFSET);
+        let ret_char_array =
+            (sig.starts_with('(') && sig.ends_with(")[C")) || sig == "[C";
+        match env_slot {
+            28..=30 => Self::NewObject {
+                class_name: class_name.to_string(),
+            },
+            34..=36 | 64..=66 | 114..=116 | 95 | 145 => Self::Object { ret_char_array },
+            37..=39 | 67..=69 | 117..=119 | 96 | 146 => Self::Boolean,
+            40..=42 | 70..=72 | 120..=122 | 97 | 147 => Self::Byte,
+            43..=45 | 73..=75 | 123..=125 | 98 | 148 => Self::Char,
+            46..=48 | 76..=78 | 126..=128 | 99 | 149 => Self::Short,
+            49..=51 | 79..=81 | 129..=131 | 100 | 150 => Self::Int,
+            52..=54 | 82..=84 | 132..=134 | 101 | 151 => Self::Long,
+            55..=57 | 85..=87 | 135..=137 | 102 | 152 => Self::Float,
+            58..=60 | 88..=90 | 138..=140 | 103 | 153 => Self::Double,
+            _ => Self::Void,
+        }
+    }
+}
+
+/// 脱离 `ObjectTable` 借用的参数快照（用于延迟至释放 `ScriptHost` 后再构造 JS 参数）
+#[derive(Debug, Clone)]
+pub(crate) enum DeferredJsArg {
+    Void,
+    Boolean(bool),
+    Byte(i8),
+    Char(u16),
+    Short(i16),
+    Int(i32),
+    Long(i64),
+    Float(f32),
+    Double(f64),
+    Null,
+    String(String),
+    ObjRef(u64),
+}
+
+impl DeferredJsArg {
+    fn from_jvalue(v: &JValue, objects: &ObjectTable) -> Self {
+        match *v {
+            JValue::Void => Self::Void,
+            JValue::Boolean(b) => Self::Boolean(b),
+            JValue::Byte(b) => Self::Byte(b),
+            JValue::Char(c) => Self::Char(c),
+            JValue::Short(s) => Self::Short(s),
+            JValue::Int(i) => Self::Int(i),
+            JValue::Long(l) => Self::Long(l),
+            JValue::Float(f) => Self::Float(f),
+            JValue::Double(d) => Self::Double(d),
+            JValue::Object(r) => {
+                if r.is_null() {
+                    Self::Null
+                } else if let Some(s) = objects.get_string(r) {
+                    Self::String(s.to_string())
+                } else {
+                    Self::ObjRef(r.0)
+                }
+            }
+        }
+    }
+
+    fn to_js<'js>(&self, ctx: &Ctx<'js>) -> rquickjs::Result<Value<'js>> {
+        match self {
+            Self::Void => Ok(Value::new_undefined(ctx.clone())),
+            Self::Boolean(b) => Ok(Value::new_bool(ctx.clone(), *b)),
+            Self::Byte(v) => Ok(Value::new_int(ctx.clone(), i32::from(*v))),
+            Self::Char(v) => Ok(Value::new_int(ctx.clone(), i32::from(*v))),
+            Self::Short(v) => Ok(Value::new_int(ctx.clone(), i32::from(*v))),
+            Self::Int(v) => Ok(Value::new_int(ctx.clone(), *v)),
+            Self::Long(v) => Ok(Value::new_number(ctx.clone(), *v as f64)),
+            Self::Float(v) => Ok(Value::new_float(ctx.clone(), f64::from(*v))),
+            Self::Double(v) => Ok(Value::new_float(ctx.clone(), *v)),
+            Self::Null => Ok(Value::new_null(ctx.clone())),
+            Self::String(s) => Ok(rquickjs::String::from_str(ctx.clone(), s)?.into_value()),
+            Self::ObjRef(r) => Ok(Value::new_number(ctx.clone(), *r as f64)),
+        }
+    }
+}
+
+pub(crate) enum DeferredJsTarget {
+    Hook {
+        hook_id: u64,
+        func: Persistent<Function<'static>>,
+        norm_cls: String,
+        decl_cls: String,
+        name: String,
+        sig: String,
+        is_static: bool,
+        this_obj: Option<JObjectRef>,
+        args: Vec<DeferredJsArg>,
+    },
+    Unhandled {
+        func: Persistent<Function<'static>>,
+        kind: String,
+        norm_cls: String,
+        this_obj: Option<JObjectRef>,
+        name: String,
+        sig: String,
+        is_static: bool,
+        args: Vec<DeferredJsArg>,
+    },
+}
+
+pub(crate) struct DeferredJsCall {
+    pub target: DeferredJsTarget,
+    pub pre_next_handle: u64,
+}
+
+/// 在延迟捕获模式下执行一段 JNI 槽位分发（仅捕获待调 JS，不立即调用 QuickJS），返回捕获到的延迟调用
+pub(crate) fn with_defer_js_capture<R>(f: impl FnOnce() -> R) -> (R, Option<DeferredJsCall>) {
+    struct ResetGuard(bool, Option<DeferredJsCall>);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            DEFER_JS_MODE.with(|c| c.set(self.0));
+            if let Some(prev) = self.1.take() {
+                DEFERRED_JS_CALL.with(|c| *c.borrow_mut() = Some(prev));
+            }
+        }
+    }
+    let prev_mode = DEFER_JS_MODE.with(|c| c.replace(true));
+    let prev_call = DEFERRED_JS_CALL.with(|c| c.borrow_mut().take());
+    let _guard = ResetGuard(prev_mode, prev_call);
+    let out = f();
+    let captured = DEFERRED_JS_CALL.with(|c| c.borrow_mut().take());
+    (out, captured)
+}
+
+/// 在 `ScriptHost` 已释放借用且 Unicorn 停机状态下执行捕获到的 JS JNI 回调（支持任意深度的可重入 `emu.call` / `emu.load`）
+pub(crate) fn execute_deferred_js_call<'js>(
+    js_ctx: &Ctx<'js>,
+    call: &DeferredJsCall,
+) -> Option<Value<'js>> {
+    match &call.target {
+        DeferredJsTarget::Hook {
+            hook_id,
+            func: pfn,
+            norm_cls,
+            decl_cls,
+            name,
+            sig,
+            is_static,
+            this_obj,
+            args,
+        } => {
+            if let Ok(func) = pfn.clone().restore(js_ctx) {
+                let mut call_args =
+                    Args::new(js_ctx.clone(), args.len() + usize::from(this_obj.is_some()));
+                if let Ok(this_meta) = Object::new(js_ctx.clone()) {
+                    let _ = this_meta.set("ref", this_obj.map(|r| r.0 as f64).unwrap_or(0.0));
+                    let _ = this_meta.set("className", norm_cls.as_str());
+                    let _ = this_meta.set("declaringClass", decl_cls.as_str());
+                    let _ = this_meta.set("name", name.as_str());
+                    let _ = this_meta.set("sig", sig.as_str());
+                    let _ = this_meta.set("isStatic", *is_static);
+                    let _ = this_meta.set("hookId", *hook_id as f64);
+                    let _ = call_args.this(this_meta);
+                }
+                if let Some(obj) = this_obj {
+                    let _ = call_args.push_arg(obj.0 as f64);
+                }
+                for a in args {
+                    if let Ok(v) = a.to_js(js_ctx) {
+                        let _ = call_args.push_arg(v);
+                    }
+                }
+                match func.call_arg::<Value<'js>>(call_args) {
+                    Ok(ret) => return Some(ret),
+                    Err(err) => {
+                        let detail = crate::script::hooks::format_js_error(js_ctx, err);
+                        tracing::error!(
+                            target: "runidbg::jni",
+                            class = %norm_cls,
+                            method = %name,
+                            sig = %sig,
+                            error = %detail,
+                            "JS JNI 回调异常"
+                        );
+                        eprintln!("[JS JNI HOOK ERROR] {norm_cls}.{name}{sig}: {detail}");
+                    }
+                }
+            }
+            None
+        }
+        DeferredJsTarget::Unhandled {
+            func: pfn,
+            kind,
+            norm_cls,
+            this_obj,
+            name,
+            sig,
+            is_static,
+            args,
+        } => {
+            if let Ok(func) = pfn.clone().restore(js_ctx) {
+                if let Ok(info) = Object::new(js_ctx.clone()) {
+                    let _ = info.set("kind", kind.as_str());
+                    let _ = info.set("className", norm_cls.as_str());
+                    let _ = info.set("thisObj", this_obj.map(|r| r.0 as f64).unwrap_or(0.0));
+                    let _ = info.set("name", name.as_str());
+                    let _ = info.set("sig", sig.as_str());
+                    let _ = info.set("isStatic", *is_static);
+                    if let Ok(js_args) = rquickjs::Array::new(js_ctx.clone()) {
+                        for (i, a) in args.iter().enumerate() {
+                            if let Ok(v) = a.to_js(js_ctx) {
+                                let _ = js_args.set(i, v);
+                            }
+                        }
+                        let _ = info.set("args", js_args);
+                    }
+                    match func.call::<_, Value<'js>>((info,)) {
+                        Ok(ret) => {
+                            if !ret.is_undefined() {
+                                return Some(ret);
+                            }
+                        }
+                        Err(err) => {
+                            let detail = crate::script::hooks::format_js_error(js_ctx, err);
+                            tracing::error!(
+                                target: "runidbg::jni",
+                                kind = %kind,
+                                class = %norm_cls,
+                                method = %name,
+                                sig = %sig,
+                                error = %detail,
+                                "JS JNI onUnhandled 回调异常"
+                            );
+                            eprintln!(
+                                "[JS JNI onUnhandled ERROR] {kind} {norm_cls}.{name}{sig}: {detail}"
+                            );
+                        }
+                    }
+                }
+            }
+            None
+        }
+    }
+}
+
+/// 将 `execute_deferred_js_call` 的 JS 返回值按目标 `DeferredJniReturn` 转换为 `(x0, optional_fp)`
+/// 其中 `optional_fp` 为 `Some((is_double, bits))`（写入 `D0` 或 `S0`）。
+pub(crate) fn convert_deferred_js_result<'js>(
+    js_ret: Option<Value<'js>>,
+    ret_kind: &DeferredJniReturn,
+    objects: &mut ObjectTable,
+    pre_next_handle: u64,
+) -> (u64, Option<(bool, u64)>) {
+    let prev_next = HOOK_PRE_NEXT_HANDLE.with(|c| c.replace(pre_next_handle));
+    let out = match (ret_kind, js_ret) {
+        (DeferredJniReturn::Void, _) => (0, None),
+        (DeferredJniReturn::NewObject { class_name }, None) => {
+            let r = objects.add_local(crate::jni::JObject::Custom {
+                class_name: class_name.clone(),
+                fields: Default::default(),
+            });
+            (r.0, None)
+        }
+        (DeferredJniReturn::NewObject { .. }, Some(v)) => (js_to_jobject(v, objects).0, None),
+        (DeferredJniReturn::Object { .. }, None) => (0, None),
+        (DeferredJniReturn::Object { ret_char_array }, Some(v)) => {
+            if *ret_char_array {
+                if let Some(s) = v.as_string() {
+                    if let Ok(rust_s) = s.to_string() {
+                        let r = objects.add_char_array(rust_s.encode_utf16().collect::<Vec<u16>>());
+                        HOOK_PRE_NEXT_HANDLE.with(|c| c.set(prev_next));
+                        return (r.0, None);
+                    }
+                }
+            }
+            (js_to_jobject(v, objects).0, None)
+        }
+        (DeferredJniReturn::Boolean, Some(v)) => (u64::from(js_to_bool(&v)), None),
+        (DeferredJniReturn::Byte, Some(v)) => ((js_to_i64(&v) as i8) as i64 as u64, None),
+        (DeferredJniReturn::Char, Some(v)) => (u64::from(js_to_i64(&v) as u16), None),
+        (DeferredJniReturn::Short, Some(v)) => ((js_to_i64(&v) as i16) as i64 as u64, None),
+        (DeferredJniReturn::Int, Some(v)) => ((js_to_i64(&v) as i32) as i64 as u64, None),
+        (DeferredJniReturn::Long, Some(v)) => (js_to_i64(&v) as u64, None),
+        (DeferredJniReturn::Float, Some(v)) => {
+            let bits = u64::from((js_to_f64(&v) as f32).to_bits());
+            (bits, Some((false, bits)))
+        }
+        (DeferredJniReturn::Double, Some(v)) => {
+            let bits = js_to_f64(&v).to_bits();
+            (bits, Some((true, bits)))
+        }
+        (DeferredJniReturn::Float, None) => (0, Some((false, 0))),
+        (DeferredJniReturn::Double, None) => (0, Some((true, 0))),
+        (_, None) => (0, None),
+    };
+    HOOK_PRE_NEXT_HANDLE.with(|c| c.set(prev_next));
+    out
 }
 
 /// RAII 守卫：在 Rust 调入 Unicorn 执行期间暴露当前线程的 QuickJS `JSContext`
@@ -318,6 +634,33 @@ impl JsJniHandler {
             return false;
         };
 
+        if DEFER_JS_MODE.with(Cell::get) {
+            if DEFERRED_JS_CALL.with(|c| c.borrow().is_some()) {
+                return true;
+            }
+            let snap_args = args
+                .iter()
+                .map(|a| DeferredJsArg::from_jvalue(a, ctx_jni.objects))
+                .collect();
+            let call = DeferredJsCall {
+                target: DeferredJsTarget::Hook {
+                    hook_id,
+                    func: pfn,
+                    norm_cls,
+                    decl_cls,
+                    name: method.name.clone(),
+                    sig: method.sig.clone(),
+                    is_static: method.is_static,
+                    this_obj: obj,
+                    args: snap_args,
+                },
+                pre_next_handle: ctx_jni.objects.next_handle(),
+            };
+            DEFERRED_JS_CALL.with(|c| *c.borrow_mut() = Some(call));
+            crate::jni::env::set_last_jni_hook_id(Some(hook_id));
+            return true;
+        }
+
         // SAFETY: `JsCtxGuard` 保证 `raw_ctx` 指向当前线程存活的 QuickJS 上下文
         let js_ctx: Ctx<'js> = unsafe { Ctx::from_raw(raw_ctx) };
         let _obj_guard = ActiveObjectsGuard::enter(ctx_jni.objects);
@@ -396,6 +739,31 @@ impl JsJniHandler {
         let Some(pfn) = self.table.borrow().unhandled.clone() else {
             return false;
         };
+
+        if DEFER_JS_MODE.with(Cell::get) {
+            if DEFERRED_JS_CALL.with(|c| c.borrow().is_some()) {
+                return false;
+            }
+            let snap_args = args
+                .iter()
+                .map(|a| DeferredJsArg::from_jvalue(a, ctx_jni.objects))
+                .collect();
+            let call = DeferredJsCall {
+                target: DeferredJsTarget::Unhandled {
+                    func: pfn,
+                    kind: kind.to_string(),
+                    norm_cls,
+                    this_obj: obj,
+                    name: method.name.clone(),
+                    sig: method.sig.clone(),
+                    is_static: method.is_static,
+                    args: snap_args,
+                },
+                pre_next_handle: ctx_jni.objects.next_handle(),
+            };
+            DEFERRED_JS_CALL.with(|c| *c.borrow_mut() = Some(call));
+            return true;
+        }
 
         // SAFETY: `JsCtxGuard` 保证 `raw_ctx` 指向当前线程存活的 QuickJS 上下文
         let js_ctx: Ctx<'js> = unsafe { Ctx::from_raw(raw_ctx) };
@@ -547,6 +915,17 @@ fn js_to_jobject_inner<'js>(val: Value<'js>, objects: &mut ObjectTable) -> JObje
             return objects.add_char_array(chars);
         }
     }
+    if let Ok(ta) = TypedArray::<i16>::from_value(val.clone()) {
+        if let Some(raw) = ta.as_bytes() {
+            let shorts: Vec<i16> = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| i16::from_le_bytes(c))
+                .collect();
+            return objects.add_short_array(shorts);
+        }
+    }
     if let Ok(ta) = TypedArray::<i32>::from_value(val.clone()) {
         if let Some(raw) = ta.as_bytes() {
             let ints: Vec<i32> = raw
@@ -567,6 +946,28 @@ fn js_to_jobject_inner<'js>(val: Value<'js>, objects: &mut ObjectTable) -> JObje
                 .map(|&c| i64::from_le_bytes(c))
                 .collect();
             return objects.add_long_array(longs);
+        }
+    }
+    if let Ok(ta) = TypedArray::<f32>::from_value(val.clone()) {
+        if let Some(raw) = ta.as_bytes() {
+            let floats: Vec<f32> = raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&c| f32::from_le_bytes(c))
+                .collect();
+            return objects.add_float_array(floats);
+        }
+    }
+    if let Ok(ta) = TypedArray::<f64>::from_value(val.clone()) {
+        if let Some(raw) = ta.as_bytes() {
+            let doubles: Vec<f64> = raw
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|&c| f64::from_le_bytes(c))
+                .collect();
+            return objects.add_double_array(doubles);
         }
     }
     if let Some(arr) = val.as_array() {
@@ -1517,6 +1918,50 @@ impl JniHandler for JsJniHandler {
         out
     }
 
+    fn set_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        field: &FieldDesc,
+        value: JValue,
+    ) {
+        // Keep the local `Custom` object coherent, then forward the write so a host that owns
+        // the real Java object (e.g. a co-emulating DEX VM) sees it.
+        if let Some(crate::jni::JObject::Custom { fields, .. }) = ctx.objects.get_mut(obj) {
+            fields.insert(field.name.clone(), value);
+        }
+        let cls = ctx
+            .objects
+            .object_class_name(obj)
+            .map(str::to_string)
+            .unwrap_or_else(|| field.class_name.clone());
+        let pseudo = MethodDesc {
+            class_name: field.class_name.clone(),
+            name: field.name.clone(),
+            sig: field.sig.clone(),
+            is_static: false,
+        };
+        let kind = set_field_kind(&field.sig, false);
+        self.invoke_js(ctx, kind, &cls, Some(obj), &pseudo, &[value], |_, _, _| {});
+    }
+
+    fn set_static_field(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+        field: &FieldDesc,
+        value: JValue,
+    ) {
+        let pseudo = MethodDesc {
+            class_name: field.class_name.clone(),
+            name: field.name.clone(),
+            sig: field.sig.clone(),
+            is_static: true,
+        };
+        let kind = set_field_kind(&field.sig, true);
+        self.invoke_js(ctx, kind, class_name, None, &pseudo, &[value], |_, _, _| {});
+    }
+
     fn on_unhandled_static_field(
         &mut self,
         ctx: &mut JniContext<'_>,
@@ -1561,5 +2006,29 @@ impl JniHandler for JsJniHandler {
             return out;
         }
         None
+    }
+}
+
+/// The JNI `Set*Field` / `SetStatic*Field` function name for a field signature.
+fn set_field_kind(sig: &str, is_static: bool) -> &'static str {
+    match (sig.as_bytes().first(), is_static) {
+        (Some(b'Z'), false) => "SetBooleanField",
+        (Some(b'B'), false) => "SetByteField",
+        (Some(b'C'), false) => "SetCharField",
+        (Some(b'S'), false) => "SetShortField",
+        (Some(b'I'), false) => "SetIntField",
+        (Some(b'J'), false) => "SetLongField",
+        (Some(b'F'), false) => "SetFloatField",
+        (Some(b'D'), false) => "SetDoubleField",
+        (_, false) => "SetObjectField",
+        (Some(b'Z'), true) => "SetStaticBooleanField",
+        (Some(b'B'), true) => "SetStaticByteField",
+        (Some(b'C'), true) => "SetStaticCharField",
+        (Some(b'S'), true) => "SetStaticShortField",
+        (Some(b'I'), true) => "SetStaticIntField",
+        (Some(b'J'), true) => "SetStaticLongField",
+        (Some(b'F'), true) => "SetStaticFloatField",
+        (Some(b'D'), true) => "SetStaticDoubleField",
+        (_, true) => "SetStaticObjectField",
     }
 }

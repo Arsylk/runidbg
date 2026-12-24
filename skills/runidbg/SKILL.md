@@ -2,7 +2,7 @@
 name: runidbg
 description: >-
   Reverse-engineer, emulate, trace, and deobfuscate Android ARM64 (aarch64)
-  native shared libraries (.so) using runidbg v0.7.0 (runidbg-cli, QuickJS
+  native shared libraries (.so) using runidbg v0.7.1 (runidbg-cli, QuickJS
   scripting, MCP server, and runidbg-zygisk on-device Unicorn/QBDI tracer).
   Use when emulating Android .so libraries offline, capturing live on-device
   traces with register/memory/string filters or hot-controlled probes, or
@@ -13,7 +13,7 @@ description: >-
 
 # runidbg — Android ARM64 Emulation & Trace Analysis Skill
 
-Use `runidbg` (v0.7.0) to analyze stripped, obfuscated, or VMP-protected **Android ARM64 (`aarch64`) `.so` libraries** through a repeatable, evidence-driven workflow—either **100% offline** on macOS/Linux or **on-device** via `runidbg-zygisk` / Frida `librunidbg_agent.so`.
+Use `runidbg` (v0.7.1) to analyze stripped, obfuscated, or VMP-protected **Android ARM64 (`aarch64`) `.so` libraries** through a repeatable, evidence-driven workflow—either **100% offline** on macOS/Linux or **on-device** via `runidbg-zygisk` / Frida `librunidbg_agent.so`.
 
 ---
 
@@ -22,6 +22,7 @@ Use `runidbg` (v0.7.0) to analyze stripped, obfuscated, or VMP-protected **Andro
 | Target Characteristics | Recommended Mode | Entry Reference |
 |---|---|---|
 | Self-contained `.so` (`libc`/`libdl`/`libm`/`liblog`, few Android framework deps) | **Offline QuickJS Emulation** (`runidbg-cli run --freeze-layout`) | [references/js-emulation.md](./references/js-emulation.md) |
+| Mixed Java/DEX + ARM64 `.so` requiring bidirectional JNI & shared filesystem | **Unified Java+Native Session** (`dexrs eval <apk> --script solve.js` or `dexrs unpack <apk> -o <dir> --script hooks.js` via `dexrs-vm-emulator` skill, backed by two-process shared `tmpfs` VFS `emu.vfs.mountRoot`) | [references/js-emulation.md](./references/js-emulation.md) |
 | Tightly coupled to `libsscronet.so`, Binder/TEE/Keystore, live ART objects, or kernel signal stacks (`SIGRTMAX` + `siglongjmp`) | **On-Device Hybrid Tracing** (`runidbg-zygisk` + `scripts/zygisk-trace.sh`) | [references/zygisk-ondevice.md](./references/zygisk-ondevice.md) |
 | Already have `.rtrace` / `.trace` (+ `.ext`) / `.rtape` files | **Offline 4-Stage Trace Funnel** (`runidbg-cli` or `runidbg-cli mcp`) | [references/cli-reference.md](./references/cli-reference.md) |
 
@@ -78,7 +79,8 @@ Pick the exact playbook for what Stage 1 uncovered (full command recipes in [ref
    - `emu.jni.newObject(cls, fields)` accepts JNI handles (`newIntArray`/`newCharArray`/`newByteArray`/`newString`), JS strings, `TypedArray`s (`Uint8Array`/`Uint16Array`/`Int32Array`/`BigInt64Array`), numbers, booleans, and `BigInt`s; child object fields are kept alive by container reachability (cascade-reclaimed when the parent is freed) so native `GetObjectField` / `Get*Field` reads them directly. Use `emu.jni.setField(obj, name, val, sig?)` / `setStaticField(cls, name, val, sig?)` when an explicit JNI signature (e.g. `"[C"` from a JS string, or plain JS `Array` like `[1, 2, 3]` with `"[I"`) is needed.
    - `emu.jni.getBytes(ref)` (`Uint8Array | null`), `getChars(ref)` (`Uint16Array | null`), `getCharArray(ref)` (`string`), `getInts(ref)`, and `getLongs(ref)` read **both JS-created and native-created** (`NewByteArray` / `NewCharArray` / `Set*ArrayRegion` / `Release*ArrayElements`) arrays, including inside reentrant hooks. If a reader returns `null`, call `emu.jni.describeObject(ref)` first to verify the actual object kind (e.g. `kind: "directBuffer"` vs `kind: "byte[]"`, or an un-released `GetByteArrayElements` buffer).
    - `[C` (`jcharArray`) is fully supported across JNIEnv slots (`NewCharArray`, `Get/ReleaseCharArrayElements` including `JNI_COMMIT`, `Get/SetCharArrayRegion` with OOB exceptions, `GetPrimitiveArrayCritical`, `[[C`, `Cloneable`/`Serializable`), built-in Java methods (`String.toCharArray`/`getChars`/`valueOf([CII)`/`copyValueOf`, `StringBuilder`, `System.arraycopy`, `Arrays.copyOf`/`copyOfRange`/`equals`/`fill`, `array.clone()`), and JS field/method hooks (`[C` fields and `()[C` methods auto-convert returned JS strings to `jcharArray`). Prefer `emu.jni.hookField` / `emu.jni.hookMethod` over raw vtable hooking.
-4. **Nanosecond virtual clock & byte-exact stock C `zlib 1.4` HLE**:
+4. **Unified RW VFS (`mountRoot` + whiteouts + `/data/data` alias), nanosecond virtual clock & stock C `zlib 1.4` HLE**:
+   - Back guest filesystem reads/writes onto a confined host RW directory (such as a shared `/dev/shm` `tmpfs` `rootfs/` in two-process `dexrs` co-emulation) with `emu.vfs.mountRoot(hostDir)`, hide paths with `emu.vfs.hide(path)` (whiteout returning `ENOENT`), mutate/inspect via `emu.vfs.{unlink,mkdir,exists,listDir,setPackageName}` (canonicalizes `/data/data/<pkg>` → `/data/user/0/<pkg>`). All `emu.vfs.*` operations use re-entrancy-safe `with_uc` borrowing and are safe to invoke inside hooks/callbacks during active emulation.
    - Control deterministic time at exact nanosecond resolution via `Emu.create({ timeNs, timeMs, timeSecs, clockStepNs, bootTimeNs, realtimeOffsetNs, realClock })` or `emu.vfs.setTimeNanos(ns)` / `setClockStepNanos(0n)` / `advanceTimeNanos(delta)` / `emu.vfs.timeInfo()` (or MCP `emu_set_time` / `emu_get_time`) — synchronized across syscalls, HLE libc, built-in JNI clocks, snapshots, and `.rtape`.
    - Built-in `zlib` HLE (`compress*`/`uncompress*`/`deflate*`/`inflate*`/`crc32`/`adler32`) compiles stock C `zlib 1.4` statically (`-DZ_PREFIX`) with Android/Linux gzip `OS_CODE = 0x03`, matching Android `libz.so` byte-for-byte across macOS/Linux/Windows.
 5. **Trace level & `.ext` pairing**:

@@ -540,6 +540,11 @@ pub fn jni_method_name_by_offset(byte_offset: u64) -> Option<&'static str> {
     JNI_VTABLE_NAMES.get(idx).copied().flatten()
 }
 
+/// The name of `JNINativeInterface` function `slot`.
+pub fn jni_function_name(slot: usize) -> Option<&'static str> {
+    JNI_VTABLE_NAMES.get(slot).copied().flatten()
+}
+
 /// JNI 1.6 `JNINativeInterface` 完整 233 项索引表（index 0..=232）
 const JNI_VTABLE_NAMES: &[Option<&str>] = &[
     None, // 0: reserved0

@@ -140,6 +140,9 @@ impl EmuSnapshot {
         if let Some(ref fd_snap) = self.vfs_fds {
             vfs.restore_fd_snapshot(fd_snap);
         }
+        // 回滚后重新同步 `/proc/<pid>/status` 信号掩码镜像（SigBlk/SigIgn/SigCgt）。
+        let sig = trampolines.signal_summary();
+        vfs.set_signal_summary(sig.0, sig.1, sig.2);
         Ok(())
     }
 

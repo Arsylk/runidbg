@@ -19,10 +19,11 @@ use crate::backend::kvm_backend::KvmCpu;
 use crate::backend::ExternalBackend;
 use crate::backend::{
     capture_generic_context, restore_generic_context, BackendKind, BackendWithData, CpuBackend,
-    CpuEngine, RunStopReason, SVC_IMM_HLE_TRAMPOLINE, SVC_IMM_JNI_TRAMPOLINE, SVC_IMM_RET_MAGIC,
-    SVC_IMM_SYSCALL,
+    CpuEngine, RunStopReason, SVC_IMM_HLE_BY_INDEX, SVC_IMM_HLE_TRAMPOLINE, SVC_IMM_JNI_TRAMPOLINE,
+    SVC_IMM_RET_MAGIC, SVC_IMM_SYSCALL,
 };
-use crate::cpu::{CpuContext, RET_MAGIC_ADDR};
+use crate::calllog::{self, CallLog};
+use crate::cpu::{CpuContext, CpuSnapshot, RET_MAGIC_ADDR};
 use crate::crash::{BreadcrumbRing, CrashReport};
 use crate::diag::EnvDiag;
 use crate::error::{EmuError, EmuResult};
@@ -30,8 +31,8 @@ use crate::jni::env::{JNI_TRAMPOLINE_BASE, JNI_TRAMPOLINE_SIZE};
 use crate::jni::{DefaultJniHandler, JObjectRef, JniHandler, JniVm};
 #[cfg(feature = "apk")]
 use crate::loader::ApkPackage;
-use crate::loader::trampoline::{TRAMPOLINE_BASE, TRAMPOLINE_SIZE};
-use crate::loader::{dispatch_trampoline_slot, DynamicLinker, LoadedModule, TrampolineTable};
+use crate::loader::trampoline::{PendingDlopen, TRAMPOLINE_BASE, TRAMPOLINE_SIZE};
+use crate::loader::{DynamicLinker, LoadedModule, TrampolineTable};
 use crate::memory::MemoryManager;
 use crate::os::{
     attach_syscall_hook_with_interceptor, dispatch_syscall, DeviceProfile, VirtualFs,
@@ -41,6 +42,9 @@ use crate::tape::{
     is_zero_page, Tape, TapeCheckpointInfo, TapeFullState, TapeMeta, TapeSelector, TapeSummary,
 };
 use crate::tracer::{BinaryTracer, TraceLevel};
+use crate::os::threads::{default_thread_mode_for, ThreadBudget, ThreadMode};
+
+mod thread_run;
 
 /// 默认模拟堆基址与大小（32MB）
 pub const DEFAULT_HEAP_BASE: u64 = 0x5000_0000;
@@ -57,10 +61,68 @@ pub struct EmuState {
     pub trampolines: TrampolineTable,
     pub jni: JniVm,
     pub tracer: BinaryTracer,
+    /// Log of the guest's library, JNI and system calls.
+    pub calls: CallLog,
     pub syscall_interceptor: Option<SyscallInterceptor>,
     pub manual_stop: bool,
     /// 二期时间旅行 Hook 触发 `emu_stop()` 时置位，防止同一 PC 后续的 HLE/JNI Code Hook 二次执行
     pub(crate) tt_stopped_at_pc: bool,
+    /// 脚本层启用后，可能触发 JS `JniHandler` 的 JNI 跳板槽位会在 Unicorn Hook 中暂停并交由外层循环在释放借用后分发（支持可重入 `emu.call` / `emu.load`）
+    pub(crate) jni_defer_handler_slots: bool,
+    /// 最近一次因延迟 JNI 分发而暂停的跳板地址
+    pub(crate) pending_jni_slot: Option<u64>,
+}
+
+/// 单步推进 `AndroidEmulator::step_call_until_stop` 的返回状态
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallStep {
+    /// 目标函数执行完毕（到达 `RET_MAGIC_ADDR` 或触发 `manual_stop`），携带 `X0`
+    Returned(u64),
+    /// Unicorn 在可能触发 `JniHandler` 的 JNI 跳板槽位 `slot_addr` 处安全暂停，等待外层循环分发并从 `LR` 恢复执行
+    PendingJniSlot(u64),
+}
+
+/// 消费 `TrampolineTable` 中最近一次 HLE 跳板产生的追踪事件并写入 `BinaryTracer`（供前置跳板 Hook 与延后 `attach` 分发共用）
+pub(crate) fn flush_trampoline_hle_trace_events(uc: &mut Unicorn<'_, EmuState>) {
+    let (evs, len) = uc.get_data_mut().trampolines.drain_hle_events();
+    if len > 0 && uc.get_data().tracer.is_active() {
+        let record_payload = uc.get_data().tracer.level() == TraceLevel::Full;
+        for ev in evs.into_iter().take(len).flatten() {
+            if record_payload
+                && ev.kind == crate::tracer::ExtKind::HleMemcpy
+                && ev.dst != 0
+                && ev.len > 0
+            {
+                let mut copy_buf = [0u8; crate::tracer::MAX_HLE_MEM_WRITE_PAYLOAD_BYTES];
+                let n = (ev.len as usize).min(crate::tracer::MAX_HLE_MEM_WRITE_PAYLOAD_BYTES);
+                let copy_len = if uc.mem_read(ev.dst, &mut copy_buf[..n]).is_ok() {
+                    n
+                } else {
+                    0
+                };
+                let tracer = &mut uc.get_data_mut().tracer;
+                tracer.record_hle_event(ev);
+                if copy_len > 0 {
+                    tracer.record_mem_write_slice(ev.dst, &copy_buf[..copy_len], ev.caller_pc);
+                }
+            } else {
+                let tracer = &mut uc.get_data_mut().tracer;
+                tracer.record_hle_event(ev);
+                if record_payload
+                    && ev.kind == crate::tracer::ExtKind::HleMemset
+                    && ev.dst != 0
+                    && ev.len > 0
+                {
+                    tracer.record_mem_fill_bytes(
+                        ev.dst,
+                        ev.subop_or_byte,
+                        ev.len as usize,
+                        ev.caller_pc,
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn attach_builtin_code_hooks(uc: &mut Unicorn<'static, EmuState>) -> EmuResult<(UcHookId, UcHookId)> {
@@ -71,50 +133,8 @@ fn attach_builtin_code_hooks(uc: &mut Unicorn<'static, EmuState>) -> EmuResult<(
             if uc.get_data().tt_stopped_at_pc {
                 return;
             }
-            dispatch_trampoline_slot(uc, addr, &mut |s| (&mut s.trampolines, &mut s.mem, &mut s.vfs));
-            let (evs, len) = uc.get_data_mut().trampolines.drain_hle_events();
-            if len > 0 && uc.get_data().tracer.is_active() {
-                let record_payload = uc.get_data().tracer.level() == TraceLevel::Full;
-                for ev in evs.into_iter().take(len).flatten() {
-                    if record_payload
-                        && ev.kind == crate::tracer::ExtKind::HleMemcpy
-                        && ev.dst != 0
-                        && ev.len > 0
-                    {
-                        let mut copy_buf = [0u8; crate::tracer::MAX_HLE_MEM_WRITE_PAYLOAD_BYTES];
-                        let n = (ev.len as usize)
-                            .min(crate::tracer::MAX_HLE_MEM_WRITE_PAYLOAD_BYTES);
-                        let copy_len = if uc.mem_read(ev.dst, &mut copy_buf[..n]).is_ok() {
-                            n
-                        } else {
-                            0
-                        };
-                        let tracer = &mut uc.get_data_mut().tracer;
-                        tracer.record_hle_event(ev);
-                        if copy_len > 0 {
-                            tracer.record_mem_write_slice(
-                                ev.dst,
-                                &copy_buf[..copy_len],
-                                ev.caller_pc,
-                            );
-                        }
-                    } else {
-                        let tracer = &mut uc.get_data_mut().tracer;
-                        tracer.record_hle_event(ev);
-                        if record_payload
-                            && ev.kind == crate::tracer::ExtKind::HleMemset
-                            && ev.dst != 0
-                            && ev.len > 0
-                        {
-                            tracer.record_mem_fill_bytes(
-                                ev.dst,
-                                ev.subop_or_byte,
-                                ev.len as usize,
-                                ev.caller_pc,
-                            );
-                        }
-                    }
-                }
+            if calllog::dispatch_trampoline(uc, addr) {
+                flush_trampoline_hle_trace_events(uc);
             }
         },
     )?;
@@ -125,9 +145,14 @@ fn attach_builtin_code_hooks(uc: &mut Unicorn<'static, EmuState>) -> EmuResult<(
             if uc.get_data().tt_stopped_at_pc {
                 return;
             }
-            crate::jni::env::dispatch_jni_slot_with_clock(uc, addr, &mut |s| {
-                (&mut s.jni, &mut s.mem, &mut s.vfs)
-            });
+            if uc.get_data().jni_defer_handler_slots
+                && crate::jni::env::is_handler_jni_slot(addr)
+            {
+                uc.get_data_mut().pending_jni_slot = Some(addr);
+                let _ = uc.emu_stop();
+                return;
+            }
+            calllog::dispatch_jni(uc, addr);
         },
     )?;
     Ok((tramp_id, jni_id))
@@ -151,6 +176,8 @@ pub struct AndroidEmulatorBuilder {
     trace_capacity: usize,
     trace_level: TraceLevel,
     auto_attach_trace: bool,
+    thread_mode: Option<ThreadMode>,
+    thread_budget: ThreadBudget,
 }
 
 impl Default for AndroidEmulatorBuilder {
@@ -178,6 +205,8 @@ impl AndroidEmulatorBuilder {
             trace_capacity: 65_536,
             trace_level: TraceLevel::RegDelta,
             auto_attach_trace: false,
+            thread_mode: None,
+            thread_budget: ThreadBudget::default(),
         }
     }
 
@@ -272,6 +301,19 @@ impl AndroidEmulatorBuilder {
     }
 
     /// 构建并初始化完整的 `AndroidEmulator` 实例
+    /// When created guest threads run (default: [`crate::os::threads::default_thread_mode`],
+    /// i.e. CLI `--threads` / `RUNIDBG_THREADS` / built-in default).
+    pub fn thread_mode(mut self, mode: ThreadMode) -> Self {
+        self.thread_mode = Some(mode);
+        self
+    }
+
+    /// Budget for threads run at safe points.
+    pub fn thread_budget(mut self, budget: ThreadBudget) -> Self {
+        self.thread_budget = budget;
+        self
+    }
+
     pub fn build(self) -> EmuResult<AndroidEmulator> {
         if self.auto_attach_trace && !self.backend.supports_trace() {
             return Err(EmuError::Backend(format!(
@@ -285,6 +327,8 @@ impl AndroidEmulatorBuilder {
         let mut jni = JniVm::new(self.jni_handler).with_package_name(&self.package_name);
         jni.diag = vfs.diag().clone();
         jni.breadcrumbs = vfs.breadcrumbs().clone();
+        // Captured before the profile is consumed below; pins the synthetic libart.so OAT version.
+        let oat_version = self.device_profile.as_ref().and_then(|p| p.oat_version());
         if let Some(profile) = self.device_profile {
             vfs.apply_device_profile(profile.clone());
             jni.set_device_profile(profile);
@@ -316,9 +360,12 @@ impl AndroidEmulatorBuilder {
             trampolines: TrampolineTable::new(),
             jni: JniVm::default(),
             tracer: BinaryTracer::new_in_memory(0),
+            calls: CallLog::default(),
             syscall_interceptor: None,
             manual_stop: false,
             tt_stopped_at_pc: false,
+            jni_defer_handler_slots: false,
+            pending_jni_slot: None,
         };
         let mut engine: CpuEngine<EmuState> = match self.backend {
             BackendKind::Unicorn => CpuEngine::Unicorn(Unicorn::new_with_data(
@@ -380,12 +427,22 @@ impl AndroidEmulatorBuilder {
             }
         };
 
-        // 1. 初始化堆、CPU(NEON + TLS)、HLE 跳板区与 JNI 虚函数表
+        // 1. 初始化堆、CPU(NEON + TLS)、HLE 跳板区、JNI 虚函数表与系统库 ELF64 桩镜像
         mem.init_heap(&mut engine)?;
         let cpu = CpuContext::init(&mut engine, &mut mem)?;
         trampolines.errno_addr = cpu.errno_addr;
         trampolines.init(&mut engine, &mut mem)?;
         jni.init(&mut engine, &mut mem)?;
+        let errno_addr = trampolines.errno_addr;
+        crate::loader::sys_stubs::install_system_stub_elfs(
+            &mut engine,
+            &mut mem,
+            &mut trampolines,
+            &mut vfs,
+            &self.sysroot_dirs,
+            errno_addr,
+            oat_version,
+        )?;
 
         // 2. 注入完整状态到后端 UserData
         let state = engine.get_data_mut();
@@ -404,12 +461,23 @@ impl AndroidEmulatorBuilder {
                 uc,
                 |s| (&mut s.mem, &mut s.vfs),
                 |uc, nr, args| {
-                    let mut cb = uc.get_data_mut().syscall_interceptor.take()?;
-                    let res = cb(uc, nr, args);
-                    if uc.get_data().syscall_interceptor.is_none() {
-                        uc.get_data_mut().syscall_interceptor = Some(cb);
+                    let custom = uc.get_data_mut().syscall_interceptor.take().and_then(|mut cb| {
+                        let res = cb(uc, nr, args);
+                        if uc.get_data().syscall_interceptor.is_none() {
+                            uc.get_data_mut().syscall_interceptor = Some(cb);
+                        }
+                        res
+                    });
+                    if !uc.get_data().calls.is_active() {
+                        return custom;
                     }
-                    res
+                    let pc = uc.reg_read(RegisterARM64::PC).unwrap_or(0).wrapping_sub(4);
+                    Some(calllog::dispatch_svc(uc, nr, pc, |uc| match custom {
+                        Some(ret) => ret,
+                        None => dispatch_syscall(uc, nr, *args, &mut |s: &mut EmuState| {
+                            (&mut s.mem, &mut s.vfs)
+                        }) as u64,
+                    }))
                 },
             )?;
             let (t_id, j_id) = attach_builtin_code_hooks(uc)?;
@@ -422,6 +490,12 @@ impl AndroidEmulatorBuilder {
         for dir in &self.sysroot_dirs {
             linker.add_search_path(dir);
         }
+        // A guest `dlopen` of a library not loaded yet searches the same directories.
+        engine
+            .get_data_mut()
+            .trampolines
+            .dlopen_search_paths
+            .extend(self.sysroot_dirs.iter().cloned());
 
         let mut emu = AndroidEmulator {
             engine,
@@ -435,7 +509,14 @@ impl AndroidEmulatorBuilder {
             exec_timeout_us: 0,
             max_instructions: 0,
             last_crash: None,
+            threads: thread_run::ThreadRunState::new(
+                self.thread_mode
+                    .unwrap_or_else(|| default_thread_mode_for(self.backend)),
+                self.thread_budget,
+            ),
         };
+        let mode = emu.threads.mode;
+        emu.set_thread_mode(mode);
 
         if self.auto_attach_trace {
             emu.attach_tracer(0, u64::MAX)?;
@@ -461,6 +542,8 @@ pub struct AndroidEmulator {
     exec_timeout_us: u64,
     max_instructions: usize,
     last_crash: Option<CrashReport>,
+    /// Safe-point guest thread execution state (see [`crate::os::threads`]).
+    threads: thread_run::ThreadRunState,
 }
 
 impl AndroidEmulator {
@@ -501,8 +584,69 @@ impl AndroidEmulator {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "target.so".to_string());
-        let bytes = std::fs::read(path_ref)?;
+        let bytes = match std::fs::read(path_ref) {
+            Ok(bytes) => bytes,
+            // Not a host file: a path of the guest's file system, or of a library that is loaded
+            // already and whose file the emulator never had (packers load their engine again by
+            // its path on the device).
+            Err(e) => {
+                let guest = path_ref.to_string_lossy();
+                if let Some(bytes) = self
+                    .engine
+                    .get_data()
+                    .vfs
+                    .read_overlay_or_rw(&guest)
+                    .filter(|b| b.starts_with(b"\x7fELF"))
+                {
+                    return self.load_guest_library(&guest, &bytes, run_init_array);
+                }
+                return self.linker.get_module(&guest).cloned().ok_or(e.into());
+            }
+        };
         self.load_library_bytes(&name, &bytes, run_init_array)
+    }
+
+    /// Loads a library from its content and its path in the guest's file system.
+    fn load_guest_library(
+        &mut self,
+        guest_path: &str,
+        bytes: &[u8],
+        run_init_array: bool,
+    ) -> EmuResult<LoadedModule> {
+        let name = guest_path.rsplit('/').next().unwrap_or(guest_path);
+        let prev_loaded = self.linker.load_order().len();
+        let module = self.load_library_bytes(name, bytes, false)?;
+        self.set_module_guest_path(&module, guest_path);
+        if run_init_array {
+            let init_fns = self.init_functions_since(prev_loaded);
+            for init_fn in init_fns {
+                let _ = self.call_address(init_fn, &[]);
+            }
+        }
+        Ok(module)
+    }
+
+    /// The constructors of the modules loaded after the first `prev_loaded`, dependencies first.
+    fn init_functions_since(&self, prev_loaded: usize) -> Vec<u64> {
+        self.linker.load_order()[prev_loaded..]
+            .iter()
+            .filter_map(|m| self.linker.get_module(m))
+            .flat_map(|m| m.init_array.iter().copied())
+            .filter(|&addr| addr != 0)
+            .collect()
+    }
+
+    /// Records where `module` lies on the device (the path given to `System.load`), which decides
+    /// whether a guest `dlopen` finds it by file name. The first path recorded wins.
+    pub fn set_module_guest_path(&mut self, module: &LoadedModule, guest_path: &str) {
+        let path = self.engine.get_data().vfs.normalize_path(guest_path);
+        self.linker.set_module_guest_path(&module.name, &path);
+        if let Some(id) = self.linker.module_identity(&module.name).cloned() {
+            self.engine
+                .get_data_mut()
+                .trampolines
+                .set_module_identity(module.base_addr, id);
+        }
     }
 
     /// 手动执行指定模块的 `DT_INIT` / `.init_array` 构造器（配合 `load_library_with_init(..., false)` 使用）
@@ -570,18 +714,16 @@ impl AndroidEmulator {
                 .collect();
             let tramp = &mut self.engine.get_data_mut().trampolines;
             for entry in new_mods {
+                if let Some(id) = self.linker.module_identity(&entry.name) {
+                    tramp.set_module_identity(entry.base_addr, id.clone());
+                }
                 tramp.register_loaded_module(entry);
             }
         }
 
         if run_init_array {
             // 按依赖拓扑顺序依次执行所有新加载模块（含 DT_NEEDED 依赖）的 .init_array
-            let init_fns: Vec<u64> = self.linker.load_order()[prev_loaded..]
-                .iter()
-                .filter_map(|m| self.linker.get_module(m))
-                .flat_map(|m| m.init_array.iter().copied())
-                .filter(|&addr| addr != 0)
-                .collect();
+            let init_fns = self.init_functions_since(prev_loaded);
             for init_fn in init_fns {
                 let _ = self.call_address(init_fn, &[]);
             }
@@ -692,19 +834,129 @@ impl AndroidEmulator {
         self.engine.get_data().vfs.breadcrumbs()
     }
 
-    /// 调用任意指定地址的函数（重置 `LR = RET_MAGIC_ADDR`），返回 `X0`
-    pub fn call_address(&mut self, pc: u64, args: &[u64]) -> EmuResult<u64> {
-        self.cpu.prepare_call(&mut self.engine, args)?;
+    /// Loads the library a guest `dlopen` asked for (its `.init_array`, and `JNI_OnLoad` for a host
+    /// library, run on the emulator's call stack, below the interrupted frame), restores the
+    /// interrupted registers, and returns the caller's resume PC with the handle in `X0`
+    /// (`0` and `dlerror` set when the load fails).
+    fn service_pending_dlopen(&mut self, wanted: &PendingDlopen) -> EmuResult<u64> {
+        let snap = CpuSnapshot::capture(&self.engine)?;
+        let saved_cpu = self.cpu;
+        let saved_timeout = (self.exec_timeout_us, self.max_instructions);
+        // Run the nested load on a fresh stack window below the interrupted frame so the
+        // caller's frame survives.
+        let sp = self.engine.reg_read(RegisterARM64::SP)?;
+        self.cpu.stack_top = (sp.saturating_sub(0x4000)) & !0xF;
+        // Nested inside a running guest call: not a safe point for thread runs.
+        self.threads.host_call_nesting += 1;
+        let result = match wanted {
+            PendingDlopen::Host(host) => self.load_library(host).inspect(|module| {
+                let _ = self.call_jni_onload(module);
+            }),
+            PendingDlopen::Guest { path, bytes } => self.load_guest_library(path, bytes, true),
+        };
+        self.threads.host_call_nesting -= 1;
+        self.cpu = saved_cpu;
+        (self.exec_timeout_us, self.max_instructions) = saved_timeout;
+        snap.restore(&mut self.engine)?;
         {
             let st = self.engine.get_data_mut();
             st.manual_stop = false;
             st.tt_stopped_at_pc = false;
         }
-        self.last_crash = None;
+        let handle = match result {
+            Ok(module) => self
+                .engine
+                .get_data()
+                .trampolines
+                .dlopen_handle_of(&module.name)
+                .unwrap_or(0),
+            Err(e) => {
+                let path = match wanted {
+                    PendingDlopen::Host(host) => host.display().to_string(),
+                    PendingDlopen::Guest { path, .. } => path.clone(),
+                };
+                self.engine
+                    .get_data_mut()
+                    .trampolines
+                    .set_last_dlerror(format!("dlopen \"{path}\" failed: {e}"));
+                0
+            }
+        };
+        self.engine.reg_write(RegisterARM64::X0, handle)?;
+        calllog::finish_dlopen(&mut self.engine);
+        self.engine.reg_read(RegisterARM64::LR)
+    }
 
-        if self.engine.uses_svc_trampolines() {
-            return self.run_external_trap_loop(pc);
+    /// 启用或禁用延迟 JNI 处理器跳板分发（供脚本宿主在释放借用与 Unicorn 停机后安全支持可重入 `emu.call` / `emu.load`）
+    pub fn enable_deferred_jni_slots(&mut self, enabled: bool) {
+        self.engine.get_data_mut().jni_defer_handler_slots = enabled;
+    }
+
+    /// 映射目标 `.so`（含 `DT_NEEDED` 依赖）但不执行 `.init_array`，同时返回所有新增模块的初始化函数列表（供可重入脚本加载器逐个调度）
+    pub fn load_library_collect_inits(
+        &mut self,
+        path: impl AsRef<Path>,
+    ) -> EmuResult<(LoadedModule, Vec<u64>)> {
+        let prev_loaded = self.linker.load_order().len();
+        let module = self.load_library_with_init(path, false)?;
+        let init_fns = self.init_functions_since(prev_loaded);
+        Ok((module, init_fns))
+    }
+
+    /// 捕获当前 CPU 寄存器上下文与栈顶指针快照（供可重入嵌套调用保存外层现场）
+    pub fn capture_reentrant_frame(&mut self) -> EmuResult<(CpuSnapshot, CpuContext, u64, usize)> {
+        let snap = CpuSnapshot::capture(&self.engine)?;
+        let saved_cpu = self.cpu;
+        let saved_timeout = self.exec_timeout_us;
+        let saved_max_insns = self.max_instructions;
+        let sp = self.engine.reg_read(RegisterARM64::SP)?;
+        let new_top = sp.saturating_sub(0x4000) & !0xF;
+        if new_top < self.cpu.stack_base + 0x10000 {
+            return Err(EmuError::Backend(
+                "可重入调用栈空间不足（嵌套深度过大或 SP 异常）".to_string(),
+            ));
         }
+        self.cpu.stack_top = new_top;
+        Ok((snap, saved_cpu, saved_timeout, saved_max_insns))
+    }
+
+    /// 恢复 `capture_reentrant_frame` 保存的外层 CPU 现场
+    pub fn restore_reentrant_frame(
+        &mut self,
+        snap: CpuSnapshot,
+        saved_cpu: CpuContext,
+        saved_timeout: u64,
+        saved_max_insns: usize,
+    ) -> EmuResult<()> {
+        self.cpu = saved_cpu;
+        self.exec_timeout_us = saved_timeout;
+        self.max_instructions = saved_max_insns;
+        snap.restore(&mut self.engine)?;
+        let st = self.engine.get_data_mut();
+        st.manual_stop = false;
+        st.tt_stopped_at_pc = false;
+        st.pending_jni_slot = None;
+        Ok(())
+    }
+
+    /// 按完整 AAPCS64 约定准备一次函数调用（不立即启动执行，配合 [`Self::step_call_until_stop`] 使用）
+    pub fn prepare_call_address_aapcs(
+        &mut self,
+        pc: u64,
+        int_args: &[u64],
+        fp_args: &[u64],
+        stack_args: &[u64],
+    ) -> EmuResult<()> {
+        self.cpu
+            .prepare_call_aapcs(&mut self.engine, int_args, fp_args, stack_args)?;
+        {
+            let st = self.engine.get_data_mut();
+            st.manual_stop = false;
+            st.tt_stopped_at_pc = false;
+            st.pending_jni_slot = None;
+            st.calls.entry = pc;
+        }
+        self.last_crash = None;
 
         // 若处于时间旅行录制且已执行过先前调用，为本次新调用入口打边界关键帧（无缝支持多调用录制回放）
         if let Some(ref rec) = self.tt_recorder {
@@ -713,15 +965,37 @@ impl AndroidEmulator {
                 rec.record_call_boundary(&self.engine, &self.cpu, &self.linker)?;
             }
         }
+        Ok(())
+    }
 
-        let exec_res = {
-            let uc = self.engine.as_unicorn_mut().expect("Unicorn backend");
-            uc.emu_start(
-                pc,
-                RET_MAGIC_ADDR,
-                self.exec_timeout_us,
-                self.max_instructions,
-            )
+    /// 推进当前已准备好的调用直到到达 `RET_MAGIC_ADDR`、`manual_stop` 或触发延迟 JNI 处理器跳板。
+    pub fn step_call_until_stop(&mut self, mut start_pc: u64) -> EmuResult<CallStep> {
+        if self.engine.uses_svc_trampolines() {
+            return self.run_external_trap_loop(start_pc).map(CallStep::Returned);
+        }
+
+        let exec_res = loop {
+            let res = {
+                let uc = self.engine.as_unicorn_mut().expect("Unicorn backend");
+                uc.emu_start(
+                    start_pc,
+                    RET_MAGIC_ADDR,
+                    self.exec_timeout_us,
+                    self.max_instructions,
+                )
+            };
+            // A guest `dlopen` of a library not loaded yet stopped the run: load it here (outside the
+            // hook, with this call's registers saved), then resume the caller with the handle.
+            let pending_dlopen = self.engine.get_data_mut().trampolines.pending_dlopen.take();
+            if let (Ok(()), Some(wanted)) = (&res, pending_dlopen) {
+                start_pc = self.service_pending_dlopen(&wanted)?;
+                continue;
+            }
+            let pending_jni = self.engine.get_data_mut().pending_jni_slot.take();
+            if let (Ok(()), Some(slot_addr)) = (&res, pending_jni) {
+                return Ok(CallStep::PendingJniSlot(slot_addr));
+            }
+            break res;
         };
         if let Err(uc_err) = exec_res {
             if let Some(ref rec) = self.tt_recorder {
@@ -734,13 +1008,15 @@ impl AndroidEmulator {
                 self.engine.get_data().vfs.breadcrumbs(),
                 format!("Unicorn({uc_err:?})"),
             );
-            tracing::error!(
-                target: "runidbg::crash",
-                pc = format_args!("0x{:016x}", report.pc),
-                location = %report.pc_location,
-                reason = %report.reason,
-                "\n{report}"
-            );
+            if self.threads.active.is_none() {
+                tracing::error!(
+                    target: "runidbg::crash",
+                    pc = format_args!("0x{:016x}", report.pc),
+                    location = %report.pc_location,
+                    reason = %report.reason,
+                    "\n{report}"
+                );
+            }
             self.last_crash = Some(report.clone());
             return Err(EmuError::GuestCrash(Box::new(report)));
         }
@@ -761,13 +1037,15 @@ impl AndroidEmulator {
                     self.exec_timeout_us, self.max_instructions
                 ),
             );
-            tracing::warn!(
-                target: "runidbg::crash",
-                pc = format_args!("0x{:016x}", report.pc),
-                location = %report.pc_location,
-                reason = %report.reason,
-                "\n{report}"
-            );
+            if self.threads.active.is_none() {
+                tracing::warn!(
+                    target: "runidbg::crash",
+                    pc = format_args!("0x{:016x}", report.pc),
+                    location = %report.pc_location,
+                    reason = %report.reason,
+                    "\n{report}"
+                );
+            }
             self.last_crash = Some(report);
             return Err(EmuError::ExecutionTimeout {
                 pc: end_pc,
@@ -775,7 +1053,45 @@ impl AndroidEmulator {
                 max_instructions: self.max_instructions,
             });
         }
-        self.engine.reg_read(RegisterARM64::X0)
+        Ok(CallStep::Returned(self.engine.reg_read(RegisterARM64::X0)?))
+    }
+
+    /// 按完整 AAPCS64 约定调用指定地址，返回 `(X0, D0)`
+    pub fn call_address_aapcs(
+        &mut self,
+        pc: u64,
+        int_args: &[u64],
+        fp_args: &[u64],
+        stack_args: &[u64],
+    ) -> EmuResult<(u64, u64)> {
+        self.prepare_call_address_aapcs(pc, int_args, fp_args, stack_args)?;
+        let mut start_pc = pc;
+        loop {
+            match self.step_call_until_stop(start_pc)? {
+                CallStep::Returned(x0) => {
+                    let d0 = self.engine.reg_read(RegisterARM64::D0).unwrap_or(0);
+                    // Safe point: a top-level host call returned; run pending guest threads
+                    // (registers are restored afterwards, so X0/D0 stay intact).
+                    self.run_safe_point_threads();
+                    return Ok((x0, d0));
+                }
+                CallStep::PendingJniSlot(slot_addr) => {
+                    calllog::dispatch_jni(&mut self.engine, slot_addr);
+                    start_pc = self.engine.reg_read(RegisterARM64::LR)?;
+                }
+            }
+        }
+    }
+
+    /// 调用任意指定地址的函数（重置 `LR = RET_MAGIC_ADDR`），返回 `X0`
+    pub fn call_address(&mut self, pc: u64, args: &[u64]) -> EmuResult<u64> {
+        let (reg_args, stack_args) = if args.len() > 8 {
+            (&args[..8], &args[8..])
+        } else {
+            (args, &[][..])
+        };
+        let (x0, _) = self.call_address_aapcs(pc, reg_args, &[], stack_args)?;
+        Ok(x0)
     }
 
     /// 非 Unicorn 后端（Dynarmic / KVM / Hypervisor）统一的 `SVC #imm16` 外部调度循环
@@ -823,7 +1139,22 @@ impl AndroidEmulator {
                     SVC_IMM_RET_MAGIC => {
                         return self.engine.reg_read(RegisterARM64::X0);
                     }
+                    SVC_IMM_HLE_BY_INDEX => {
+                        // Synthetic system-library function body: continue at the HLE trampoline
+                        // slot `X16`, whose `svc #0x1001` then dispatches and returns to LR.
+                        let idx = self.engine.reg_read(RegisterARM64::X16)?;
+                        cur_pc = TRAMPOLINE_BASE.wrapping_add(idx.wrapping_mul(4));
+                    }
                     SVC_IMM_SYSCALL => {
+                        // A synthetic libc syscall-wrapper's in-image `svc #0` dispatches to its
+                        // HLE slot (identical result to the dispatcher body), returning to the
+                        // untouched LR. `svc #0` anywhere else is a real Linux syscall (so a
+                        // copied/relocated wrapper executes faithfully).
+                        let svc_addr = next_pc.wrapping_sub(4);
+                        if let Some(idx) = self.engine.get_data().mem.stub_svc_slot(svc_addr) {
+                            cur_pc = TRAMPOLINE_BASE.wrapping_add(idx.wrapping_mul(4));
+                            continue;
+                        }
                         let nr = self.engine.reg_read(RegisterARM64::X8)?;
                         let args = [
                             self.engine.reg_read(RegisterARM64::X0)?,
@@ -833,10 +1164,12 @@ impl AndroidEmulator {
                             self.engine.reg_read(RegisterARM64::X4)?,
                             self.engine.reg_read(RegisterARM64::X5)?,
                         ];
-                        let ret = dispatch_syscall(&mut self.engine, nr, args, &mut |s| {
-                            (&mut s.mem, &mut s.vfs)
+                        let ret = calllog::dispatch_svc(&mut self.engine, nr, svc_addr, |uc| {
+                            dispatch_syscall(uc, nr, args, &mut |s: &mut EmuState| {
+                                (&mut s.mem, &mut s.vfs)
+                            }) as u64
                         });
-                        self.engine.reg_write(RegisterARM64::X0, ret as u64)?;
+                        self.engine.reg_write(RegisterARM64::X0, ret)?;
                         if self.engine.get_data().manual_stop || self.engine.is_stop_requested() {
                             return self.engine.reg_read(RegisterARM64::X0);
                         }
@@ -847,11 +1180,15 @@ impl AndroidEmulator {
                         // 将 PC 置于槽位地址，以便检测 HLE 是否显式重定向了 PC
                         // （如 pthread_once / pthread_join / longjmp / dl_iterate_phdr / __system_property_read_callback）
                         self.engine.reg_write(RegisterARM64::PC, slot_addr)?;
-                        dispatch_trampoline_slot(&mut self.engine, slot_addr, &mut |s| {
-                            (&mut s.trampolines, &mut s.mem, &mut s.vfs)
-                        });
+                        calllog::dispatch_trampoline(&mut self.engine, slot_addr);
                         // 非 Unicorn 后端无 Trace Hook，立即清空 pending_hle_events 防止槽位累积
                         let _ = self.engine.get_data_mut().trampolines.drain_hle_events();
+                        if let Some(wanted) =
+                            self.engine.get_data_mut().trampolines.pending_dlopen.take()
+                        {
+                            cur_pc = self.service_pending_dlopen(&wanted)?;
+                            continue;
+                        }
                         if self.engine.get_data().manual_stop || self.engine.is_stop_requested() {
                             return self.engine.reg_read(RegisterARM64::X0);
                         }
@@ -864,11 +1201,7 @@ impl AndroidEmulator {
                     }
                     SVC_IMM_JNI_TRAMPOLINE => {
                         let slot_addr = next_pc.wrapping_sub(4);
-                        crate::jni::env::dispatch_jni_slot_with_clock(
-                            &mut self.engine,
-                            slot_addr,
-                            &mut |s| (&mut s.jni, &mut s.mem, &mut s.vfs),
-                        );
+                        calllog::dispatch_jni(&mut self.engine, slot_addr);
                         if self.engine.get_data().manual_stop || self.engine.is_stop_requested() {
                             return self.engine.reg_read(RegisterARM64::X0);
                         }
@@ -1209,6 +1542,9 @@ impl AndroidEmulator {
             d.jni = jni;
             if res.is_ok() {
                 d.vfs.restore_tape_state(vfs_state);
+                // 快照回滚后从跳板表重新同步 `/proc/<pid>/status` 信号掩码镜像，防止 SigBlk/SigIgn/SigCgt 过期。
+                let sig = d.trampolines.signal_summary();
+                d.vfs.set_signal_summary(sig.0, sig.1, sig.2);
                 d.manual_stop = false;
             }
         }
@@ -1616,6 +1952,22 @@ impl AndroidEmulator {
             .ok_or_else(|| EmuError::InvalidElf(format!("APK 中未找到 arm64-v8a 库: {lib_name}")))?
             .to_vec();
         self.load_library_bytes(lib_name, &bytes, run_init_array)
+    }
+
+    /// 修改已映射内存页的读写执行权限，同步更新 VMA 区间并刷新后端 TLB / JIT 缓存
+    pub fn mprotect(
+        &mut self,
+        addr: u64,
+        size: u64,
+        perms: unicorn_engine::unicorn_const::Prot,
+    ) -> EmuResult<()> {
+        let mut mem = std::mem::replace(
+            &mut self.engine.get_data_mut().mem,
+            MemoryManager::new(0, 0),
+        );
+        let res = mem.mprotect(&mut self.engine, addr, size, perms);
+        self.engine.get_data_mut().mem = mem;
+        res
     }
 
     pub fn tracer(&self) -> &BinaryTracer {

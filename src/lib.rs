@@ -1,4 +1,5 @@
 pub mod backend;
+pub mod calllog;
 pub mod cpu;
 pub mod crash;
 pub mod debug;
@@ -22,6 +23,7 @@ pub mod tracer;
 pub mod ui;
 
 pub use backend::{BackendKind, BackendWithData, CpuBackend};
+pub use calllog::{CallFilter, CallLogOptions};
 pub use emulator::{AndroidEmulator, AndroidEmulatorBuilder};
 pub use tape::{Tape, TapeCheckpointInfo, TapeSelector, TapeSummary, TapeTimelineInfo};
 pub use timetravel::{RecordConfig, TimeTravelPlayer, TimeTravelStop, WatchHit, WatchKind, Watchpoint};

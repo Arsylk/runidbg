@@ -670,11 +670,29 @@ impl ElfLoader {
         // 3. 解析 .dynsym 导出符号表
         let symbols = extract_dynsyms(&elf, base_addr);
 
-        // 4. 处理基础重定位 (.rela.dyn 与 .rela.plt)
-        let all_relocs = elf.dynrelas.iter().chain(elf.pltrelocs.iter());
-        for reloc in all_relocs {
+        // 4. 处理基础重定位 (.rela.dyn / .rel.dyn / .rela.plt / DT_ANDROID_REL[A] / DT_RELR)
+        let mut decoded: Vec<DecodedReloc> = elf
+            .dynrelas
+            .iter()
+            .chain(elf.dynrels.iter())
+            .chain(elf.pltrelocs.iter())
+            .map(|r| DecodedReloc {
+                r_offset: r.r_offset,
+                r_sym: r.r_sym,
+                r_type: r.r_type,
+                r_addend: r.r_addend,
+            })
+            .collect();
+        decoded.extend(extract_android_packed_relocs(uc, mem, &elf, base_addr)?);
+        for reloc in decoded {
             let patch_addr = base_addr + reloc.r_offset;
-            let addend = reloc.r_addend.unwrap_or(0);
+            let addend = match reloc.r_addend {
+                Some(a) => a,
+                None if matches!(reloc.r_type, R_AARCH64_RELATIVE | R_AARCH64_ABS64) => {
+                    mem.read_u64(uc, patch_addr).unwrap_or(0) as i64
+                }
+                None => 0,
+            };
 
             match reloc.r_type {
                 R_AARCH64_RELATIVE => {
@@ -693,6 +711,7 @@ impl ElfLoader {
                 _ => {}
             }
         }
+        apply_relr_relocations(uc, mem, &elf, base_addr)?;
 
         let needed = elf.libraries.iter().map(|s| s.to_string()).collect();
         let init_array = extract_init_array(uc, mem, &elf, base_addr)?;
@@ -816,6 +835,7 @@ pub(crate) fn map_pt_load_segments<B: CpuBackend + ?Sized>(
         }
     }
 
+    let mut min_start: Option<u64> = None;
     let mut max_vaddr: u64 = 0;
     for ph in &elf.program_headers {
         if ph.p_type != PT_LOAD || ph.p_memsz == 0 {
@@ -825,7 +845,9 @@ pub(crate) fn map_pt_load_segments<B: CpuBackend + ?Sized>(
         let seg_vaddr = base_addr + ph.p_vaddr;
         let perms = elf_flags_to_prot(ph.p_flags);
 
-        mem.map_labeled(uc, seg_vaddr, ph.p_memsz, perms, vma_label, ph.p_offset)?;
+        let (mapped_start, _) =
+            mem.map_labeled(uc, seg_vaddr, ph.p_memsz, perms, vma_label, ph.p_offset)?;
+        min_start = Some(min_start.map_or(mapped_start, |prev| prev.min(mapped_start)));
 
         let file_off = ph.p_offset as usize;
         let file_sz = ph.p_filesz as usize;
@@ -835,6 +857,39 @@ pub(crate) fn map_pt_load_segments<B: CpuBackend + ?Sized>(
         }
 
         max_vaddr = max_vaddr.max(ph.p_vaddr + ph.p_memsz);
+    }
+
+    // 贴合真实 Android Bionic `ElfReader::ReserveAddressSpace`：
+    // 为相邻 PT_LOAD 段之间的页对齐空洞（如 16KB/64KB `p_align` 间隙）保留 `PROT_NONE` 占位页，
+    // 既保留越界访问的 `PROT` 保护，又确保跨多段 `mprotect(base, image_size, RWX)` 原子成功而非 `-ENOMEM`。
+    const MAX_GAP_RESERVE_SPAN: u64 = 256 * 1024 * 1024;
+    if let Some(span_start) = min_start {
+        if let Some(raw_end) = base_addr.checked_add(max_vaddr) {
+            if let Some(span_end) = crate::memory::align_up_checked(raw_end, crate::memory::PAGE_SIZE) {
+                if span_end > span_start && (span_end - span_start) <= MAX_GAP_RESERVE_SPAN {
+                    let mut cur = span_start;
+                    while cur < span_end {
+                        if mem.has_any_mapped_page_in(cur, cur) {
+                            cur += crate::memory::PAGE_SIZE;
+                            continue;
+                        }
+                        let gap_start = cur;
+                        cur += crate::memory::PAGE_SIZE;
+                        while cur < span_end && !mem.has_any_mapped_page_in(cur, cur) {
+                            cur += crate::memory::PAGE_SIZE;
+                        }
+                        mem.map_labeled(
+                            uc,
+                            gap_start,
+                            cur - gap_start,
+                            Prot::NONE,
+                            "[anon:elf_reserve]",
+                            0,
+                        )?;
+                    }
+                }
+            }
+        }
     }
     Ok(max_vaddr)
 }
@@ -853,6 +908,227 @@ pub(crate) fn extract_dynsyms(elf: &Elf<'_>, base_addr: u64) -> HashMap<String, 
         }
     }
     symbols
+}
+
+/// 统一重定位条目（兼容标准 `DT_RELA` / `DT_REL` / `DT_JMPREL` 与 Android `DT_ANDROID_RELA` / `DT_ANDROID_REL`）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DecodedReloc {
+    pub r_offset: u64,
+    pub r_sym: usize,
+    pub r_type: u32,
+    pub r_addend: Option<i64>,
+}
+
+const DT_RELRSZ_TAG: u64 = 35;
+const DT_RELR_TAG: u64 = 36;
+const DT_ANDROID_REL_TAG: u64 = 0x6000_000f;
+const DT_ANDROID_RELSZ_TAG: u64 = 0x6000_0010;
+const DT_ANDROID_RELA_TAG: u64 = 0x6000_0011;
+const DT_ANDROID_RELASZ_TAG: u64 = 0x6000_0012;
+const DT_ANDROID_RELR_TAG: u64 = 0x6fff_e000;
+const DT_ANDROID_RELRSZ_TAG: u64 = 0x6fff_e001;
+
+fn read_sleb128(data: &[u8], pos: &mut usize) -> EmuResult<i64> {
+    let mut result: u64 = 0;
+    let mut shift: u32 = 0;
+    loop {
+        let &byte = data
+            .get(*pos)
+            .ok_or_else(|| EmuError::InvalidElf("APS2 SLEB128 流意外截断".to_string()))?;
+        *pos += 1;
+        if shift < 64 {
+            result |= u64::from(byte & 0x7f) << shift;
+        }
+        shift += 7;
+        if (byte & 0x80) == 0 {
+            if shift < 64 && (byte & 0x40) != 0 {
+                result |= !0u64 << shift;
+            }
+            return Ok(result as i64);
+        }
+        if shift > 70 {
+            return Err(EmuError::InvalidElf("APS2 SLEB128 编码超过 10 字节".to_string()));
+        }
+    }
+}
+
+/// 解码 Android Bionic `APS2` 压缩重定位表（`DT_ANDROID_RELA` / `DT_ANDROID_REL`）
+pub(crate) fn decode_aps2_relocs(data: &[u8], is_rela: bool) -> EmuResult<Vec<DecodedReloc>> {
+    if data.len() < 4 || &data[0..4] != b"APS2" {
+        return Err(EmuError::InvalidElf(
+            "Android 压缩重定位表缺少 APS2 魔数头".to_string(),
+        ));
+    }
+    const GROUPED_BY_INFO: u64 = 1;
+    const GROUPED_BY_OFFSET_DELTA: u64 = 2;
+    const GROUPED_BY_ADDEND: u64 = 4;
+    const GROUP_HAS_ADDEND: u64 = 8;
+
+    let mut pos = 4usize;
+    let num_relocs = read_sleb128(data, &mut pos)?;
+    if num_relocs < 0 || num_relocs > 16_000_000 {
+        return Err(EmuError::InvalidElf(format!(
+            "APS2 重定位数量非法: {num_relocs}"
+        )));
+    }
+    let num_relocs = num_relocs as usize;
+    let mut offset = read_sleb128(data, &mut pos)? as u64;
+    let mut addend: i64 = 0;
+    let mut out = Vec::with_capacity(num_relocs.min(65_536));
+
+    while out.len() < num_relocs {
+        let group_size = read_sleb128(data, &mut pos)?;
+        if group_size <= 0 || out.len().saturating_add(group_size as usize) > num_relocs {
+            return Err(EmuError::InvalidElf(format!(
+                "APS2 重定位分组大小非法: {group_size}"
+            )));
+        }
+        let group_flags = read_sleb128(data, &mut pos)? as u64;
+        let group_offset_delta = if (group_flags & GROUPED_BY_OFFSET_DELTA) != 0 {
+            read_sleb128(data, &mut pos)?
+        } else {
+            0
+        };
+        let group_info = if (group_flags & GROUPED_BY_INFO) != 0 {
+            read_sleb128(data, &mut pos)? as u64
+        } else {
+            0
+        };
+        if (group_flags & GROUP_HAS_ADDEND) != 0 {
+            if (group_flags & GROUPED_BY_ADDEND) != 0 {
+                addend = addend.wrapping_add(read_sleb128(data, &mut pos)?);
+            }
+        } else {
+            addend = 0;
+        }
+
+        for _ in 0..(group_size as usize) {
+            if (group_flags & GROUPED_BY_OFFSET_DELTA) != 0 {
+                offset = offset.wrapping_add_signed(group_offset_delta);
+            } else {
+                offset = offset.wrapping_add_signed(read_sleb128(data, &mut pos)?);
+            }
+            let r_info = if (group_flags & GROUPED_BY_INFO) != 0 {
+                group_info
+            } else {
+                read_sleb128(data, &mut pos)? as u64
+            };
+            if (group_flags & GROUP_HAS_ADDEND) != 0 && (group_flags & GROUPED_BY_ADDEND) == 0 {
+                addend = addend.wrapping_add(read_sleb128(data, &mut pos)?);
+            }
+            out.push(DecodedReloc {
+                r_offset: offset,
+                r_sym: (r_info >> 32) as usize,
+                r_type: (r_info & 0xffff_ffff) as u32,
+                r_addend: if is_rela { Some(addend) } else { None },
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// 从已映射模块的 `PT_DYNAMIC` 中解析 `DT_ANDROID_RELA` / `DT_ANDROID_REL` 压缩重定位
+pub(crate) fn extract_android_packed_relocs<B: CpuBackend + ?Sized>(
+    uc: &B,
+    mem: &MemoryManager,
+    elf: &Elf<'_>,
+    base_addr: u64,
+) -> EmuResult<Vec<DecodedReloc>> {
+    let Some(dynamic) = &elf.dynamic else {
+        return Ok(Vec::new());
+    };
+    let mut android_rela: u64 = 0;
+    let mut android_relasz: u64 = 0;
+    let mut android_rel: u64 = 0;
+    let mut android_relsz: u64 = 0;
+    for d in &dynamic.dyns {
+        match d.d_tag {
+            DT_ANDROID_RELA_TAG => android_rela = d.d_val,
+            DT_ANDROID_RELASZ_TAG => android_relasz = d.d_val,
+            DT_ANDROID_REL_TAG => android_rel = d.d_val,
+            DT_ANDROID_RELSZ_TAG => android_relsz = d.d_val,
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for (vaddr, sz, is_rela) in [
+        (android_rela, android_relasz, true),
+        (android_rel, android_relsz, false),
+    ] {
+        if vaddr == 0 || sz < 4 || sz > 64 * 1024 * 1024 {
+            continue;
+        }
+        let raw = mem.read(uc, base_addr.wrapping_add(vaddr), sz as usize)?;
+        out.extend(decode_aps2_relocs(&raw, is_rela)?);
+    }
+    Ok(out)
+}
+
+/// 应用 ELF64 紧凑相对重定位（`DT_RELR` 与 Android `DT_ANDROID_RELR`）
+pub(crate) fn apply_relr_relocations<B: CpuBackend + ?Sized>(
+    uc: &mut B,
+    mem: &mut MemoryManager,
+    elf: &Elf<'_>,
+    base_addr: u64,
+) -> EmuResult<usize> {
+    let Some(dynamic) = &elf.dynamic else {
+        return Ok(0);
+    };
+    let mut relr_vaddr: u64 = 0;
+    let mut relr_sz: u64 = 0;
+    let mut android_relr_vaddr: u64 = 0;
+    let mut android_relr_sz: u64 = 0;
+    for d in &dynamic.dyns {
+        match d.d_tag {
+            DT_RELR_TAG => relr_vaddr = d.d_val,
+            DT_RELRSZ_TAG => relr_sz = d.d_val,
+            DT_ANDROID_RELR_TAG => android_relr_vaddr = d.d_val,
+            DT_ANDROID_RELRSZ_TAG => android_relr_sz = d.d_val,
+            _ => {}
+        }
+    }
+
+    let mut tables: Vec<(u64, u64)> = Vec::new();
+    if relr_vaddr != 0 && relr_sz >= 8 {
+        tables.push((relr_vaddr, relr_sz));
+    }
+    if android_relr_vaddr != 0
+        && android_relr_sz >= 8
+        && (android_relr_vaddr != relr_vaddr || android_relr_sz != relr_sz)
+    {
+        tables.push((android_relr_vaddr, android_relr_sz));
+    }
+
+    let mut applied = 0usize;
+    for (vaddr, sz) in tables {
+        let count = (sz / 8).min(4 * 1024 * 1024);
+        let table_base = base_addr.wrapping_add(vaddr);
+        let mut where_addr: u64 = 0;
+        for i in 0..count {
+            let entry = mem.read_u64(uc, table_base.wrapping_add(i * 8))?;
+            if (entry & 1) == 0 {
+                where_addr = base_addr.wrapping_add(entry);
+                let cur = mem.read_u64(uc, where_addr)?;
+                mem.write_u64(uc, where_addr, cur.wrapping_add(base_addr))?;
+                where_addr = where_addr.wrapping_add(8);
+                applied += 1;
+            } else {
+                let mut bitmap = entry >> 1;
+                let mut addr = where_addr;
+                while bitmap != 0 {
+                    if (bitmap & 1) != 0 {
+                        let cur = mem.read_u64(uc, addr)?;
+                        mem.write_u64(uc, addr, cur.wrapping_add(base_addr))?;
+                        applied += 1;
+                    }
+                    bitmap >>= 1;
+                    addr = addr.wrapping_add(8);
+                }
+                where_addr = where_addr.wrapping_add(63 * 8);
+            }
+        }
+    }
+    Ok(applied)
 }
 
 /// 从 `PT_DYNAMIC` 中提取 `DT_INIT` 与 `DT_INIT_ARRAY` 构造器函数地址列表

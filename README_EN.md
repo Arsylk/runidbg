@@ -49,9 +49,41 @@
 
 ---
 
+### Call log: see what a library does
+
+```sh
+runidbg-cli calls libfoo.so                                   # constructors + JNI_OnLoad, live
+runidbg-cli calls libfoo.so --include 'libfoo.so,[anon]'      # only calls from these libraries
+runidbg-cli calls libfoo.so --exclude libbar.so --out calls.log
+runidbg-cli calls libfoo.so --config clog.json                # libclog's configuration file
+```
+
+```text
+[svc ptrace] (request=PTRACE_TRACEME /* 0x0 */, pid=0, addr=null, data=null) → 0 @ libfoo.so!0x160c
+[fopen] (path="/proc/self/maps", mode="r") → 0x50000180 (fd 3 "/proc/self/maps") @ libfoo.so!0x2fb34
+[GetStaticObjectField] com.x.H.PKGNAME: java.lang.String → null @ libfoo.so!0x3014c
+```
+
+In a script: `emu.calls.start({ libname, functions, categories, exclude, dump_bytes, output })` before `emu.load`, then `emu.calls.stop()`. `[anon]` is code outside every library, such as an unpacked second stage.
+
 ## Quick Start
 
-Download prebuilt binaries from [GitHub Releases](https://github.com/tiwe0/runidbg/releases/latest) (`macOS arm64` / `Linux x86_64 & arm64` / `Windows x86_64`), or build from source with `cargo build --release --bin runidbg-cli`:
+Download prebuilt binaries from [GitHub Releases](https://github.com/tiwe0/runidbg/releases/latest) (`macOS arm64` / `Linux x86_64 & arm64` / `Windows x86_64`), or build from source:
+
+```bash
+# Default build
+cargo build --release --bin runidbg-cli
+
+# Linux fallback: if linking fails with
+#   error: could not find native static library `unicorn`, perhaps an -L flag is missing?
+# a system libunicorn was found via pkg-config but lacks a usable static lib. Force the
+# vendored Unicorn to build from source (cmake) and link libatomic:
+PKG_CONFIG_LIBDIR=/nonexistent-force-cmake \
+RUSTFLAGS="-C link-arg=-latomic" \
+cargo build --release --bin runidbg-cli
+```
+
+The example below shows the scripting API:
 
 ```javascript
 // sign.js — emulate an Android ARM64 .so and expose a leak-free RPC endpoint

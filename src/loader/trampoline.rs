@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use unicorn_engine::unicorn_const::Prot;
 use unicorn_engine::{RegisterARM64, UcHookId, Unicorn};
@@ -6,6 +6,7 @@ use unicorn_engine::{RegisterARM64, UcHookId, Unicorn};
 use crate::backend::{BackendWithData, CpuBackend, ARM64_SVC_HLE_INSN};
 
 use crate::error::EmuResult;
+use crate::loader::linker::ModuleIdentity;
 use crate::memory::{
     align_down, align_up, read_guest_cstr, read_guest_cstr_bytes, read_guest_u64, MemoryManager,
     PAGE_SIZE,
@@ -39,6 +40,8 @@ pub enum HleBuiltin {
     Calloc,
     Realloc,
     PosixMemalign,
+    AlignedNew,
+    MallocUsableSize,
     Free,
     // 内存操作
     Memcpy,
@@ -46,6 +49,8 @@ pub enum HleBuiltin {
     Memset,
     Memcmp,
     Memchr,
+    Memrchr,
+    Memmem,
     Bzero,
     // 字符串操作
     Strlen,
@@ -57,12 +62,21 @@ pub enum HleBuiltin {
     Strcpy,
     Strncpy,
     Strcat,
+    Strncat,
+    Strlcpy,
+    Strlcat,
+    Stpcpy,
+    Stpncpy,
     Strchr,
     Strrchr,
     Strstr,
+    Strcasestr,
     Strspn,
     Strcspn,
     Strdup,
+    Strndup,
+    Strtok,
+    StrtokR,
     Strerror,
     // 格式化与转换
     Snprintf,
@@ -74,9 +88,14 @@ pub enum HleBuiltin {
     Sscanf,
     Vsnprintf,
     VsnprintfChk,
+    Vsprintf,
+    VsprintfChk,
     Atoi,
     Atol,
     Strtol,
+    Strtoul,
+    Strtod,
+    Strtof,
     // POSIX 文件与内存映射（由 VirtualFs 支撑）
     Open,
     Close,
@@ -93,9 +112,23 @@ pub enum HleBuiltin {
     Mkdir,
     Unlink,
     Rename,
+    Readlink,
+    Readlinkat,
+    Realpath,
+    Getcwd,
+    Uname,
+    Getrandom,
+    Statfs,
+    Fstatfs,
+    Dup,
+    Dup2,
+    Dup3,
+    MemfdCreate,
     Mmap,
     Munmap,
     Msync,
+    Mprotect,
+    ClearCache,
     // Android / 系统 / zlib 杂项
     SystemPropertyGet,
     AndroidLogPrint,
@@ -115,6 +148,8 @@ pub enum HleBuiltin {
     Faccessat,
     Sysinfo,
     Getenv,
+    Setenv,
+    Unsetenv,
     Time,
     ClockGettime,
     ClockGetres,
@@ -127,10 +162,22 @@ pub enum HleBuiltin {
     Nanosleep,
     Syscall,
     CxaAtexit,
+    CxaGuardAcquire,
+    CxaGuardRelease,
+    CxaGuardAbort,
     NoopZero,
     StackChkFail,
     Abort,
     Exit,
+    // Process-control libc calls. A single-process deterministic emulator cannot
+    // fork/exec/wait; these model the device-faithful benign outcome so packer
+    // anti-debug/launcher code takes the normal (undebugged, parent) branch.
+    ForkParent,
+    WaitpidStub,
+    ExecFail,
+    // Integer absolute value (pure).
+    Abs,
+    Llabs,
     Memalign,
     Printf,
     Fprintf,
@@ -229,6 +276,8 @@ pub enum HleBuiltin {
     Fgets,
     FgetsChk,
     Fputs,
+    Puts,
+    Putchar,
     Fgetc,
     Fputc,
     Ungetc,
@@ -286,16 +335,33 @@ impl HleBuiltin {
     /// 按标准 C / Bionic 符号名匹配内置 HLE 实现
     pub fn from_symbol(name: &str) -> Option<Self> {
         match name {
-            "malloc" => Some(Self::Malloc),
+            "malloc" | "_Znwm" | "_Znam" | "_ZnwmRKSt9nothrow_t" | "_ZnamRKSt9nothrow_t" => Some(Self::Malloc),
             "calloc" => Some(Self::Calloc),
             "realloc" => Some(Self::Realloc),
             "posix_memalign" => Some(Self::PosixMemalign),
-            "free" => Some(Self::Free),
+            "_ZnwmSt11align_val_t"
+            | "_ZnamSt11align_val_t"
+            | "_ZnwmSt11align_val_tRKSt9nothrow_t"
+            | "_ZnamSt11align_val_tRKSt9nothrow_t" => Some(Self::AlignedNew),
+            "malloc_usable_size" => Some(Self::MallocUsableSize),
+            "free"
+            | "_ZdlPv"
+            | "_ZdaPv"
+            | "_ZdlPvm"
+            | "_ZdaPvm"
+            | "_ZdlPvSt11align_val_t"
+            | "_ZdaPvSt11align_val_t"
+            | "_ZdlPvmSt11align_val_t"
+            | "_ZdaPvmSt11align_val_t"
+            | "_ZdlPvRKSt9nothrow_t"
+            | "_ZdaPvRKSt9nothrow_t" => Some(Self::Free),
             "memcpy" | "__memcpy_chk" => Some(Self::Memcpy),
             "memmove" | "__memmove_chk" => Some(Self::Memmove),
             "memset" | "__memset_chk" => Some(Self::Memset),
             "memcmp" => Some(Self::Memcmp),
-            "memchr" => Some(Self::Memchr),
+            "memchr" | "__memchr_chk" => Some(Self::Memchr),
+            "memrchr" | "__memrchr_chk" => Some(Self::Memrchr),
+            "memmem" => Some(Self::Memmem),
             "bzero" => Some(Self::Bzero),
             "strlen" | "__strlen_chk" => Some(Self::Strlen),
             "strnlen" => Some(Self::Strnlen),
@@ -304,14 +370,23 @@ impl HleBuiltin {
             "strcasecmp" => Some(Self::Strcasecmp),
             "strncasecmp" => Some(Self::Strncasecmp),
             "strcpy" | "__strcpy_chk" => Some(Self::Strcpy),
-            "strncpy" | "__strncpy_chk" => Some(Self::Strncpy),
+            "strncpy" | "__strncpy_chk" | "__strncpy_chk2" => Some(Self::Strncpy),
             "strcat" | "__strcat_chk" => Some(Self::Strcat),
+            "strncat" | "__strncat_chk" => Some(Self::Strncat),
+            "strlcpy" | "__strlcpy_chk" => Some(Self::Strlcpy),
+            "strlcat" | "__strlcat_chk" => Some(Self::Strlcat),
+            "stpcpy" | "__stpcpy_chk" => Some(Self::Stpcpy),
+            "stpncpy" | "__stpncpy_chk" | "__stpncpy_chk2" => Some(Self::Stpncpy),
             "strchr" | "__strchr_chk" => Some(Self::Strchr),
             "strrchr" | "__strrchr_chk" => Some(Self::Strrchr),
             "strstr" => Some(Self::Strstr),
+            "strcasestr" => Some(Self::Strcasestr),
             "strspn" => Some(Self::Strspn),
             "strcspn" => Some(Self::Strcspn),
             "strdup" => Some(Self::Strdup),
+            "strndup" => Some(Self::Strndup),
+            "strtok" => Some(Self::Strtok),
+            "strtok_r" => Some(Self::StrtokR),
             "strerror" => Some(Self::Strerror),
             "snprintf" => Some(Self::Snprintf),
             "__snprintf_chk" => Some(Self::SnprintfChk),
@@ -322,9 +397,14 @@ impl HleBuiltin {
             "sscanf" | "__isoc99_sscanf" => Some(Self::Sscanf),
             "vsnprintf" => Some(Self::Vsnprintf),
             "__vsnprintf_chk" => Some(Self::VsnprintfChk),
+            "vsprintf" => Some(Self::Vsprintf),
+            "__vsprintf_chk" => Some(Self::VsprintfChk),
             "atoi" => Some(Self::Atoi),
             "atol" | "atoll" => Some(Self::Atol),
-            "strtol" | "strtoul" | "strtoll" | "strtoull" => Some(Self::Strtol),
+            "strtol" | "strtoll" => Some(Self::Strtol),
+            "strtoul" | "strtoull" => Some(Self::Strtoul),
+            "strtod" | "atof" => Some(Self::Strtod),
+            "strtof" => Some(Self::Strtof),
             "open" | "__open_2" => Some(Self::Open),
             "close" => Some(Self::Close),
             "read" | "__read_chk" => Some(Self::Read),
@@ -340,14 +420,34 @@ impl HleBuiltin {
             "faccessat" => Some(Self::Faccessat),
             "sysinfo" => Some(Self::Sysinfo),
             "getenv" => Some(Self::Getenv),
+            "setenv" => Some(Self::Setenv),
+            "unsetenv" => Some(Self::Unsetenv),
             "mkdir" => Some(Self::Mkdir),
             "unlink" => Some(Self::Unlink),
             "rename" => Some(Self::Rename),
+            "readlink" | "__readlink_chk" => Some(Self::Readlink),
+            "readlinkat" | "__readlinkat_chk" => Some(Self::Readlinkat),
+            "realpath" => Some(Self::Realpath),
+            "getcwd" | "__getcwd_chk" => Some(Self::Getcwd),
+            "uname" => Some(Self::Uname),
+            "getrandom" => Some(Self::Getrandom),
+            "statfs" | "statfs64" => Some(Self::Statfs),
+            "fstatfs" | "fstatfs64" => Some(Self::Fstatfs),
+            "dup" => Some(Self::Dup),
+            "dup2" => Some(Self::Dup2),
+            "dup3" => Some(Self::Dup3),
+            "memfd_create" => Some(Self::MemfdCreate),
             "mmap" | "mmap64" => Some(Self::Mmap),
             "munmap" => Some(Self::Munmap),
             "msync" => Some(Self::Msync),
+            "mprotect" | "pkey_mprotect" => Some(Self::Mprotect),
+            "__clear_cache" | "__builtin___clear_cache" | "cacheflush" => Some(Self::ClearCache),
             "__system_property_get" => Some(Self::SystemPropertyGet),
-            "__android_log_print" | "__android_log_write" => Some(Self::AndroidLogPrint),
+            "__android_log_print"
+            | "__android_log_write"
+            | "__android_log_vprint"
+            | "__android_log_buf_print"
+            | "__android_log_buf_write" => Some(Self::AndroidLogPrint),
             "__errno" => Some(Self::Errno),
             "getauxval" => Some(Self::Getauxval),
             "getpagesize" => Some(Self::Getpagesize),
@@ -360,6 +460,19 @@ impl HleBuiltin {
             "getpid" => Some(Self::Getpid),
             "getppid" => Some(Self::Getppid),
             "gettid" => Some(Self::Gettid),
+            // Process control — faithful benign outcomes (no real child/exec).
+            "fork" | "vfork" | "__fork" | "clone" => Some(Self::ForkParent),
+            "waitpid" | "wait4" => Some(Self::WaitpidStub),
+            "execve" | "execv" | "execvp" | "execvpe" | "execl" | "execlp" | "execle"
+            | "fexecve" => Some(Self::ExecFail),
+            "ptrace" | "kill" | "killpg" | "tkill" | "tgkill" | "raise" | "setpgid"
+            | "setpgrp" | "flockfile" | "funlockfile" | "ftrylockfile" | "vsyslog" => {
+                Some(Self::NoopZero)
+            }
+            "remove" => Some(Self::Unlink),
+            "__assert" | "__assert2" => Some(Self::Abort),
+            "abs" => Some(Self::Abs),
+            "labs" | "llabs" | "imaxabs" => Some(Self::Llabs),
             "getuid" | "geteuid" | "getgid" | "getegid" => Some(Self::Getuid),
             "time" => Some(Self::Time),
             "clock_gettime" => Some(Self::ClockGettime),
@@ -373,6 +486,10 @@ impl HleBuiltin {
             "nanosleep" => Some(Self::Nanosleep),
             "syscall" => Some(Self::Syscall),
             "__cxa_atexit" | "__cxa_finalize" | "atexit" => Some(Self::CxaAtexit),
+            "__cxa_guard_acquire" => Some(Self::CxaGuardAcquire),
+            "__cxa_guard_release" => Some(Self::CxaGuardRelease),
+            "__cxa_guard_abort" => Some(Self::CxaGuardAbort),
+            "__cxa_pure_virtual" | "__cxa_deleted_virtual" => Some(Self::Abort),
             "__stack_chk_fail" => Some(Self::StackChkFail),
             "abort" => Some(Self::Abort),
             "exit" | "_exit" | "_Exit" => Some(Self::Exit),
@@ -502,6 +619,8 @@ impl HleBuiltin {
             "fgets" | "fgets_unlocked" => Some(Self::Fgets),
             "__fgets_chk" => Some(Self::FgetsChk),
             "fputs" | "fputs_unlocked" => Some(Self::Fputs),
+            "puts" => Some(Self::Puts),
+            "putchar" | "putchar_unlocked" => Some(Self::Putchar),
             "fgetc" | "getc" | "fgetc_unlocked" | "getc_unlocked" => Some(Self::Fgetc),
             "fputc" | "putc" | "fputc_unlocked" | "putc_unlocked" => Some(Self::Fputc),
             "ungetc" => Some(Self::Ungetc),
@@ -520,7 +639,9 @@ impl HleBuiltin {
             "mrand48" => Some(Self::Mrand48),
             "srand48" => Some(Self::Srand48),
             "drand48" => Some(Self::Drand48),
-            "dlopen" | "android_dlopen_ext" => Some(Self::Dlopen),
+            "dlopen" | "android_dlopen_ext" | "__loader_dlopen" | "__loader_android_dlopen_ext" => {
+                Some(Self::Dlopen)
+            }
             "dlsym" => Some(Self::Dlsym),
             "dlclose" => Some(Self::Dlclose),
             "dlerror" => Some(Self::Dlerror),
@@ -551,6 +672,8 @@ impl HleBuiltin {
             | "prctl"
             | "eglGetProcAddress"
             | "android_set_abort_message"
+            | "__android_log_is_loggable"
+            | "__android_log_assert"
             | "openlog"
             | "closelog"
             | "syslog"
@@ -879,6 +1002,39 @@ pub struct DlModuleEntry {
     pub symbols: HashMap<String, u64>,
 }
 
+/// `dlopen(NULL)`; the handles of the loaded libraries follow it, in load order.
+const DL_HANDLE_MAIN: u64 = 0xD100_0000;
+
+/// The library a guest `dlopen` asked the emulator to load.
+#[derive(Debug, Clone)]
+pub enum PendingDlopen {
+    /// A file in one of the host search directories; its `JNI_OnLoad` runs too.
+    Host(std::path::PathBuf),
+    /// A file of the guest's own file system. As on a device, only its init array runs: a packer
+    /// that opens its engine with `dlopen` calls `JNI_OnLoad` itself.
+    Guest { path: String, bytes: Vec<u8> },
+}
+
+/// Per-thread bookkeeping for safe-point thread execution (`pthread_create` / `pthread_join` /
+/// `pthread_detach` / `pthread_exit` semantics beyond legacy join-on-demand).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ThreadRuntime {
+    /// Set when the owning emulator runs pending threads at safe points
+    /// ([`crate::os::ThreadMode::SafePoint`]). Changes `pthread_detach`/`pthread_join` semantics
+    /// from the legacy model (detach drops the thread) to the POSIX one.
+    pub auto_run: bool,
+    /// Threads that already ran to completion and are still joinable: `tid -> retval`.
+    pub finished: BTreeMap<u64, u64>,
+    /// Detached threads (pending, running or abandoned); never joinable.
+    pub detached: BTreeSet<u64>,
+    /// Threads abandoned after exhausting their budget / crashing / stopping the emulator.
+    pub abandoned: BTreeSet<u64>,
+    /// Thread currently executing at a safe point (`gettid()` of the running thread).
+    pub running: Option<u64>,
+    /// Set by `exit()` / `abort()` HLE: why the guest asked the emulator to stop.
+    pub stop_request: Option<String>,
+}
+
 /// HLE 跳板表：将外部符号或热点函数映射到 `TRAMPOLINE_BASE + slot * 4`
 pub struct TrampolineTable {
     slots: Vec<HleBuiltin>,
@@ -892,6 +1048,8 @@ pub struct TrampolineTable {
     next_pthread_tid: u64,
     pending_threads: HashMap<u64, (u64, u64)>,
     pthread_exit_stack: Vec<(u64, u64)>,
+    /// Thread runtime state for [`crate::os::ThreadMode::SafePoint`] (see [`ThreadRuntime`]).
+    pub(crate) threads: ThreadRuntime,
     sigactions: HashMap<i32, [u8; 32]>,
     sigmask: u64,
     mmap_backings: HashMap<u64, MmapFileBacking>,
@@ -903,6 +1061,14 @@ pub struct TrampolineTable {
     prop_infos: HashMap<u64, PropInfoEntry>,
     loaded_modules: Vec<DlModuleEntry>,
     last_dlerror: Option<String>,
+    /// Host directories `dlopen` searches for a library not loaded yet (by canonical name).
+    pub dlopen_search_paths: Vec<std::path::PathBuf>,
+    /// A guest `dlopen` of a library that must be loaded outside the hook. The emulator loads it,
+    /// then resumes the caller with the new handle in `X0`.
+    pub pending_dlopen: Option<PendingDlopen>,
+    /// Identity of the entries of `loaded_modules`, by base address. An entry without one is matched
+    /// by name only.
+    module_identities: HashMap<u64, ModuleIdentity>,
     lcg48_state: u64,
     unimplemented_hits: HashMap<String, u64>,
     pub errno_addr: u64,
@@ -918,6 +1084,16 @@ pub struct TrampolineTable {
     dl_phdr_cache: Option<(u64, usize)>,
     /// 最近一次 EGL 错误码（默认 `0x3000 = EGL_SUCCESS`，`eglGetError()` 读取后复位）
     last_egl_error: u32,
+    /// `strtok()` 内部游标指针（供单线程 Guest `strtok(NULL, delim)` 延续）
+    strtok_cursor: u64,
+    /// 被用户 `hook.replace` / `hook.importReplace` 覆盖的 HLE 跳板槽位（引用计数，抑制内置 HLE 执行）
+    suppressed_slots: HashMap<u64, usize>,
+    /// 挂载了用户 `hook.attach` / `hook.import` 的 HLE 跳板槽位（引用计数，将内置 HLE 延后至所有 `onEnter` 之后执行）
+    deferred_attach_counts: HashMap<u64, usize>,
+    /// 本次访问已由前置跳板 Hook 延后的槽位集合（确保即使 `onEnter` 卸载自身，本次内置 HLE 仍正常补执行）
+    deferred_attach_pending: HashSet<u64>,
+    /// 本次访问已执行完 `onEnter` 的 `attach` 回调计数
+    deferred_attach_progress: HashMap<u64, usize>,
 }
 
 impl Default for TrampolineTable {
@@ -928,8 +1104,11 @@ impl Default for TrampolineTable {
 
 /// 协作式 `pthread_create` 跳板地址（执行 `start_routine(arg)` 并把返回值写入 `*retval_slot`）
 /// 入口约定：X0 = arg, X1 = start_routine, X2 = retval_slot, X30 = caller LR
-/// 偏移 +16 (`str x0, [x19]`) 同时作为 `pthread_exit(retval)` 的退栈恢复点
-const PTHREAD_CREATE_STUB_ADDR: u64 = TRAMPOLINE_BASE + PAGE_SIZE * 16 - 0x140;
+/// 栈帧 0xA0 字节完整保存/恢复所有 AAPCS64 callee-saved 寄存器 (`x19..x28`, `d8..d15`, `x29`, `x30`)，
+/// 偏移 +0x30 (`str x0, [x19]`) 作为 `pthread_exit(retval)` 退栈恢复点，确保 `pthread_exit` 不破坏调用方寄存器。
+pub(crate) const PTHREAD_CREATE_STUB_ADDR: u64 = TRAMPOLINE_BASE + PAGE_SIZE * 16 - 0x180;
+const PTHREAD_EXIT_RESUME_ADDR: u64 = PTHREAD_CREATE_STUB_ADDR + 0x30;
+pub(crate) const PTHREAD_CREATE_FRAME_SIZE: u64 = 0xA0;
 /// `pthread_once` 回调执行跳板地址（位于 64KB 跳板区末尾，不占用符号槽位）
 /// 指令序列：
 /// ```asm
@@ -942,6 +1121,8 @@ const PTHREAD_CREATE_STUB_ADDR: u64 = TRAMPOLINE_BASE + PAGE_SIZE * 16 - 0x140;
 const PTHREAD_ONCE_STUB_ADDR: u64 = TRAMPOLINE_BASE + PAGE_SIZE * 16 - 0x100;
 const PROP_CALLBACK_STUB_ADDR: u64 = TRAMPOLINE_BASE + PAGE_SIZE * 16 - 0xE0;
 const DL_ITERATE_STUB_ADDR: u64 = TRAMPOLINE_BASE + PAGE_SIZE * 16 - 0xC0;
+/// AArch64 静态 `R_AARCH64_TLSDESC` 解析跳板：`ldr x0, [x0, #8]; ret`
+pub const TLSDESC_RESOLVER_STUB_ADDR: u64 = TRAMPOLINE_BASE + PAGE_SIZE * 16 - 0x60;
 
 impl TrampolineTable {
     pub fn new() -> Self {
@@ -956,6 +1137,7 @@ impl TrampolineTable {
             next_pthread_tid: 0x1001,
             pending_threads: HashMap::new(),
             pthread_exit_stack: Vec::new(),
+            threads: ThreadRuntime::default(),
             sigactions: HashMap::new(),
             sigmask: 0,
             mmap_backings: HashMap::new(),
@@ -967,6 +1149,9 @@ impl TrampolineTable {
             prop_infos: HashMap::new(),
             loaded_modules: Vec::new(),
             last_dlerror: None,
+            dlopen_search_paths: Vec::new(),
+            pending_dlopen: None,
+            module_identities: HashMap::new(),
             lcg48_state: 0x0000_1234_ABCD_330E,
             unimplemented_hits: HashMap::new(),
             errno_addr: crate::cpu::TLS_BASE + 0x100,
@@ -977,6 +1162,113 @@ impl TrampolineTable {
             egl_str_cache: HashMap::new(),
             dl_phdr_cache: None,
             last_egl_error: 0x3000,
+            strtok_cursor: 0,
+            suppressed_slots: HashMap::new(),
+            deferred_attach_counts: HashMap::new(),
+            deferred_attach_pending: HashSet::new(),
+            deferred_attach_progress: HashMap::new(),
+        }
+    }
+
+    /// 从 `sigactions`/`sigmask` 推导 `/proc/<pid>/status` 的信号掩码三元组
+    /// `(SigBlk, SigIgn, SigCgt)`：阻塞掩码即 `sigmask`；处理器为 `SIG_IGN`(1) 的信号计入 ignored，
+    /// 处理器为自定义地址（非 `SIG_DFL`(0) 且非 `SIG_IGN`）的信号计入 caught。信号号 1..=64 映射到位 `n-1`。
+    pub fn signal_summary(&self) -> (u64, u64, u64) {
+        let blocked = self.sigmask;
+        let mut ignored = 0u64;
+        let mut caught = 0u64;
+        for (&signum, act) in &self.sigactions {
+            if !(1..=64).contains(&signum) {
+                continue;
+            }
+            let handler = u64::from_le_bytes(act[0..8].try_into().unwrap());
+            let bit = 1u64 << (signum - 1);
+            if handler == 1 {
+                ignored |= bit;
+            } else if handler != 0 {
+                caught |= bit;
+            }
+        }
+        (blocked, ignored, caught)
+    }
+
+    /// 判断地址是否落入 HLE 跳板槽位区（4 字节对齐）
+    #[inline]
+    pub fn is_trampoline_slot_addr(addr: u64) -> bool {
+        addr >= TRAMPOLINE_BASE
+            && addr < TRAMPOLINE_BASE + TRAMPOLINE_SIZE
+            && (addr - TRAMPOLINE_BASE).is_multiple_of(4)
+    }
+
+    /// 抑制指定跳板槽位的内置 HLE 分发（由 `hook.replace` / `hook.importReplace` 调用）
+    pub fn suppress_slot(&mut self, addr: u64) {
+        if Self::is_trampoline_slot_addr(addr) {
+            *self.suppressed_slots.entry(addr).or_insert(0) += 1;
+        }
+    }
+
+    /// 解除指定跳板槽位的一次内置 HLE 抑制（由 `remove_hook` / `clear_all` 调用）
+    pub fn unsuppress_slot(&mut self, addr: u64) {
+        if let Some(cnt) = self.suppressed_slots.get_mut(&addr) {
+            if *cnt <= 1 {
+                self.suppressed_slots.remove(&addr);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+
+    /// 查询指定跳板槽位是否已被用户 `replace` Hook 覆盖
+    #[inline]
+    pub fn is_slot_suppressed(&self, addr: u64) -> bool {
+        self.suppressed_slots.contains_key(&addr)
+    }
+
+    /// 登记指定跳板槽位上的 `hook.attach`（将内置 HLE 延后至所有 `onEnter` 之后执行）
+    pub fn register_deferred_attach(&mut self, addr: u64) {
+        if Self::is_trampoline_slot_addr(addr) {
+            *self.deferred_attach_counts.entry(addr).or_insert(0) += 1;
+        }
+    }
+
+    /// 注销指定跳板槽位上的一次 `hook.attach` 登记
+    pub fn unregister_deferred_attach(&mut self, addr: u64) {
+        if let Some(cnt) = self.deferred_attach_counts.get_mut(&addr) {
+            if *cnt <= 1 {
+                self.deferred_attach_counts.remove(&addr);
+            } else {
+                *cnt -= 1;
+            }
+        }
+    }
+
+    /// 查询指定跳板槽位是否需要延后内置 HLE 以配合 `hook.attach`
+    #[inline]
+    pub fn has_deferred_attach(&self, addr: u64) -> bool {
+        self.deferred_attach_counts.contains_key(&addr)
+    }
+
+    /// 在前置跳板 Hook 决定延后执行时标记本轮访问
+    #[inline]
+    pub fn begin_deferred_attach(&mut self, addr: u64) {
+        self.deferred_attach_pending.insert(addr);
+        self.deferred_attach_progress.insert(addr, 0);
+    }
+
+    /// 推进一次 `attach` `onEnter` 计数；若全部 `onEnter` 已完成则返回 `true` 并清理本轮状态
+    pub fn advance_deferred_attach(&mut self, addr: u64) -> bool {
+        if !self.deferred_attach_pending.contains(&addr) {
+            return false;
+        }
+        let target = self.deferred_attach_counts.get(&addr).copied().unwrap_or(0);
+        let entry = self.deferred_attach_progress.entry(addr).or_insert(0);
+        *entry += 1;
+        if *entry >= target {
+            self.deferred_attach_pending.remove(&addr);
+            self.deferred_attach_progress.remove(&addr);
+            true
+        } else {
+            false
         }
     }
 
@@ -985,6 +1277,8 @@ impl TrampolineTable {
         self.egl_str_cache.clear();
         self.dl_phdr_cache = None;
         self.last_egl_error = 0x3000;
+        self.deferred_attach_pending.clear();
+        self.deferred_attach_progress.clear();
     }
 
     /// 捕获与 Guest 堆地址强绑定的 HLE 运行时句柄/状态快照（供 `EmuSnapshot` 恢复，避免回滚后出现悬空 Guest 堆指针）
@@ -995,6 +1289,7 @@ impl TrampolineTable {
             next_pthread_tid: self.next_pthread_tid,
             pending_threads: self.pending_threads.clone(),
             pthread_exit_stack: self.pthread_exit_stack.clone(),
+            threads: self.threads.clone(),
             sigactions: self.sigactions.clone(),
             sigmask: self.sigmask,
             mmap_backings: self.mmap_backings.clone(),
@@ -1007,6 +1302,7 @@ impl TrampolineTable {
             lcg48_state: self.lcg48_state,
             data_symbols: self.data_symbols.clone(),
             next_data_addr: self.next_data_addr,
+            strtok_cursor: self.strtok_cursor,
         }
     }
 
@@ -1017,6 +1313,9 @@ impl TrampolineTable {
         self.next_pthread_tid = snap.next_pthread_tid;
         self.pending_threads = snap.pending_threads.clone();
         self.pthread_exit_stack = snap.pthread_exit_stack.clone();
+        let auto_run = self.threads.auto_run;
+        self.threads = snap.threads.clone();
+        self.threads.auto_run = auto_run;
         self.sigactions = snap.sigactions.clone();
         self.sigmask = snap.sigmask;
         self.mmap_backings = snap.mmap_backings.clone();
@@ -1030,6 +1329,7 @@ impl TrampolineTable {
         self.lcg48_state = snap.lcg48_state;
         self.data_symbols = snap.data_symbols.clone();
         self.next_data_addr = snap.next_data_addr;
+        self.strtok_cursor = snap.strtok_cursor;
         self.clear_transient_caches();
     }
 
@@ -1055,12 +1355,131 @@ impl TrampolineTable {
     }
 
     /// 同步已加载 ELF 模块元数据（供 `dlopen`/`dlsym`/`dladdr`/`dl_iterate_phdr` 查询）
+    /// Records the message the next `dlerror()` returns.
+    pub fn set_last_dlerror(&mut self, msg: String) {
+        self.last_dlerror = Some(msg);
+    }
+
+    /// The `dlopen` handle of the loaded module named `name`, if any.
+    pub fn dlopen_handle_of(&self, name: &str) -> Option<u64> {
+        self.loaded_modules
+            .iter()
+            .position(|m| m.name == name)
+            .map(|idx| DL_HANDLE_MAIN + 1 + idx as u64)
+    }
+
+    /// The library a `dlopen` handle stands for.
+    pub fn module_of_handle(&self, handle: u64) -> Option<&DlModuleEntry> {
+        self.loaded_modules.get(handle.checked_sub(DL_HANDLE_MAIN + 1)? as usize)
+    }
+
+    /// The loaded library whose image holds `addr`.
+    pub fn module_at(&self, addr: u64) -> Option<&DlModuleEntry> {
+        self.loaded_modules
+            .iter()
+            .find(|m| addr.checked_sub(m.base_addr).is_some_and(|off| off < m.image_size))
+    }
+
+    /// The descriptor behind a guest `FILE*`.
+    pub fn stdio_fd(&self, stream: u64) -> Option<i32> {
+        self.stdio_streams.get(&stream).map(|s| s.fd)
+    }
+
+    pub(crate) fn slot_index(&self, addr: u64) -> Option<usize> {
+        let off = addr.checked_sub(TRAMPOLINE_BASE)?;
+        let idx = (off / 4) as usize;
+        (off % 4 == 0 && idx < self.slots.len()).then_some(idx)
+    }
+
+    /// The symbol registered at slot `addr`. Searches the table: callers keep the answer.
+    pub(crate) fn slot_name(&self, addr: u64) -> Option<&str> {
+        self.name_to_addr.iter().find(|(_, &a)| a == addr).map(|(n, _)| n.as_str())
+    }
+
+    /// Records what tells the module at `base_addr` apart from others of its name.
+    pub fn set_module_identity(&mut self, base_addr: u64, identity: ModuleIdentity) {
+        self.module_identities.insert(base_addr, identity);
+    }
+
+    /// Index in `loaded_modules` of the library `dlopen(raw)` gives an existing handle for.
+    ///
+    /// As in bionic, a bare name is a `DT_SONAME`; the file name counts only where the linker would
+    /// find that file ([`ModuleIdentity::found_by_file_name`]). A path (normalised) means that very
+    /// file: `file` is its content when the guest file system has it. Modules without an identity,
+    /// and paths to files the emulator does not have, are matched by file name.
+    fn find_dlopen_module(&self, raw: &str, file: Option<&[u8]>) -> Option<usize> {
+        let is_path = raw.contains('/');
+        let base = raw.rsplit('/').next().unwrap_or(raw);
+        // Android extracts packed libraries to `<cache>/libfoo.so_<pid>` (or `.so.<n>`): match the
+        // module by its canonical `libfoo.so` name too.
+        let canon = canonical_so_name(base);
+        let identity = |m: &DlModuleEntry| self.module_identities.get(&m.base_addr);
+        let named = |m: &DlModuleEntry| {
+            let m_base = m.name.rsplit('/').next().unwrap_or(&m.name);
+            m.name == raw || m_base == base || m_base == canon
+        };
+        // 优先匹配真实已加载模块，其次匹配合成系统库 ELF64 桩
+        let is_stub = |m: &DlModuleEntry| crate::loader::sys_stubs::is_sys_stub_addr(m.base_addr);
+        let find = |pred: &dyn Fn(&DlModuleEntry) -> bool| {
+            self.loaded_modules
+                .iter()
+                .position(|m| !is_stub(m) && pred(m))
+                .or_else(|| self.loaded_modules.iter().position(pred))
+        };
+        if is_path {
+            // Loaded from this path: the same handle, also after the guest changed or removed the file.
+            if let Some(i) =
+                find(&|m| identity(m).is_some_and(|id| id.guest_path.as_deref() == Some(raw)))
+            {
+                return Some(i);
+            }
+            let content = file.map(ModuleIdentity::content_of);
+            return find(&|m| {
+                // A file the guest wrote is never one of the synthetic system libraries.
+                named(m)
+                    && content.is_none_or(|c| match identity(m) {
+                        Some(id) => id.content == c,
+                        None => !is_stub(m),
+                    })
+            });
+        }
+        find(&|m| identity(m).is_some_and(|id| id.soname.as_deref() == Some(raw))).or_else(|| {
+            find(&|m| {
+                named(m)
+                    && identity(m).is_none_or(|id| {
+                        id.soname.as_deref().is_none_or(|s| s == canon) || id.found_by_file_name()
+                    })
+            })
+        })
+    }
+
+    /// Whether host file `host`, found for `dlopen(raw)`, is a loaded library that the device's
+    /// linker would not find by that name: a host may keep libraries the app extracted beside the
+    /// ones of its library directory.
+    fn is_hidden_library(&self, raw: &str, host: &std::path::Path) -> bool {
+        let hidden = |id: &&ModuleIdentity| {
+            !id.found_by_file_name() && id.soname.as_deref().is_some_and(|s| s != raw)
+        };
+        let mut known = self.module_identities.values().filter(hidden).peekable();
+        if raw.contains('/') || known.peek().is_none() {
+            return false;
+        }
+        std::fs::read(host).is_ok_and(|bytes| {
+            let content = ModuleIdentity::content_of(&bytes);
+            known.any(|id| id.content == content)
+        })
+    }
+
     pub fn register_loaded_module(&mut self, entry: DlModuleEntry) {
-        if let Some(existing) = self
-            .loaded_modules
-            .iter_mut()
-            .find(|m| m.base_addr == entry.base_addr || m.name == entry.name)
-        {
+        let entry_base = entry.name.rsplit('/').next().unwrap_or(&entry.name);
+        let entry_is_stub = crate::loader::sys_stubs::is_sys_stub_addr(entry.base_addr);
+        if let Some(existing) = self.loaded_modules.iter_mut().find(|m| {
+            m.base_addr == entry.base_addr
+                || m.name == entry.name
+                || (!entry_is_stub
+                    && crate::loader::sys_stubs::is_sys_stub_addr(m.base_addr)
+                    && m.name.rsplit('/').next().unwrap_or(&m.name) == entry_base)
+        }) {
             *existing = entry;
         } else {
             self.loaded_modules.push(entry);
@@ -1110,15 +1529,31 @@ impl TrampolineTable {
             "[emu:hle_trampoline]",
             0,
         )?;
-        let pthread_create_insns: [u32; 9] = [
-            0xA9BE_7BFD, // stp x29, x30, [sp, #-32]!
-            0xF900_0BF3, // str x19, [sp, #16]
-            0xAA02_03F3, // mov x19, x2 (retval_slot)
-            0xD63F_0020, // blr x1 (start_routine(x0=arg))
-            0xF900_0260, // str x0, [x19]  <-- pthread_exit resume point (+16)
-            0xD280_0000, // mov x0, #0
-            0xF940_0BF3, // ldr x19, [sp, #16]
-            0xA8C2_7BFD, // ldp x29, x30, [sp], #32
+        let pthread_create_insns: [u32; 25] = [
+            0xA9B6_7BFD, // [ 0] +0x00: stp x29, x30, [sp, #-0xa0]!
+            0xA901_53F3, // [ 1] +0x04: stp x19, x20, [sp, #0x10]
+            0xA902_5BF5, // [ 2] +0x08: stp x21, x22, [sp, #0x20]
+            0xA903_63F7, // [ 3] +0x0c: stp x23, x24, [sp, #0x30]
+            0xA904_6BF9, // [ 4] +0x10: stp x25, x26, [sp, #0x40]
+            0xA905_73FB, // [ 5] +0x14: stp x27, x28, [sp, #0x50]
+            0x6D06_27E8, // [ 6] +0x18: stp d8, d9, [sp, #0x60]
+            0x6D07_2FEA, // [ 7] +0x1c: stp d10, d11, [sp, #0x70]
+            0x6D08_37EC, // [ 8] +0x20: stp d12, d13, [sp, #0x80]
+            0x6D09_3FEE, // [ 9] +0x24: stp d14, d15, [sp, #0x90]
+            0xAA02_03F3, // [10] +0x28: mov x19, x2 (retval_slot)
+            0xD63F_0020, // [11] +0x2c: blr x1 (start_routine(x0=arg))
+            0xF900_0260, // [12] +0x30: str x0, [x19]  <-- PTHREAD_EXIT_RESUME_ADDR
+            0xD280_0000, // [13] +0x34: mov x0, #0
+            0x6D49_3FEE, // [14] +0x38: ldp d14, d15, [sp, #0x90]
+            0x6D48_37EC, // [15] +0x3c: ldp d12, d13, [sp, #0x80]
+            0x6D47_2FEA, // [16] +0x40: ldp d10, d11, [sp, #0x70]
+            0x6D46_27E8, // [17] +0x44: ldp d8, d9, [sp, #0x60]
+            0xA945_73FB, // [18] +0x48: ldp x27, x28, [sp, #0x50]
+            0xA944_6BF9, // [19] +0x4c: ldp x25, x26, [sp, #0x40]
+            0xA943_63F7, // [20] +0x50: ldp x23, x24, [sp, #0x30]
+            0xA942_5BF5, // [21] +0x54: ldp x21, x22, [sp, #0x20]
+            0xA941_53F3, // [22] +0x58: ldp x19, x20, [sp, #0x10]
+            0xA8CA_7BFD, // [23] +0x5c: ldp x29, x30, [sp], #0xa0
             ARM64_RET_INSN,
         ];
         for (i, insn) in pthread_create_insns.iter().enumerate() {
@@ -1170,6 +1605,14 @@ impl TrampolineTable {
         ];
         for (i, insn) in dl_iter_insns.iter().enumerate() {
             mem.write_u32(uc, DL_ITERATE_STUB_ADDR + (i as u64) * 4, *insn)?;
+        }
+        // AArch64 静态 TLSDESC 解析跳板：X0 = &got_pair { resolver, tp_offset } -> 返回 X0 = tp_offset
+        let tlsdesc_insns: [u32; 2] = [
+            0xF940_0400, // ldr x0, [x0, #8]
+            ARM64_RET_INSN,
+        ];
+        for (i, insn) in tlsdesc_insns.iter().enumerate() {
+            mem.write_u32(uc, TLSDESC_RESOLVER_STUB_ADDR + (i as u64) * 4, *insn)?;
         }
         self.init_builtin_data_symbols(uc, mem)?;
         self.initialized = true;
@@ -1532,6 +1975,49 @@ impl TrampolineTable {
         self.name_to_addr.get(name).copied()
     }
 
+    /// Enables/disables POSIX detach/join semantics for safe-point thread execution.
+    pub(crate) fn set_thread_auto_run(&mut self, enabled: bool) {
+        self.threads.auto_run = enabled;
+    }
+
+    /// Number of created threads that have not run yet.
+    pub fn pending_thread_count(&self) -> usize {
+        self.pending_threads.len()
+    }
+
+    /// Removes and returns the oldest (lowest tid) pending thread: `(tid, start_routine, arg, detached)`.
+    pub(crate) fn take_next_pending_thread(&mut self) -> Option<(u64, u64, u64, bool)> {
+        let tid = *self.pending_threads.keys().min()?;
+        let (start, arg) = self.pending_threads.remove(&tid)?;
+        Some((tid, start, arg, self.threads.detached.contains(&tid)))
+    }
+
+    /// Records the end of a safe-point thread run: `Some(retval)` = finished, `None` = abandoned.
+    pub(crate) fn record_thread_end(&mut self, tid: u64, retval: Option<u64>) {
+        match retval {
+            Some(v) => {
+                if self.threads.detached.remove(&tid) {
+                    // Detached thread finished: its resources are released, nothing to join.
+                } else {
+                    self.threads.finished.insert(tid, v);
+                }
+            }
+            None => {
+                self.threads.abandoned.insert(tid);
+            }
+        }
+    }
+
+    /// Swaps the `pthread_exit` unwind frame stack (used to isolate a safe-point thread run).
+    pub(crate) fn swap_pthread_exit_stack(&mut self, frames: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+        std::mem::replace(&mut self.pthread_exit_stack, frames)
+    }
+
+    /// Whether the `pthread_exit` frame `(frame_sp, retval_slot)` is still on the unwind stack.
+    pub(crate) fn has_pthread_exit_frame(&self, frame: (u64, u64)) -> bool {
+        self.pthread_exit_stack.contains(&frame)
+    }
+
     pub(crate) fn export_tape_state(&self) -> TrampolineTapeState {
         let mut slot_names = vec![String::new(); self.slots.len()];
         for (name, &addr) in &self.name_to_addr {
@@ -1641,6 +2127,12 @@ impl TrampolineTable {
             .map(|(tid, f, a)| (tid, (f, a)))
             .collect();
         self.pthread_exit_stack = state.pthread_exit_stack;
+        // Finished/detached/abandoned records are not persisted in `.rtape` (pending threads are).
+        let auto_run = self.threads.auto_run;
+        self.threads = ThreadRuntime {
+            auto_run,
+            ..ThreadRuntime::default()
+        };
         self.sigactions = state.sigactions.into_iter().collect();
         self.sigmask = state.sigmask;
         self.mmap_backings = state.mmap_backings.into_iter().collect();
@@ -1653,6 +2145,9 @@ impl TrampolineTable {
         self.unimplemented_hits.clear();
         self.last_dlerror = state.last_dlerror;
         self.loaded_modules = state.loaded_modules;
+        let loaded = &self.loaded_modules;
+        self.module_identities
+            .retain(|base, _| loaded.iter().any(|m| m.base_addr == *base));
         self.lcg48_state = state.lcg48_state;
         self.errno_addr = state.errno_addr;
         if let Some(hd) = state.hle_data {
@@ -1680,6 +2175,7 @@ impl TrampolineTable {
             self.next_data_addr = HLE_DATA_BASE;
             self.data_mapped_end = HLE_DATA_BASE;
         }
+        self.strtok_cursor = 0;
         self.initialized = true;
         Ok(())
     }
@@ -1693,6 +2189,7 @@ pub(crate) struct TrampolineSnapshot {
     next_pthread_tid: u64,
     pending_threads: HashMap<u64, (u64, u64)>,
     pthread_exit_stack: Vec<(u64, u64)>,
+    threads: ThreadRuntime,
     sigactions: HashMap<i32, [u8; 32]>,
     sigmask: u64,
     mmap_backings: HashMap<u64, MmapFileBacking>,
@@ -1705,6 +2202,7 @@ pub(crate) struct TrampolineSnapshot {
     lcg48_state: u64,
     data_symbols: HashMap<String, (u64, u64)>,
     next_data_addr: u64,
+    strtok_cursor: u64,
 }
 
 /// HLE 数据符号区可序列化状态（供 `.rtape` 尾部扩展块 `"HLED"` 持久化，向后兼容旧磁带）
@@ -1807,18 +2305,207 @@ fn parse_c_i64(s: &str) -> i64 {
     }
 }
 
-/// 精简版 AAPCS64 `sscanf(input, fmt, ...)`（支持 `%d/%i/%u/%ld/%lu/%lld/%llu/%x/%X/%s/%c`）
-fn run_guest_sscanf<B: CpuBackend + ?Sized>(uc: &mut B, input: &str, fmt: &str) -> i32 {
+#[inline]
+fn is_c_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+#[inline]
+fn c_digit_val(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some(u32::from(b - b'0')),
+        b'a'..=b'z' => Some(u32::from(b - b'a') + 10),
+        b'A'..=b'Z' => Some(u32::from(b - b'A') + 10),
+        _ => None,
+    }
+}
+
+/// 严格按 C99/POSIX 语义解析前缀整数（支持 `strtol`/`strtoll`/`strtoul`/`strtoull`）
+/// 返回 `(value_bits, end_byte_offset, errno_opt)`
+fn parse_c_int_prefix(bytes: &[u8], base_raw: i32, is_signed: bool) -> (u64, usize, Option<i32>) {
+    if base_raw != 0 && !(2..=36).contains(&base_raw) {
+        return (0, 0, Some(22)); // EINVAL
+    }
+    let mut i = 0usize;
+    while i < bytes.len() && is_c_space(bytes[i]) {
+        i += 1;
+    }
+    let mut neg = false;
+    if i < bytes.len() {
+        if bytes[i] == b'-' {
+            neg = true;
+            i += 1;
+        } else if bytes[i] == b'+' {
+            i += 1;
+        }
+    }
+    let base: u32 = if base_raw == 0 {
+        if i + 2 < bytes.len()
+            && bytes[i] == b'0'
+            && matches!(bytes[i + 1], b'x' | b'X')
+            && c_digit_val(bytes[i + 2]).is_some_and(|d| d < 16)
+        {
+            i += 2;
+            16
+        } else if i < bytes.len() && bytes[i] == b'0' {
+            8
+        } else {
+            10
+        }
+    } else {
+        let b = base_raw as u32;
+        if b == 16
+            && i + 2 < bytes.len()
+            && bytes[i] == b'0'
+            && matches!(bytes[i + 1], b'x' | b'X')
+            && c_digit_val(bytes[i + 2]).is_some_and(|d| d < 16)
+        {
+            i += 2;
+        }
+        b
+    };
+
+    let digit_start = i;
+    let mut acc: u64 = 0;
+    let mut overflow = false;
+    let base64 = u64::from(base);
+    while i < bytes.len() {
+        let Some(d) = c_digit_val(bytes[i]).filter(|&d| d < base) else {
+            break;
+        };
+        i += 1;
+        if !overflow {
+            match acc
+                .checked_mul(base64)
+                .and_then(|v| v.checked_add(u64::from(d)))
+            {
+                Some(next) => acc = next,
+                None => overflow = true,
+            }
+        }
+    }
+
+    if i == digit_start {
+        return (0, 0, None);
+    }
+
+    if is_signed {
+        const I64_MIN_MAG: u64 = 0x8000_0000_0000_0000;
+        if neg {
+            if overflow || acc > I64_MIN_MAG {
+                (i64::MIN as u64, i, Some(34)) // ERANGE
+            } else {
+                (acc.wrapping_neg(), i, None)
+            }
+        } else if overflow || acc > i64::MAX as u64 {
+            (i64::MAX as u64, i, Some(34)) // ERANGE
+        } else {
+            (acc, i, None)
+        }
+    } else if overflow {
+        (u64::MAX, i, Some(34)) // ERANGE
+    } else if neg {
+        (acc.wrapping_neg(), i, None)
+    } else {
+        (acc, i, None)
+    }
+}
+
+/// 按 C99/POSIX 语义解析前缀浮点数（支持 `strtod`/`strtof`/`atof`）
+/// 返回 `(value, end_byte_offset)`
+fn parse_c_float_prefix(bytes: &[u8]) -> (f64, usize) {
+    let mut i = 0usize;
+    while i < bytes.len() && is_c_space(bytes[i]) {
+        i += 1;
+    }
+    let sign_start = i;
+    let mut neg = false;
+    if i < bytes.len() {
+        if bytes[i] == b'-' {
+            neg = true;
+            i += 1;
+        } else if bytes[i] == b'+' {
+            i += 1;
+        }
+    }
+    let rem = &bytes[i..];
+    if rem.len() >= 3 && rem[..3].eq_ignore_ascii_case(b"inf") {
+        let len = if rem.len() >= 8 && rem[..8].eq_ignore_ascii_case(b"infinity") {
+            8
+        } else {
+            3
+        };
+        return (if neg { f64::NEG_INFINITY } else { f64::INFINITY }, i + len);
+    }
+    if rem.len() >= 3 && rem[..3].eq_ignore_ascii_case(b"nan") {
+        let mut end = i + 3;
+        if end < bytes.len() && bytes[end] == b'(' {
+            let mut j = end + 1;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_')
+            {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b')' {
+                end = j + 1;
+            }
+        }
+        return (if neg { -f64::NAN } else { f64::NAN }, end);
+    }
+
+    let mut has_digits = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        has_digits = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            has_digits = true;
+            i += 1;
+        }
+    }
+    if !has_digits {
+        return (0.0, 0);
+    }
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        let exp_save = i;
+        i += 1;
+        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+            i += 1;
+        }
+        let exp_digits = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_digits {
+            i = exp_save;
+        }
+    }
+    let slice = std::str::from_utf8(&bytes[sign_start..i]).unwrap_or("0");
+    let val = slice.parse::<f64>().unwrap_or(0.0);
+    (val, i)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScanIntWidth {
+    Char,  // hh (1B)
+    Short, // h  (2B)
+    Int,   // default (4B)
+    Long,  // l / ll / z / j / t (8B on LP64 AArch64)
+}
+
+/// 精简版 AAPCS64 `sscanf(input, fmt, ...)`（按原始字节解析，严格遵循 `%hh`/`%h`/`%l`/`%ll`/`%z`/`%j`/`%t` 写入位宽）
+fn run_guest_sscanf<B: CpuBackend + ?Sized>(uc: &mut B, input: &[u8], fmt: &str) -> i32 {
     run_guest_scanf_core(uc, input, fmt).0
 }
 
 fn run_guest_scanf_core<B: CpuBackend + ?Sized>(
     uc: &mut B,
-    input: &str,
+    in_bytes: &[u8],
     fmt: &str,
 ) -> (i32, usize) {
     let mut in_pos = 0usize;
-    let in_bytes = input.as_bytes();
     let fmt_bytes = fmt.as_bytes();
     let mut fi = 0usize;
     let mut arg_idx = 2usize; // x2..x7, 然后栈参
@@ -1845,12 +2532,32 @@ fn run_guest_scanf_core<B: CpuBackend + ?Sized>(
         }
     };
 
+    let write_scanned_int = |uc: &mut B, dst: u64, val: u64, width: ScanIntWidth| {
+        if dst == 0 {
+            return;
+        }
+        match width {
+            ScanIntWidth::Char => {
+                let _ = uc.mem_write(dst, &[val as u8]);
+            }
+            ScanIntWidth::Short => {
+                let _ = uc.mem_write(dst, &(val as u16).to_le_bytes());
+            }
+            ScanIntWidth::Int => {
+                let _ = uc.mem_write(dst, &(val as u32).to_le_bytes());
+            }
+            ScanIntWidth::Long => {
+                let _ = uc.mem_write(dst, &val.to_le_bytes());
+            }
+        }
+    };
+
     while fi < fmt_bytes.len() {
-        if fmt_bytes[fi].is_ascii_whitespace() {
-            while fi < fmt_bytes.len() && fmt_bytes[fi].is_ascii_whitespace() {
+        if is_c_space(fmt_bytes[fi]) {
+            while fi < fmt_bytes.len() && is_c_space(fmt_bytes[fi]) {
                 fi += 1;
             }
-            while in_pos < in_bytes.len() && in_bytes[in_pos].is_ascii_whitespace() {
+            while in_pos < in_bytes.len() && is_c_space(in_bytes[in_pos]) {
                 in_pos += 1;
             }
             continue;
@@ -1880,14 +2587,28 @@ fn run_guest_scanf_core<B: CpuBackend + ?Sized>(
         };
         let mut width: Option<usize> = None;
         while fi < fmt_bytes.len() && fmt_bytes[fi].is_ascii_digit() {
-            width = Some(width.unwrap_or(0) * 10 + (fmt_bytes[fi] - b'0') as usize);
+            width = Some(
+                width
+                    .unwrap_or(0)
+                    .saturating_mul(10)
+                    .saturating_add((fmt_bytes[fi] - b'0') as usize),
+            );
             fi += 1;
         }
-        let mut is_long = false;
-        while fi < fmt_bytes.len() && matches!(fmt_bytes[fi], b'l' | b'h' | b'z') {
-            if fmt_bytes[fi] == b'l' || fmt_bytes[fi] == b'z' {
-                is_long = true;
-            }
+        let mut int_width = ScanIntWidth::Int;
+        if fi + 1 < fmt_bytes.len() && fmt_bytes[fi] == b'h' && fmt_bytes[fi + 1] == b'h' {
+            int_width = ScanIntWidth::Char;
+            fi += 2;
+        } else if fi < fmt_bytes.len() && fmt_bytes[fi] == b'h' {
+            int_width = ScanIntWidth::Short;
+            fi += 1;
+        } else if fi + 1 < fmt_bytes.len() && fmt_bytes[fi] == b'l' && fmt_bytes[fi + 1] == b'l' {
+            int_width = ScanIntWidth::Long;
+            fi += 2;
+        } else if fi < fmt_bytes.len()
+            && matches!(fmt_bytes[fi], b'l' | b'z' | b'j' | b't' | b'L')
+        {
+            int_width = ScanIntWidth::Long;
             fi += 1;
         }
         if fi >= fmt_bytes.len() {
@@ -1897,8 +2618,8 @@ fn run_guest_scanf_core<B: CpuBackend + ?Sized>(
         fi += 1;
 
         match spec {
-            b'd' | b'i' | b'u' | b'x' | b'X' => {
-                while in_pos < in_bytes.len() && in_bytes[in_pos].is_ascii_whitespace() {
+            b'd' | b'i' | b'u' | b'o' | b'x' | b'X' | b'p' => {
+                while in_pos < in_bytes.len() && is_c_space(in_bytes[in_pos]) {
                     in_pos += 1;
                 }
                 let max_end = width
@@ -1909,51 +2630,56 @@ fn run_guest_scanf_core<B: CpuBackend + ?Sized>(
                     neg = in_bytes[in_pos] == b'-';
                     in_pos += 1;
                 }
-                let mut radix = if matches!(spec, b'x' | b'X') { 16u32 } else { 10u32 };
-                if matches!(spec, b'i' | b'x' | b'X')
-                    && in_pos + 1 < max_end
+                let mut radix = match spec {
+                    b'x' | b'X' | b'p' => 16u32,
+                    b'o' => 8u32,
+                    _ => 10u32,
+                };
+                if matches!(spec, b'i' | b'x' | b'X' | b'p')
+                    && in_pos + 2 < max_end
                     && in_bytes[in_pos] == b'0'
                     && matches!(in_bytes[in_pos + 1], b'x' | b'X')
+                    && c_digit_val(in_bytes[in_pos + 2]).is_some_and(|d| d < 16)
                 {
                     radix = 16;
                     in_pos += 2;
+                } else if spec == b'i' && in_pos < max_end && in_bytes[in_pos] == b'0' {
+                    radix = 8;
                 }
                 let dstart = in_pos;
-                while in_pos < max_end && (in_bytes[in_pos] as char).is_digit(radix) {
+                let mut acc: u64 = 0;
+                while in_pos < max_end {
+                    let Some(d) = c_digit_val(in_bytes[in_pos]).filter(|&d| d < radix) else {
+                        break;
+                    };
+                    acc = acc.wrapping_mul(u64::from(radix)).wrapping_add(u64::from(d));
                     in_pos += 1;
                 }
                 if in_pos == dstart {
                     break;
                 }
-                let raw = &input[dstart..in_pos];
-                let uval = u64::from_str_radix(raw, radix).unwrap_or(0);
-                let val = if neg {
-                    (uval as i64).wrapping_neg() as u64
-                } else {
-                    uval
-                };
+                let val = if neg { acc.wrapping_neg() } else { acc };
                 if !suppress {
                     let dst = read_arg_ptr(uc, arg_idx);
                     arg_idx += 1;
-                    if dst != 0 {
-                        if is_long {
-                            let _ = uc.mem_write(dst, &val.to_le_bytes());
-                        } else {
-                            let _ = uc.mem_write(dst, &(val as u32).to_le_bytes());
-                        }
-                    }
+                    let w = if spec == b'p' {
+                        ScanIntWidth::Long
+                    } else {
+                        int_width
+                    };
+                    write_scanned_int(uc, dst, val, w);
                     matched += 1;
                 }
             }
             b's' => {
-                while in_pos < in_bytes.len() && in_bytes[in_pos].is_ascii_whitespace() {
+                while in_pos < in_bytes.len() && is_c_space(in_bytes[in_pos]) {
                     in_pos += 1;
                 }
                 let max_end = width
                     .map(|w| in_pos.saturating_add(w).min(in_bytes.len()))
                     .unwrap_or(in_bytes.len());
                 let start = in_pos;
-                while in_pos < max_end && !in_bytes[in_pos].is_ascii_whitespace() {
+                while in_pos < max_end && !is_c_space(in_bytes[in_pos]) {
                     in_pos += 1;
                 }
                 if in_pos == start {
@@ -2002,7 +2728,9 @@ fn run_guest_scanf_core<B: CpuBackend + ?Sized>(
                         break;
                     }
                     first = false;
-                    if fi + 1 < fmt_bytes.len() && fmt_bytes[fi] == b'-' && fmt_bytes[fi + 1] != b']'
+                    if fi + 1 < fmt_bytes.len()
+                        && fmt_bytes[fi] == b'-'
+                        && fmt_bytes[fi + 1] != b']'
                     {
                         let end_b = fmt_bytes[fi + 1];
                         fi += 2;
@@ -2038,32 +2766,23 @@ fn run_guest_scanf_core<B: CpuBackend + ?Sized>(
                     matched += 1;
                 }
             }
-            b'f' | b'g' | b'e' => {
-                while in_pos < in_bytes.len() && in_bytes[in_pos].is_ascii_whitespace() {
+            b'f' | b'F' | b'g' | b'G' | b'e' | b'E' => {
+                while in_pos < in_bytes.len() && is_c_space(in_bytes[in_pos]) {
                     in_pos += 1;
                 }
                 let max_end = width
                     .map(|w| in_pos.saturating_add(w).min(in_bytes.len()))
                     .unwrap_or(in_bytes.len());
-                let start = in_pos;
-                if in_pos < max_end && matches!(in_bytes[in_pos], b'+' | b'-') {
-                    in_pos += 1;
-                }
-                while in_pos < max_end
-                    && (in_bytes[in_pos].is_ascii_digit()
-                        || matches!(in_bytes[in_pos], b'.' | b'e' | b'E' | b'+' | b'-'))
-                {
-                    in_pos += 1;
-                }
-                if in_pos == start {
+                let (val, consumed) = parse_c_float_prefix(&in_bytes[in_pos..max_end]);
+                if consumed == 0 {
                     break;
                 }
-                let val: f64 = input[start..in_pos].parse().unwrap_or(0.0);
+                in_pos += consumed;
                 if !suppress {
                     let dst = read_arg_ptr(uc, arg_idx);
                     arg_idx += 1;
                     if dst != 0 {
-                        if is_long {
+                        if int_width == ScanIntWidth::Long {
                             let _ = uc.mem_write(dst, &val.to_le_bytes());
                         } else {
                             let _ = uc.mem_write(dst, &(val as f32).to_le_bytes());
@@ -2076,9 +2795,7 @@ fn run_guest_scanf_core<B: CpuBackend + ?Sized>(
                 if !suppress {
                     let dst = read_arg_ptr(uc, arg_idx);
                     arg_idx += 1;
-                    if dst != 0 {
-                        let _ = uc.mem_write(dst, &(in_pos as i32).to_le_bytes());
-                    }
+                    write_scanned_int(uc, dst, in_pos as u64, int_width);
                 }
             }
             _ => break,
@@ -2088,9 +2805,9 @@ fn run_guest_scanf_core<B: CpuBackend + ?Sized>(
 }
 
 /// 按 AAPCS64 规则解析 `snprintf`/`sprintf` 变参格式化字符串
-/// 支持 `%s`、`%d`/`%i`/`%u`、`%x`/`%X`、`%p`、`%c`、`%%` 以及宽度/零填充（如 `%02x`、`%08X`）
+/// 完整支持 `-`/`+`/` `/ `#`/`0` 标志、静态与 `*` 宽度、静态与 `.*` 精度、`hh`/`h`/`l`/`ll`/`z`/`j`/`t` 长度与 `%s`/`%d`/`%i`/`%u`/`%o`/`%x`/`%X`/`%p`/`%c`/`%f`/`%e`/`%g`/`%n`/`%%`
 fn format_guest_printf<B: CpuBackend + ?Sized>(
-    uc: &B,
+    uc: &mut B,
     fmt: &str,
     first_gpr_idx: usize,
 ) -> String {
@@ -2104,31 +2821,58 @@ fn format_guest_printf<B: CpuBackend + ?Sized>(
         RegisterARM64::X6,
         RegisterARM64::X7,
     ];
+    const FPRS: [RegisterARM64; 8] = [
+        RegisterARM64::D0,
+        RegisterARM64::D1,
+        RegisterARM64::D2,
+        RegisterARM64::D3,
+        RegisterARM64::D4,
+        RegisterARM64::D5,
+        RegisterARM64::D6,
+        RegisterARM64::D7,
+    ];
     let sp = uc.reg_read(RegisterARM64::SP).unwrap_or(0);
     let mut gpr = first_gpr_idx;
+    let mut fpr = 0usize;
     let mut stack_off = 0u64;
 
-    format_guest_printf_with_reader(uc, fmt, || {
-        if gpr < GPRS.len() {
+    let read_stack_u64 = |uc: &B, off: &mut u64| -> u64 {
+        let mut buf = [0u8; 8];
+        let v = if uc.mem_read(sp.wrapping_add(*off), &mut buf).is_ok() {
+            u64::from_le_bytes(buf)
+        } else {
+            0
+        };
+        *off = off.wrapping_add(8);
+        v
+    };
+
+    format_guest_printf_with_reader(uc, fmt, |uc, is_fp| {
+        if is_fp {
+            if fpr < FPRS.len() {
+                let v = uc.reg_read(FPRS[fpr]).unwrap_or(0);
+                fpr += 1;
+                v
+            } else {
+                read_stack_u64(uc, &mut stack_off)
+            }
+        } else if gpr < GPRS.len() {
             let v = uc.reg_read(GPRS[gpr]).unwrap_or(0);
             gpr += 1;
             v
         } else {
-            let mut buf = [0u8; 8];
-            let v = if uc.mem_read(sp + stack_off, &mut buf).is_ok() {
-                u64::from_le_bytes(buf)
-            } else {
-                0
-            };
-            stack_off += 8;
-            v
+            read_stack_u64(uc, &mut stack_off)
         }
     })
 }
 
 /// 按 AAPCS64 `va_list` 结构解析 `vsnprintf`/`__vsnprintf_chk`/`vasprintf`
 /// AAPCS64 `va_list` (32B): `{ __stack: u64, __gr_top: u64, __vr_top: u64, __gr_offs: i32, __vr_offs: i32 }`
-fn format_guest_vprintf<B: CpuBackend + ?Sized>(uc: &B, fmt: &str, va_list_ptr: u64) -> String {
+fn format_guest_vprintf<B: CpuBackend + ?Sized>(
+    uc: &mut B,
+    fmt: &str,
+    va_list_ptr: u64,
+) -> String {
     if va_list_ptr == 0 {
         return fmt.to_string();
     }
@@ -2138,10 +2882,22 @@ fn format_guest_vprintf<B: CpuBackend + ?Sized>(uc: &B, fmt: &str, va_list_ptr: 
     }
     let mut stack_ptr = u64::from_le_bytes(raw[0..8].try_into().unwrap());
     let gr_top = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+    let vr_top = u64::from_le_bytes(raw[16..24].try_into().unwrap());
     let mut gr_offs = i32::from_le_bytes(raw[24..28].try_into().unwrap());
+    let mut vr_offs = i32::from_le_bytes(raw[28..32].try_into().unwrap());
 
-    format_guest_printf_with_reader(uc, fmt, || {
-        let addr = if gr_offs < 0 {
+    format_guest_printf_with_reader(uc, fmt, |uc, is_fp| {
+        let addr = if is_fp {
+            if vr_offs < 0 {
+                let a = (vr_top as i64).wrapping_add(vr_offs as i64) as u64;
+                vr_offs = vr_offs.saturating_add(16);
+                a
+            } else {
+                let a = stack_ptr;
+                stack_ptr = stack_ptr.wrapping_add(8);
+                a
+            }
+        } else if gr_offs < 0 {
             let a = (gr_top as i64).wrapping_add(gr_offs as i64) as u64;
             gr_offs = gr_offs.saturating_add(8);
             a
@@ -2160,14 +2916,13 @@ fn format_guest_vprintf<B: CpuBackend + ?Sized>(uc: &B, fmt: &str, va_list_ptr: 
 }
 
 fn format_guest_printf_with_reader<B: CpuBackend + ?Sized, F>(
-    uc: &B,
+    uc: &mut B,
     fmt: &str,
     mut next_arg: F,
 ) -> String
 where
-    F: FnMut() -> u64,
+    F: FnMut(&B, bool) -> u64,
 {
-
     let bytes = fmt.as_bytes();
     let mut out = String::with_capacity(fmt.len() + 32);
     let mut i = 0;
@@ -2188,28 +2943,79 @@ where
             continue;
         }
 
+        // 1. Flags: '-', '+', ' ', '#', '0'
+        let mut left_align = false;
+        let mut plus_sign = false;
+        let mut space_sign = false;
+        let mut alt_form = false;
         let mut zero_pad = false;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'-' => left_align = true,
+                b'+' => plus_sign = true,
+                b' ' => space_sign = true,
+                b'#' => alt_form = true,
+                b'0' => zero_pad = true,
+                _ => break,
+            }
+            i += 1;
+        }
+
+        // 2. Field width (digits or '*')
         let mut width: usize = 0;
-        if bytes[i] == b'0' {
-            zero_pad = true;
+        if i < bytes.len() && bytes[i] == b'*' {
             i += 1;
-        }
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            width = width * 10 + (bytes[i] - b'0') as usize;
-            i += 1;
-        }
-        // 跳过精度段（如 %.4s）
-        if i < bytes.len() && bytes[i] == b'.' {
-            i += 1;
+            let w = next_arg(uc, false) as i32;
+            if w < 0 {
+                left_align = true;
+                width = w.unsigned_abs() as usize;
+            } else {
+                width = w as usize;
+            }
+        } else {
             while i < bytes.len() && bytes[i].is_ascii_digit() {
+                width = width
+                    .saturating_mul(10)
+                    .saturating_add((bytes[i] - b'0') as usize);
                 i += 1;
             }
         }
-        let mut is_long = false;
-        while i < bytes.len() && matches!(bytes[i], b'l' | b'h' | b'z') {
-            if bytes[i] == b'l' || bytes[i] == b'z' {
-                is_long = true;
+
+        // 3. Precision ('.digits' or '.*')
+        let mut prec: Option<usize> = None;
+        if i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'*' {
+                i += 1;
+                let p = next_arg(uc, false) as i32;
+                if p >= 0 {
+                    prec = Some(p as usize);
+                }
+            } else {
+                let mut p = 0usize;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    p = p
+                        .saturating_mul(10)
+                        .saturating_add((bytes[i] - b'0') as usize);
+                    i += 1;
+                }
+                prec = Some(p);
             }
+        }
+
+        // 4. Length modifier: hh, h, l, ll, z, j, t, L
+        let mut int_width = ScanIntWidth::Int;
+        if i + 1 < bytes.len() && bytes[i] == b'h' && bytes[i + 1] == b'h' {
+            int_width = ScanIntWidth::Char;
+            i += 2;
+        } else if i < bytes.len() && bytes[i] == b'h' {
+            int_width = ScanIntWidth::Short;
+            i += 1;
+        } else if i + 1 < bytes.len() && bytes[i] == b'l' && bytes[i + 1] == b'l' {
+            int_width = ScanIntWidth::Long;
+            i += 2;
+        } else if i < bytes.len() && matches!(bytes[i], b'l' | b'z' | b'j' | b't' | b'L') {
+            int_width = ScanIntWidth::Long;
             i += 1;
         }
         if i >= bytes.len() {
@@ -2218,58 +3024,230 @@ where
 
         let spec = bytes[i] as char;
         i += 1;
-        let val = next_arg();
-        let formatted = match spec {
+
+        if spec == 'n' {
+            let dst = next_arg(uc, false);
+            if dst != 0 {
+                let n = out.len() as u64;
+                match int_width {
+                    ScanIntWidth::Char => {
+                        let _ = uc.mem_write(dst, &[n as u8]);
+                    }
+                    ScanIntWidth::Short => {
+                        let _ = uc.mem_write(dst, &(n as u16).to_le_bytes());
+                    }
+                    ScanIntWidth::Int => {
+                        let _ = uc.mem_write(dst, &(n as u32).to_le_bytes());
+                    }
+                    ScanIntWidth::Long => {
+                        let _ = uc.mem_write(dst, &n.to_le_bytes());
+                    }
+                }
+            }
+            continue;
+        }
+
+        let mut prefix = String::new();
+        let mut body = String::new();
+        let mut is_numeric = false;
+
+        match spec {
             's' => {
-                if val == 0 {
+                let val = next_arg(uc, false);
+                let mut s = if val == 0 {
                     "(null)".to_string()
                 } else {
-                    read_guest_cstr(uc, val, 4096)
+                    let max_read = prec.unwrap_or(4096).min(65536);
+                    String::from_utf8_lossy(&read_guest_cstr_bytes(uc, val, max_read)).into_owned()
+                };
+                if let Some(p) = prec {
+                    if s.len() > p {
+                        let mut cut = p;
+                        while cut > 0 && !s.is_char_boundary(cut) {
+                            cut -= 1;
+                        }
+                        s.truncate(cut);
+                    }
                 }
+                body = s;
             }
             'd' | 'i' => {
-                if is_long {
-                    format!("{}", val as i64)
+                is_numeric = true;
+                let val = next_arg(uc, false);
+                let sval: i64 = match int_width {
+                    ScanIntWidth::Char => i64::from(val as i8),
+                    ScanIntWidth::Short => i64::from(val as i16),
+                    ScanIntWidth::Int => i64::from(val as i32),
+                    ScanIntWidth::Long => val as i64,
+                };
+                let mag: u64 = if sval < 0 {
+                    prefix.push('-');
+                    sval.unsigned_abs()
                 } else {
-                    format!("{}", val as i32)
+                    if plus_sign {
+                        prefix.push('+');
+                    } else if space_sign {
+                        prefix.push(' ');
+                    }
+                    sval as u64
+                };
+                body = if mag == 0 && prec == Some(0) {
+                    String::new()
+                } else {
+                    format!("{mag}")
+                };
+            }
+            'u' | 'o' | 'x' | 'X' => {
+                is_numeric = true;
+                let val = next_arg(uc, false);
+                let uval: u64 = match int_width {
+                    ScanIntWidth::Char => u64::from(val as u8),
+                    ScanIntWidth::Short => u64::from(val as u16),
+                    ScanIntWidth::Int => u64::from(val as u32),
+                    ScanIntWidth::Long => val,
+                };
+                body = if uval == 0 && prec == Some(0) {
+                    String::new()
+                } else {
+                    match spec {
+                        'u' => format!("{uval}"),
+                        'o' => format!("{uval:o}"),
+                        'x' => format!("{uval:x}"),
+                        _ => format!("{uval:X}"),
+                    }
+                };
+                if alt_form && uval != 0 {
+                    match spec {
+                        'x' => prefix.push_str("0x"),
+                        'X' => prefix.push_str("0X"),
+                        'o' if !body.starts_with('0') => prefix.push('0'),
+                        _ => {}
+                    }
+                } else if alt_form && spec == 'o' && body.is_empty() {
+                    body.push('0');
                 }
             }
-            'u' => {
-                if is_long {
-                    format!("{val}")
+            'p' => {
+                let val = next_arg(uc, false);
+                if val == 0 {
+                    body = "0x0".to_string();
                 } else {
-                    format!("{}", val as u32)
+                    prefix.push_str("0x");
+                    body = format!("{val:x}");
                 }
             }
-            'x' => {
-                if is_long {
-                    format!("{val:x}")
-                } else {
-                    format!("{:x}", val as u32)
-                }
+            'c' => {
+                let val = next_arg(uc, false);
+                body.push((val as u8) as char);
             }
-            'X' => {
-                if is_long {
-                    format!("{val:X}")
-                } else {
-                    format!("{:X}", val as u32)
+            'f' | 'F' | 'e' | 'E' | 'g' | 'G' => {
+                is_numeric = true;
+                let mut v = f64::from_bits(next_arg(uc, true));
+                if v.is_sign_negative() && !v.is_nan() {
+                    prefix.push('-');
+                    v = -v;
+                } else if plus_sign {
+                    prefix.push('+');
+                } else if space_sign {
+                    prefix.push(' ');
                 }
+                let p = prec.unwrap_or(6);
+                body = if v.is_nan() {
+                    if spec.is_ascii_uppercase() { "NAN" } else { "nan" }.to_string()
+                } else if v.is_infinite() {
+                    if spec.is_ascii_uppercase() { "INF" } else { "inf" }.to_string()
+                } else {
+                    match spec {
+                        'f' | 'F' => format!("{v:.p$}"),
+                        'e' => format!("{v:.p$e}"),
+                        'E' => format!("{v:.p$E}"),
+                        _ => format!("{v:.p$}"),
+                    }
+                };
             }
-            'p' => format!("0x{val:x}"),
-            'c' => format!("{}", (val as u8) as char),
-            _ => format!("%{spec}"),
-        };
-
-        if width > formatted.len() {
-            let pad_ch = if zero_pad { '0' } else { ' ' };
-            for _ in 0..(width - formatted.len()) {
-                out.push(pad_ch);
+            _ => {
+                body = format!("%{spec}");
             }
         }
-        out.push_str(&formatted);
+
+        // Integer precision zero-padding (before field width padding)
+        if is_numeric && matches!(spec, 'd' | 'i' | 'u' | 'o' | 'x' | 'X') {
+            if let Some(p) = prec {
+                if p > body.len() {
+                    let mut padded = String::with_capacity(p);
+                    for _ in 0..(p - body.len()) {
+                        padded.push('0');
+                    }
+                    padded.push_str(&body);
+                    body = padded;
+                }
+            }
+        }
+
+        let total_len = prefix.len() + body.len();
+        let effective_zero = zero_pad
+            && !left_align
+            && is_numeric
+            && !(matches!(spec, 'd' | 'i' | 'u' | 'o' | 'x' | 'X') && prec.is_some());
+
+        if width > total_len {
+            let pad = width - total_len;
+            if left_align {
+                out.push_str(&prefix);
+                out.push_str(&body);
+                for _ in 0..pad {
+                    out.push(' ');
+                }
+            } else if effective_zero {
+                out.push_str(&prefix);
+                for _ in 0..pad {
+                    out.push('0');
+                }
+                out.push_str(&body);
+            } else {
+                for _ in 0..pad {
+                    out.push(' ');
+                }
+                out.push_str(&prefix);
+                out.push_str(&body);
+            }
+        } else {
+            out.push_str(&prefix);
+            out.push_str(&body);
+        }
     }
 
     out
+}
+
+/// The text of a `printf`-like call: arguments from general register `first_gpr` on, or from
+/// `va_list`.
+pub(crate) fn format_guest_message<B: CpuBackend + ?Sized>(
+    uc: &mut B,
+    fmt: &str,
+    va_list: Option<u64>,
+    first_gpr: usize,
+) -> String {
+    match va_list {
+        Some(list) => format_guest_vprintf(uc, fmt, list),
+        None => format_guest_printf(uc, fmt, first_gpr),
+    }
+}
+
+/// The canonical `libfoo.so` name of an extracted or versioned shared-object file name:
+/// `libfoo.so_30166` and `libfoo.so.1` both give `libfoo.so`; anything else is unchanged.
+pub fn canonical_so_name(base: &str) -> &str {
+    if let Some(i) = base.rfind(".so") {
+        let rest = &base[i + 3..];
+        let suffix_ok = rest.is_empty()
+            || ((rest.starts_with('_') || rest.starts_with('.'))
+                && rest.len() > 1
+                && rest[1..].bytes().all(|b| b.is_ascii_digit() || b == b'.'));
+        if suffix_ok {
+            return &base[..i + 3];
+        }
+    }
+    base
 }
 
 /// 按槽位地址分发 HLE 跳板（供 Unicorn Code Hook 与非 Unicorn `SVC #0x1001` 外部陷阱循环共用）
@@ -2280,6 +3258,37 @@ where
 {
     let action = {
         let (table, _, _) = get_state(uc.get_data_mut());
+        if table.is_slot_suppressed(slot_addr) {
+            return false;
+        }
+        if table.has_deferred_attach(slot_addr) {
+            table.begin_deferred_attach(slot_addr);
+            return false;
+        }
+        table.lookup(slot_addr)
+    };
+    let Some(builtin) = action else {
+        return false;
+    };
+    execute_hle_builtin(uc, builtin, get_state);
+    true
+}
+
+/// 在用户 `hook.attach` / `hook.import` 的 `onEnter` 全部执行完毕后补分发该跳板槽位的内置 HLE
+pub fn dispatch_trampoline_slot_after_attach<B, D, F>(
+    uc: &mut B,
+    slot_addr: u64,
+    get_state: &mut F,
+) -> bool
+where
+    B: BackendWithData<D> + ?Sized,
+    F: FnMut(&mut D) -> (&mut TrampolineTable, &mut MemoryManager, &mut VirtualFs),
+{
+    let action = {
+        let (table, _, _) = get_state(uc.get_data_mut());
+        if table.is_slot_suppressed(slot_addr) {
+            return false;
+        }
         table.lookup(slot_addr)
     };
     let Some(builtin) = action else {
@@ -2314,29 +3323,28 @@ where
 /// 将标准 Linux 负错误码转换为 C 库约定（设置 `*__errno() = -res` 并返回 `-1`）
 #[inline]
 fn c_errno_ret<B: CpuBackend + ?Sized>(uc: &mut B, errno_addr: u64, res: i64) -> u64 {
-    if res < 0 {
+    if (-4095..0).contains(&res) {
         let err = (-res) as i32;
-        let _ = uc.mem_write(errno_addr, &err.to_le_bytes());
+        if errno_addr != 0 {
+            let _ = uc.mem_write(errno_addr, &err.to_le_bytes());
+        }
         u64::MAX
     } else {
         res as u64
     }
 }
 
-/// 按 Linux AArch64 ABI 填充 128 字节 `struct stat`
+/// 按 Linux AArch64 ABI 填充 128 字节 `struct stat`（复用 `syscall::write_aarch64_stat`）。
+/// `path` 为访客路径（若可得），用于与 `maps` 一致的 `st_dev`/`st_ino`。
 #[inline]
 fn write_aarch64_stat<B: CpuBackend + ?Sized>(
     uc: &mut B,
     stat_buf: u64,
     mode: u32,
     size: u64,
+    path: Option<&str>,
 ) -> bool {
-    let mut st = [0u8; 128];
-    st[16..20].copy_from_slice(&mode.to_le_bytes());
-    st[48..56].copy_from_slice(&size.to_le_bytes());
-    st[56..60].copy_from_slice(&4096i32.to_le_bytes()); // st_blksize
-    st[64..72].copy_from_slice(&(size.div_ceil(512) as i64).to_le_bytes()); // st_blocks
-    uc.mem_write(stat_buf, &st).is_ok()
+    crate::os::syscall::write_aarch64_stat(uc, stat_buf, mode, size, path)
 }
 
 /// 标准 IEEE 802.3 zlib `crc32` 计算（多项式 `0xEDB88320`）
@@ -2350,26 +3358,6 @@ fn zlib_crc32(crc: u32, data: &[u8]) -> u32 {
         }
     }
     !c
-}
-
-/// 将 Linux `PROT_READ/WRITE/EXEC` 转换为 Unicorn `Prot`
-#[inline]
-fn linux_prot_to_uc(prot: u64) -> Prot {
-    let mut p = Prot::NONE;
-    if prot & 0x1 != 0 {
-        p |= Prot::READ;
-    }
-    if prot & 0x2 != 0 {
-        p |= Prot::WRITE;
-    }
-    if prot & 0x4 != 0 {
-        p |= Prot::EXEC;
-    }
-    if p == Prot::NONE {
-        Prot::READ | Prot::WRITE
-    } else {
-        p
-    }
 }
 
 /// 在 HLE 回调上下文中查询已分配数据符号；若为内置数据符号且尚未延迟重建（例如从旧版 `.rtape` 恢复），按需触发初始化
@@ -2423,9 +3411,13 @@ where
     let ret: u64 = match builtin {
         HleBuiltin::Malloc => {
             let alloc_sz = x0.max(1);
-            let raw = {
-                let (_, mem, _) = get_state(uc.get_data_mut());
-                mem.alloc_heap(16 + alloc_sz).unwrap_or(0)
+            let total_req = alloc_sz.checked_add(16);
+            let raw = match total_req {
+                Some(total) => {
+                    let (_, mem, _) = get_state(uc.get_data_mut());
+                    mem.alloc_heap(total).unwrap_or(0)
+                }
+                None => 0,
             };
             if raw != 0 {
                 let _ = uc.mem_write(raw, &0x4845_4150_424C_4B31u64.to_le_bytes());
@@ -2444,21 +3436,46 @@ where
                 });
                 ptr
             } else {
+                let (table, _, vfs) = get_state(uc.get_data_mut());
+                let eaddr = table.errno_addr;
+                vfs.breadcrumbs().push(format!(
+                    "[HLE OOM] malloc/new(size=0x{x0:x}, caller=0x{caller_pc:x}) -> NULL"
+                ));
+                tracing::warn!(
+                    target: "runidbg::hle",
+                    size = format_args!("0x{x0:x}"),
+                    caller = format_args!("0x{caller_pc:x}"),
+                    "malloc/operator new 分配失败返回 NULL"
+                );
+                if eaddr != 0 {
+                    let _ = uc.mem_write(eaddr, &12i32.to_le_bytes()); // ENOMEM
+                }
                 0
             }
         }
         HleBuiltin::Calloc => {
-            let total = x0.saturating_mul(x1).max(1);
-            let raw = {
-                let (_, mem, _) = get_state(uc.get_data_mut());
-                mem.alloc_heap(16 + total).unwrap_or(0)
+            let total_opt = x0.checked_mul(x1).and_then(|t| t.max(1).checked_add(16));
+            let (total, raw) = match total_opt {
+                Some(with_hdr) => {
+                    let t = with_hdr - 16;
+                    let (_, mem, _) = get_state(uc.get_data_mut());
+                    (t, mem.alloc_heap(with_hdr).unwrap_or(0))
+                }
+                None => (0, 0),
             };
             if raw != 0 {
                 let _ = uc.mem_write(raw, &0x4845_4150_424C_4B31u64.to_le_bytes());
                 let _ = uc.mem_write(raw + 8, &total.to_le_bytes());
-                let zeros = vec![0u8; total as usize];
-                let _ = uc.mem_write(raw + 16, &zeros);
                 let ptr = raw + 16;
+                let zero_chunk = [0u8; 4096];
+                let mut rem = total as usize;
+                let mut dst = ptr;
+                while rem > 0 {
+                    let n = rem.min(zero_chunk.len());
+                    let _ = uc.mem_write(dst, &zero_chunk[..n]);
+                    dst += n as u64;
+                    rem -= n;
+                }
                 let (tramp, mem, _) = get_state(uc.get_data_mut());
                 mem.record_heap_alloc(ptr, total, caller_pc, "calloc");
                 tramp.push_hle_event(crate::tracer::HleOpEvent {
@@ -2481,6 +3498,14 @@ where
                 });
                 ptr
             } else {
+                let (table, _, vfs) = get_state(uc.get_data_mut());
+                let eaddr = table.errno_addr;
+                vfs.breadcrumbs().push(format!(
+                    "[HLE OOM] calloc(nmemb=0x{x0:x}, size=0x{x1:x}, caller=0x{caller_pc:x}) -> NULL"
+                ));
+                if eaddr != 0 {
+                    let _ = uc.mem_write(eaddr, &12i32.to_le_bytes());
+                }
                 0
             }
         }
@@ -2504,9 +3529,12 @@ where
                 0
             } else {
                 let new_size = x1;
-                let raw = {
-                    let (_, mem, _) = get_state(uc.get_data_mut());
-                    mem.alloc_heap(16 + new_size).unwrap_or(0)
+                let raw = match new_size.checked_add(16) {
+                    Some(total) => {
+                        let (_, mem, _) = get_state(uc.get_data_mut());
+                        mem.alloc_heap(total).unwrap_or(0)
+                    }
+                    None => 0,
                 };
                 if raw != 0 {
                     let _ = uc.mem_write(raw, &0x4845_4150_424C_4B31u64.to_le_bytes());
@@ -2520,10 +3548,20 @@ where
                             let old_sz = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
                             if magic == 0x4845_4150_424C_4B31 {
                                 let copy_len = old_sz.min(new_size) as usize;
-                                let mut data = vec![0u8; copy_len];
-                                if uc.mem_read(old_ptr, &mut data).is_ok()
-                                    && uc.mem_write(new_ptr, &data).is_ok()
-                                {
+                                let mut chunk = vec![0u8; copy_len.min(65536)];
+                                let mut done = 0usize;
+                                let mut ok = true;
+                                while done < copy_len {
+                                    let n = (copy_len - done).min(chunk.len());
+                                    if uc.mem_read(old_ptr + done as u64, &mut chunk[..n]).is_err()
+                                        || uc.mem_write(new_ptr + done as u64, &chunk[..n]).is_err()
+                                    {
+                                        ok = false;
+                                        break;
+                                    }
+                                    done += n;
+                                }
+                                if ok {
                                     copied_len = copy_len as u64;
                                 }
                             }
@@ -2566,8 +3604,67 @@ where
                     }
                     new_ptr
                 } else {
+                    let (table, _, vfs) = get_state(uc.get_data_mut());
+                    let eaddr = table.errno_addr;
+                    vfs.breadcrumbs().push(format!(
+                        "[HLE OOM] realloc(ptr=0x{old_ptr:x}, size=0x{new_size:x}, caller=0x{caller_pc:x}) -> NULL"
+                    ));
+                    if eaddr != 0 {
+                        let _ = uc.mem_write(eaddr, &12i32.to_le_bytes());
+                    }
                     0
                 }
+            }
+        }
+        HleBuiltin::AlignedNew => {
+            // C++17 aligned operator new(size_t size, std::align_val_t align)
+            let alloc_sz = x0.max(1);
+            let alignment = x1.max(16);
+            let raw = {
+                let (_, mem, _) = get_state(uc.get_data_mut());
+                mem.alloc_heap_aligned_with_header(alloc_sz, alignment)
+                    .unwrap_or(0)
+            };
+            if raw != 0 {
+                let aligned = raw + 16;
+                let _ = uc.mem_write(raw, &0x4845_4150_424C_4B31u64.to_le_bytes());
+                let _ = uc.mem_write(raw + 8, &alloc_sz.to_le_bytes());
+                let (tramp, mem, _) = get_state(uc.get_data_mut());
+                mem.record_heap_alloc(aligned, alloc_sz, caller_pc, "aligned_new");
+                tramp.push_hle_event(crate::tracer::HleOpEvent {
+                    kind: crate::tracer::ExtKind::HleMalloc,
+                    subop_or_byte: 3,
+                    aux_subop: 0,
+                    dst: aligned,
+                    src: 0,
+                    len: alloc_sz,
+                    caller_pc,
+                });
+                aligned
+            } else {
+                let (table, _, vfs) = get_state(uc.get_data_mut());
+                let eaddr = table.errno_addr;
+                vfs.breadcrumbs().push(format!(
+                    "[HLE OOM] aligned_new(size=0x{x0:x}, align=0x{x1:x}, caller=0x{caller_pc:x}) -> NULL"
+                ));
+                if eaddr != 0 {
+                    let _ = uc.mem_write(eaddr, &12i32.to_le_bytes());
+                }
+                0
+            }
+        }
+        HleBuiltin::MallocUsableSize => {
+            if x0 >= 16 {
+                let mut hdr = [0u8; 16];
+                if uc.mem_read(x0 - 16, &mut hdr).is_ok()
+                    && u64::from_le_bytes(hdr[0..8].try_into().unwrap()) == 0x4845_4150_424C_4B31
+                {
+                    u64::from_le_bytes(hdr[8..16].try_into().unwrap())
+                } else {
+                    0
+                }
+            } else {
+                0
             }
         }
         HleBuiltin::PosixMemalign => {
@@ -2622,86 +3719,195 @@ where
             0
         }
         HleBuiltin::CxaAtexit | HleBuiltin::NoopZero => 0,
+        HleBuiltin::CxaGuardAcquire => {
+            // Itanium C++ ABI / ARM64 Bionic: int __cxa_guard_acquire(uint64_t *guard_object)
+            // Returns 1 if initialization is needed (low bit == 0), 0 if already initialized.
+            if x0 == 0 {
+                0
+            } else {
+                let mut b = [0u8; 1];
+                if uc.mem_read(x0, &mut b).is_ok() && (b[0] & 1) == 0 {
+                    let _ = uc.mem_write(x0, &[b[0] | 2]);
+                    1
+                } else {
+                    0
+                }
+            }
+        }
+        HleBuiltin::CxaGuardRelease => {
+            // void __cxa_guard_release(uint64_t *guard_object): mark initialized (bit 0 = 1)
+            if x0 != 0 {
+                let _ = uc.mem_write(x0, &1u64.to_le_bytes());
+            }
+            0
+        }
+        HleBuiltin::CxaGuardAbort => {
+            // void __cxa_guard_abort(uint64_t *guard_object): clear guard so retry is allowed
+            if x0 != 0 {
+                let _ = uc.mem_write(x0, &0u64.to_le_bytes());
+            }
+            0
+        }
         HleBuiltin::Memcpy | HleBuiltin::Memmove => {
-            let len = x2 as usize;
-            if len > 0 {
-                let mut buf = vec![0u8; len];
-                if uc.mem_read(x1, &mut buf).is_ok() && uc.mem_write(x0, &buf).is_ok() {
+            let total = x2;
+            if total > 0 && x0 != x1 {
+                const CHUNK: u64 = 65536;
+                let mut buf = vec![0u8; total.min(CHUNK) as usize];
+                let mut copied = 0u64;
+                let backward = matches!(builtin, HleBuiltin::Memmove)
+                    && x0 > x1
+                    && x0 < x1.saturating_add(total);
+                if backward {
+                    let mut rem = total;
+                    while rem > 0 {
+                        let n = rem.min(CHUNK);
+                        rem -= n;
+                        let s = &mut buf[..n as usize];
+                        if uc.mem_read(x1.wrapping_add(rem), s).is_err()
+                            || uc.mem_write(x0.wrapping_add(rem), s).is_err()
+                        {
+                            break;
+                        }
+                        copied += n;
+                    }
+                } else {
+                    while copied < total {
+                        let n = (total - copied).min(CHUNK);
+                        let s = &mut buf[..n as usize];
+                        if uc.mem_read(x1.wrapping_add(copied), s).is_err()
+                            || uc.mem_write(x0.wrapping_add(copied), s).is_err()
+                        {
+                            break;
+                        }
+                        copied += n;
+                    }
+                }
+                if copied > 0 {
                     let subop = if matches!(builtin, HleBuiltin::Memmove) {
                         1
                     } else {
                         0
                     };
-                    let (tramp, _, _) = get_state(uc.get_data_mut());
-                    tramp.push_hle_event(crate::tracer::HleOpEvent {
-                        kind: crate::tracer::ExtKind::HleMemcpy,
-                        subop_or_byte: subop,
-                        aux_subop: 0,
-                        dst: x0,
-                        src: x1,
-                        len: x2,
-                        caller_pc,
-                    });
+                    let touches_exec = {
+                        let (tramp, mem, _) = get_state(uc.get_data_mut());
+                        tramp.push_hle_event(crate::tracer::HleOpEvent {
+                            kind: crate::tracer::ExtKind::HleMemcpy,
+                            subop_or_byte: subop,
+                            aux_subop: 0,
+                            dst: x0,
+                            src: x1,
+                            len: copied,
+                            caller_pc,
+                        });
+                        mem.has_exec_overlap(x0, copied)
+                    };
+                    if touches_exec {
+                        let _ = uc.flush_cache(x0, x0.saturating_add(copied));
+                    }
                 }
             }
             x0
         }
         HleBuiltin::Memset => {
-            let len = x2 as usize;
-            if len > 0 {
+            let total = x2;
+            if total > 0 {
                 let byte = (x1 & 0xFF) as u8;
-                let buf = vec![byte; len];
-                if uc.mem_write(x0, &buf).is_ok() {
-                    let (tramp, _, _) = get_state(uc.get_data_mut());
-                    tramp.push_hle_event(crate::tracer::HleOpEvent {
-                        kind: crate::tracer::ExtKind::HleMemset,
-                        subop_or_byte: byte,
-                        aux_subop: 0,
-                        dst: x0,
-                        src: byte as u64,
-                        len: x2,
-                        caller_pc,
-                    });
+                const CHUNK: u64 = 65536;
+                let buf = vec![byte; total.min(CHUNK) as usize];
+                let mut written = 0u64;
+                while written < total {
+                    let n = (total - written).min(CHUNK);
+                    if uc.mem_write(x0.wrapping_add(written), &buf[..n as usize]).is_err() {
+                        break;
+                    }
+                    written += n;
+                }
+                if written > 0 {
+                    let touches_exec = {
+                        let (tramp, mem, _) = get_state(uc.get_data_mut());
+                        tramp.push_hle_event(crate::tracer::HleOpEvent {
+                            kind: crate::tracer::ExtKind::HleMemset,
+                            subop_or_byte: byte,
+                            aux_subop: 0,
+                            dst: x0,
+                            src: byte as u64,
+                            len: written,
+                            caller_pc,
+                        });
+                        mem.has_exec_overlap(x0, written)
+                    };
+                    if touches_exec {
+                        let _ = uc.flush_cache(x0, x0.saturating_add(written));
+                    }
                 }
             }
             x0
         }
         HleBuiltin::Bzero => {
-            let len = x1 as usize;
-            if len > 0 {
-                let buf = vec![0u8; len];
-                if uc.mem_write(x0, &buf).is_ok() {
-                    let (tramp, _, _) = get_state(uc.get_data_mut());
-                    tramp.push_hle_event(crate::tracer::HleOpEvent {
-                        kind: crate::tracer::ExtKind::HleMemset,
-                        subop_or_byte: 0,
-                        aux_subop: 1,
-                        dst: x0,
-                        src: 0,
-                        len: x1,
-                        caller_pc,
-                    });
+            let total = x1;
+            if total > 0 {
+                const CHUNK: u64 = 65536;
+                let buf = vec![0u8; total.min(CHUNK) as usize];
+                let mut written = 0u64;
+                while written < total {
+                    let n = (total - written).min(CHUNK);
+                    if uc.mem_write(x0.wrapping_add(written), &buf[..n as usize]).is_err() {
+                        break;
+                    }
+                    written += n;
+                }
+                if written > 0 {
+                    let touches_exec = {
+                        let (tramp, mem, _) = get_state(uc.get_data_mut());
+                        tramp.push_hle_event(crate::tracer::HleOpEvent {
+                            kind: crate::tracer::ExtKind::HleMemset,
+                            subop_or_byte: 0,
+                            aux_subop: 1,
+                            dst: x0,
+                            src: 0,
+                            len: written,
+                            caller_pc,
+                        });
+                        mem.has_exec_overlap(x0, written)
+                    };
+                    if touches_exec {
+                        let _ = uc.flush_cache(x0, x0.saturating_add(written));
+                    }
                 }
             }
             0
         }
         HleBuiltin::Memcmp => {
-            let len = x2 as usize;
-            let mut a = vec![0u8; len];
-            let mut b = vec![0u8; len];
-            if len > 0 && uc.mem_read(x0, &mut a).is_ok() && uc.mem_read(x1, &mut b).is_ok() {
-                match a.cmp(&b) {
-                    std::cmp::Ordering::Less => (-1i64) as u64,
-                    std::cmp::Ordering::Equal => 0,
-                    std::cmp::Ordering::Greater => 1,
+            let total = x2;
+            const CHUNK: u64 = 65536;
+            let mut a = vec![0u8; total.min(CHUNK) as usize];
+            let mut b = vec![0u8; total.min(CHUNK) as usize];
+            let mut off = 0u64;
+            let mut cmp_res = 0u64;
+            while off < total {
+                let n = (total - off).min(CHUNK) as usize;
+                if uc.mem_read(x0.wrapping_add(off), &mut a[..n]).is_err()
+                    || uc.mem_read(x1.wrapping_add(off), &mut b[..n]).is_err()
+                {
+                    break;
                 }
-            } else {
-                0
+                match a[..n].cmp(&b[..n]) {
+                    std::cmp::Ordering::Less => {
+                        cmp_res = (-1i64) as u64;
+                        break;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        cmp_res = 1;
+                        break;
+                    }
+                    std::cmp::Ordering::Equal => off += n as u64,
+                }
             }
+            cmp_res
         }
         HleBuiltin::Memchr => {
             let needle = (x1 & 0xFF) as u8;
-            let len = (x2 as usize).min(4 * 1024 * 1024);
+            let len = (x2 as usize).min(16 * 1024 * 1024);
             let mut buf = vec![0u8; len];
             if len > 0 && uc.mem_read(x0, &mut buf).is_ok() {
                 buf.iter()
@@ -2710,6 +3916,40 @@ where
                     .unwrap_or(0)
             } else {
                 0
+            }
+        }
+        HleBuiltin::Memrchr => {
+            let needle = (x1 & 0xFF) as u8;
+            let len = (x2 as usize).min(16 * 1024 * 1024);
+            let mut buf = vec![0u8; len];
+            if len > 0 && uc.mem_read(x0, &mut buf).is_ok() {
+                buf.iter()
+                    .rposition(|&b| b == needle)
+                    .map(|p| x0 + p as u64)
+                    .unwrap_or(0)
+            } else {
+                0
+            }
+        }
+        HleBuiltin::Memmem => {
+            // void *memmem(const void *haystack, size_t haystacklen, const void *needle, size_t needlelen)
+            let hay_len = (x1 as usize).min(32 * 1024 * 1024);
+            let needle_len = (x3 as usize).min(1024 * 1024);
+            if needle_len == 0 {
+                x0
+            } else if needle_len > hay_len || x0 == 0 || x2 == 0 {
+                0
+            } else {
+                let mut hay = vec![0u8; hay_len];
+                let mut needle = vec![0u8; needle_len];
+                if uc.mem_read(x0, &mut hay).is_ok() && uc.mem_read(x2, &mut needle).is_ok() {
+                    hay.windows(needle_len)
+                        .position(|w| w == needle.as_slice())
+                        .map(|p| x0 + p as u64)
+                        .unwrap_or(0)
+                } else {
+                    0
+                }
             }
         }
         HleBuiltin::Strlen => read_guest_cstr_bytes(uc, x0, 1024 * 1024).len() as u64,
@@ -2789,6 +4029,63 @@ where
             let _ = uc.mem_write(x0 + dst_len as u64, &src);
             x0
         }
+        HleBuiltin::Strncat => {
+            let n = (x2 as usize).min(1024 * 1024);
+            let dst_len = read_guest_cstr_bytes(uc, x0, 1024 * 1024).len();
+            let mut src = read_guest_cstr_bytes(uc, x1, n);
+            src.push(0);
+            let _ = uc.mem_write(x0 + dst_len as u64, &src);
+            x0
+        }
+        HleBuiltin::Strlcpy => {
+            // size_t strlcpy(char *dst, const char *src, size_t size)
+            let size = x2 as usize;
+            let src = read_guest_cstr_bytes(uc, x1, 1024 * 1024);
+            if size > 0 && x0 != 0 {
+                let copy_len = src.len().min(size - 1);
+                let mut out = Vec::with_capacity(copy_len + 1);
+                out.extend_from_slice(&src[..copy_len]);
+                out.push(0);
+                let _ = uc.mem_write(x0, &out);
+            }
+            src.len() as u64
+        }
+        HleBuiltin::Strlcat => {
+            // size_t strlcat(char *dst, const char *src, size_t size)
+            let size = x2 as usize;
+            let src = read_guest_cstr_bytes(uc, x1, 1024 * 1024);
+            let dst_len = if x0 != 0 && size > 0 {
+                read_guest_cstr_bytes(uc, x0, size).len()
+            } else {
+                0
+            };
+            if dst_len >= size {
+                (size + src.len()) as u64
+            } else {
+                let copy_len = src.len().min(size - dst_len - 1);
+                let mut out = Vec::with_capacity(copy_len + 1);
+                out.extend_from_slice(&src[..copy_len]);
+                out.push(0);
+                let _ = uc.mem_write(x0 + dst_len as u64, &out);
+                (dst_len + src.len()) as u64
+            }
+        }
+        HleBuiltin::Stpcpy => {
+            let mut src = read_guest_cstr_bytes(uc, x1, 1024 * 1024);
+            let len = src.len();
+            src.push(0);
+            let _ = uc.mem_write(x0, &src);
+            x0 + len as u64
+        }
+        HleBuiltin::Stpncpy => {
+            let n = (x2 as usize).min(1024 * 1024);
+            let src = read_guest_cstr_bytes(uc, x1, n);
+            let copy_len = src.len().min(n);
+            let mut dst = vec![0u8; n];
+            dst[..copy_len].copy_from_slice(&src[..copy_len]);
+            let _ = uc.mem_write(x0, &dst);
+            x0 + copy_len as u64
+        }
         HleBuiltin::Strchr => {
             let needle = (x1 & 0xFF) as u8;
             let bytes = read_guest_cstr_bytes(uc, x0, 1024 * 1024);
@@ -2816,12 +4113,33 @@ where
             }
         }
         HleBuiltin::Strstr => {
-            let hay = read_guest_cstr(uc, x0, 1024 * 1024);
-            let needle = read_guest_cstr(uc, x1, 1024 * 1024);
+            let hay = read_guest_cstr_bytes(uc, x0, 1024 * 1024);
+            let needle = read_guest_cstr_bytes(uc, x1, 1024 * 1024);
             if needle.is_empty() {
                 x0
             } else {
-                hay.find(&needle).map(|p| x0 + p as u64).unwrap_or(0)
+                hay.windows(needle.len())
+                    .position(|w| w == needle.as_slice())
+                    .map(|p| x0 + p as u64)
+                    .unwrap_or(0)
+            }
+        }
+        HleBuiltin::Strcasestr => {
+            let hay: Vec<u8> = read_guest_cstr_bytes(uc, x0, 1024 * 1024)
+                .into_iter()
+                .map(|b| b.to_ascii_lowercase())
+                .collect();
+            let needle: Vec<u8> = read_guest_cstr_bytes(uc, x1, 1024 * 1024)
+                .into_iter()
+                .map(|b| b.to_ascii_lowercase())
+                .collect();
+            if needle.is_empty() {
+                x0
+            } else {
+                hay.windows(needle.len())
+                    .position(|w| w == needle.as_slice())
+                    .map(|p| x0 + p as u64)
+                    .unwrap_or(0)
             }
         }
         HleBuiltin::Strspn => {
@@ -2834,8 +4152,13 @@ where
             let reject = read_guest_cstr_bytes(uc, x1, 1024);
             s.iter().take_while(|b| !reject.contains(b)).count() as u64
         }
-        HleBuiltin::Strdup => {
-            let mut bytes = read_guest_cstr_bytes(uc, x0, 1024 * 1024);
+        HleBuiltin::Strdup | HleBuiltin::Strndup => {
+            let max_len = if matches!(builtin, HleBuiltin::Strndup) {
+                (x1 as usize).min(1024 * 1024)
+            } else {
+                1024 * 1024
+            };
+            let mut bytes = read_guest_cstr_bytes(uc, x0, max_len);
             bytes.push(0);
             let alloc_sz = bytes.len() as u64;
             let raw = {
@@ -2848,7 +4171,16 @@ where
                 let _ = uc.mem_write(raw + 16, &bytes);
                 let ptr = raw + 16;
                 let (tramp, mem, _) = get_state(uc.get_data_mut());
-                mem.record_heap_alloc(ptr, alloc_sz, caller_pc, "strdup");
+                mem.record_heap_alloc(
+                    ptr,
+                    alloc_sz,
+                    caller_pc,
+                    if matches!(builtin, HleBuiltin::Strndup) {
+                        "strndup"
+                    } else {
+                        "strdup"
+                    },
+                );
                 tramp.push_hle_event(crate::tracer::HleOpEvent {
                     kind: crate::tracer::ExtKind::HleMalloc,
                     subop_or_byte: 0,
@@ -2861,6 +4193,62 @@ where
                 ptr
             } else {
                 0
+            }
+        }
+        HleBuiltin::Strtok | HleBuiltin::StrtokR => {
+            // char *strtok(char *str, const char *delim)
+            // char *strtok_r(char *str, const char *delim, char **saveptr)
+            let is_r = matches!(builtin, HleBuiltin::StrtokR);
+            let cur = if x0 != 0 {
+                x0
+            } else if is_r {
+                if x2 != 0 {
+                    read_guest_u64(uc, x2)
+                } else {
+                    0
+                }
+            } else {
+                get_state(uc.get_data_mut()).0.strtok_cursor
+            };
+            if cur == 0 {
+                0
+            } else {
+                let delim = read_guest_cstr_bytes(uc, x1, 256);
+                let bytes = read_guest_cstr_bytes(uc, cur, 1024 * 1024);
+                let mut i = 0usize;
+                while i < bytes.len() && delim.contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    if is_r {
+                        if x2 != 0 {
+                            let _ = uc.mem_write(x2, &0u64.to_le_bytes());
+                        }
+                    } else {
+                        get_state(uc.get_data_mut()).0.strtok_cursor = 0;
+                    }
+                    0
+                } else {
+                    let tok_start = cur + i as u64;
+                    let mut j = i;
+                    while j < bytes.len() && !delim.contains(&bytes[j]) {
+                        j += 1;
+                    }
+                    let next_cur = if j < bytes.len() {
+                        let _ = uc.mem_write(cur + j as u64, &[0u8]);
+                        cur + (j + 1) as u64
+                    } else {
+                        0
+                    };
+                    if is_r {
+                        if x2 != 0 {
+                            let _ = uc.mem_write(x2, &next_cur.to_le_bytes());
+                        }
+                    } else {
+                        get_state(uc.get_data_mut()).0.strtok_cursor = next_cur;
+                    }
+                    tok_start
+                }
             }
         }
         HleBuiltin::Snprintf => {
@@ -3020,6 +4408,35 @@ where
             }
             formatted.len() as u64
         }
+        HleBuiltin::Vsprintf => {
+            // int vsprintf(char *dst, const char *fmt, va_list ap)
+            let fmt = read_guest_cstr(uc, x1, 4096);
+            let ap_ptr = uc.reg_read(RegisterARM64::X2).unwrap_or(0);
+            let formatted = format_guest_vprintf(uc, &fmt, ap_ptr);
+            if x0 != 0 {
+                let mut out = formatted.as_bytes().to_vec();
+                out.push(0);
+                let _ = uc.mem_write(x0, &out);
+            }
+            formatted.len() as u64
+        }
+        HleBuiltin::VsprintfChk => {
+            // int __vsprintf_chk(char *dst, int flags, size_t destlen, const char *fmt, va_list ap)
+            let dest_len = x2 as usize;
+            let fmt_ptr = uc.reg_read(RegisterARM64::X3).unwrap_or(0);
+            let ap_ptr = uc.reg_read(RegisterARM64::X4).unwrap_or(0);
+            let fmt = read_guest_cstr(uc, fmt_ptr, 4096);
+            let formatted = format_guest_vprintf(uc, &fmt, ap_ptr);
+            if x0 != 0 && dest_len > 0 {
+                let bytes = formatted.as_bytes();
+                let copy_len = bytes.len().min(dest_len - 1);
+                let mut out = Vec::with_capacity(copy_len + 1);
+                out.extend_from_slice(&bytes[..copy_len]);
+                out.push(0);
+                let _ = uc.mem_write(x0, &out);
+            }
+            formatted.len() as u64
+        }
         HleBuiltin::Strerror => {
             let msg_addr = {
                 let (table, _, _) = get_state(uc.get_data_mut());
@@ -3054,8 +4471,11 @@ where
             };
             match res {
                 Ok(data) => {
-                    if !data.is_empty() && x1 != 0 {
-                        let _ = uc.mem_write(x1, &data);
+                    if !data.is_empty() && x1 != 0 && uc.mem_write(x1, &data).is_ok() {
+                        let dlen = data.len() as u64;
+                        if get_state(uc.get_data_mut()).1.has_exec_overlap(x1, dlen) {
+                            let _ = uc.flush_cache(x1, x1.saturating_add(dlen));
+                        }
                     }
                     data.len() as u64
                 }
@@ -3085,8 +4505,11 @@ where
             };
             match res {
                 Some(data) => {
-                    if !data.is_empty() && x1 != 0 {
-                        let _ = uc.mem_write(x1, &data);
+                    if !data.is_empty() && x1 != 0 && uc.mem_write(x1, &data).is_ok() {
+                        let dlen = data.len() as u64;
+                        if get_state(uc.get_data_mut()).1.has_exec_overlap(x1, dlen) {
+                            let _ = uc.flush_cache(x1, x1.saturating_add(dlen));
+                        }
                     }
                     data.len() as u64
                 }
@@ -3115,13 +4538,17 @@ where
             c_errno_ret(uc, errno_addr, res)
         }
         HleBuiltin::Fstat => {
-            let (errno_addr, res) = {
+            let (errno_addr, res, fd_path) = {
                 let (table, _, vfs) = get_state(uc.get_data_mut());
-                (table.errno_addr, vfs.fstat_fd(x0 as i32))
+                (
+                    table.errno_addr,
+                    vfs.fstat_fd(x0 as i32),
+                    vfs.fd_path(x0 as i32).map(str::to_string),
+                )
             };
             match res {
                 Ok((mode, size)) => {
-                    if x1 != 0 && write_aarch64_stat(uc, x1, mode, size) {
+                    if x1 != 0 && write_aarch64_stat(uc, x1, mode, size, fd_path.as_deref()) {
                         0
                     } else {
                         c_errno_ret(uc, errno_addr, crate::os::vfs::EINVAL)
@@ -3142,7 +4569,7 @@ where
             };
             match res {
                 Ok((mode, size)) => {
-                    if x1 != 0 && write_aarch64_stat(uc, x1, mode, size) {
+                    if x1 != 0 && write_aarch64_stat(uc, x1, mode, size, Some(&path)) {
                         0
                     } else {
                         c_errno_ret(uc, errno_addr, crate::os::vfs::EINVAL)
@@ -3240,6 +4667,136 @@ where
                 found
             }
         }
+        HleBuiltin::Setenv => {
+            // int setenv(const char *name, const char *value, int overwrite)
+            let name = if x0 == 0 {
+                Vec::new()
+            } else {
+                read_guest_cstr_bytes(uc, x0, 256)
+            };
+            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
+            if name.is_empty() || name.contains(&b'=') {
+                c_errno_ret(uc, errno_addr, -22) // EINVAL
+            } else {
+                let value = if x1 == 0 {
+                    Vec::new()
+                } else {
+                    read_guest_cstr_bytes(uc, x1, 4096)
+                };
+                let overwrite = (x2 as i32) != 0;
+                if let Some(var_addr) = lookup_or_init_data_symbol(uc, get_state, "environ") {
+                    let envp = read_guest_u64(uc, var_addr);
+                    let mut entries = Vec::new();
+                    let mut existing_idx = None;
+                    if envp != 0 {
+                        for idx in 0..1024u64 {
+                            let entry_ptr = read_guest_u64(uc, envp.wrapping_add(idx * 8));
+                            if entry_ptr == 0 {
+                                break;
+                            }
+                            if existing_idx.is_none() {
+                                let eb = read_guest_cstr_bytes(uc, entry_ptr, 1024);
+                                if eb.len() > name.len()
+                                    && eb[..name.len()] == name[..]
+                                    && eb[name.len()] == b'='
+                                {
+                                    existing_idx = Some(idx as usize);
+                                }
+                            }
+                            entries.push(entry_ptr);
+                        }
+                    }
+                    if existing_idx.is_some() && !overwrite {
+                        0
+                    } else {
+                        let mut kv = Vec::with_capacity(name.len() + 1 + value.len() + 1);
+                        kv.extend_from_slice(&name);
+                        kv.push(b'=');
+                        kv.extend_from_slice(&value);
+                        kv.push(0);
+                        let kv_ptr = get_state(uc.get_data_mut())
+                            .1
+                            .alloc_heap(kv.len() as u64)
+                            .ok();
+                        if let Some(ptr) = kv_ptr {
+                            let _ = uc.mem_write(ptr, &kv);
+                            if let Some(idx) = existing_idx {
+                                let _ = uc.mem_write(
+                                    envp.wrapping_add((idx as u64) * 8),
+                                    &ptr.to_le_bytes(),
+                                );
+                                0
+                            } else {
+                                entries.push(ptr);
+                                let new_sz = ((entries.len() + 1) as u64) * 8;
+                                if let Ok(new_envp) =
+                                    get_state(uc.get_data_mut()).1.alloc_heap(new_sz)
+                                {
+                                    for (i, p) in entries.iter().enumerate() {
+                                        let _ = uc.mem_write(
+                                            new_envp.wrapping_add((i as u64) * 8),
+                                            &p.to_le_bytes(),
+                                        );
+                                    }
+                                    let _ = uc.mem_write(
+                                        new_envp.wrapping_add((entries.len() as u64) * 8),
+                                        &0u64.to_le_bytes(),
+                                    );
+                                    let _ = uc.mem_write(var_addr, &new_envp.to_le_bytes());
+                                    0
+                                } else {
+                                    c_errno_ret(uc, errno_addr, -12) // ENOMEM
+                                }
+                            }
+                        } else {
+                            c_errno_ret(uc, errno_addr, -12) // ENOMEM
+                        }
+                    }
+                } else {
+                    c_errno_ret(uc, errno_addr, -12)
+                }
+            }
+        }
+        HleBuiltin::Unsetenv => {
+            // int unsetenv(const char *name)
+            let name = if x0 == 0 {
+                Vec::new()
+            } else {
+                read_guest_cstr_bytes(uc, x0, 256)
+            };
+            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
+            if name.is_empty() || name.contains(&b'=') {
+                c_errno_ret(uc, errno_addr, -22) // EINVAL
+            } else {
+                if let Some(var_addr) = lookup_or_init_data_symbol(uc, get_state, "environ") {
+                    let envp = read_guest_u64(uc, var_addr);
+                    if envp != 0 {
+                        let mut kept = Vec::new();
+                        for idx in 0..1024u64 {
+                            let entry_ptr = read_guest_u64(uc, envp.wrapping_add(idx * 8));
+                            if entry_ptr == 0 {
+                                break;
+                            }
+                            let eb = read_guest_cstr_bytes(uc, entry_ptr, 1024);
+                            let matches_name = eb.len() > name.len()
+                                && eb[..name.len()] == name[..]
+                                && eb[name.len()] == b'=';
+                            if !matches_name {
+                                kept.push(entry_ptr);
+                            }
+                        }
+                        for (i, p) in kept.iter().enumerate() {
+                            let _ = uc.mem_write(envp.wrapping_add((i as u64) * 8), &p.to_le_bytes());
+                        }
+                        let _ = uc.mem_write(
+                            envp.wrapping_add((kept.len() as u64) * 8),
+                            &0u64.to_le_bytes(),
+                        );
+                    }
+                }
+                0
+            }
+        }
         HleBuiltin::Mkdir => {
             let path = read_guest_cstr(uc, x0, 512);
             let (errno_addr, res) = {
@@ -3265,86 +4822,374 @@ where
             };
             c_errno_ret(uc, errno_addr, res)
         }
-        HleBuiltin::Mmap => {
-            // void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
-            let hint = x0;
-            let len = x1;
-            let perms = linux_prot_to_uc(x2);
-            let fd = uc.reg_read(RegisterARM64::X4).unwrap_or(u64::MAX) as i32;
-            let offset = uc.reg_read(RegisterARM64::X5).unwrap_or(0) as usize;
-
-            let aligned_len = align_up(len.max(PAGE_SIZE), PAGE_SIZE);
-            let file_path = if fd >= 0 {
-                let (_, _, vfs) = get_state(uc.get_data_mut());
-                vfs.fd_path(fd).map(str::to_string)
+        HleBuiltin::Readlink => {
+            // ssize_t readlink(const char *pathname, char *buf, size_t bufsiz)
+            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
+            let res = crate::os::syscall::dispatch_syscall(
+                uc,
+                crate::os::syscall::SYS_READLINKAT,
+                [(-100i64) as u64, x0, x1, x2, 0, 0],
+                &mut |d| {
+                    let (_, mem, vfs) = get_state(d);
+                    (mem, vfs)
+                },
+            );
+            c_errno_ret(uc, errno_addr, res)
+        }
+        HleBuiltin::Readlinkat => {
+            // ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz)
+            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
+            let res = crate::os::syscall::dispatch_syscall(
+                uc,
+                crate::os::syscall::SYS_READLINKAT,
+                [x0, x1, x2, x3, 0, 0],
+                &mut |d| {
+                    let (_, mem, vfs) = get_state(d);
+                    (mem, vfs)
+                },
+            );
+            c_errno_ret(uc, errno_addr, res)
+        }
+        HleBuiltin::Realpath => {
+            // char *realpath(const char *path, char *resolved_path)
+            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
+            if x0 == 0 {
+                if errno_addr != 0 {
+                    let _ = uc.mem_write(errno_addr, &22i32.to_le_bytes()); // EINVAL
+                }
+                0
             } else {
-                None
-            };
-
-            // MAP_SHARED 一致性：若该文件已有活跃 mmap 映射，先将其脏页刷回 VFS 再读取
-            if let Some(ref target_path) = file_path {
-                let existing: Vec<(u64, MmapFileBacking)> = {
-                    let (table, _, _) = get_state(uc.get_data_mut());
-                    table
-                        .mmap_backings
-                        .iter()
-                        .filter(|(_, b)| b.path == *target_path)
-                        .map(|(&a, b)| (a, b.clone()))
-                        .collect()
+                let raw = read_guest_cstr(uc, x0, 1024);
+                let resolved_res = {
+                    let (_, mem, vfs) = get_state(uc.get_data_mut());
+                    let target = vfs.readlink(&raw).unwrap_or_else(|_| raw.clone());
+                    let norm = if target.starts_with('/') {
+                        target
+                    } else {
+                        format!("/{target}")
+                    };
+                    if vfs.stat_path(&norm, mem).is_ok() {
+                        Ok(norm)
+                    } else {
+                        Err(crate::os::vfs::ENOENT)
+                    }
                 };
-                for (old_addr, b) in existing {
-                    let mut buf = vec![0u8; b.len];
-                    if b.len > 0 && uc.mem_read(old_addr, &mut buf).is_ok() {
-                        let (_, _, vfs) = get_state(uc.get_data_mut());
-                        vfs.write_at_path(&b.path, b.offset, &buf);
+                match resolved_res {
+                    Ok(path) => {
+                        let mut bytes = path.into_bytes();
+                        bytes.push(0);
+                        if x1 != 0 {
+                            if uc.mem_write(x1, &bytes).is_ok() {
+                                x1
+                            } else {
+                                if errno_addr != 0 {
+                                    let _ = uc.mem_write(errno_addr, &14i32.to_le_bytes());
+                                }
+                                0
+                            }
+                        } else {
+                            let alloc_sz = bytes.len() as u64;
+                            let raw_alloc = {
+                                let (_, mem, _) = get_state(uc.get_data_mut());
+                                mem.alloc_heap(16 + alloc_sz).unwrap_or(0)
+                            };
+                            if raw_alloc != 0 {
+                                let _ = uc.mem_write(
+                                    raw_alloc,
+                                    &0x4845_4150_424C_4B31u64.to_le_bytes(),
+                                );
+                                let _ = uc.mem_write(raw_alloc + 8, &alloc_sz.to_le_bytes());
+                                let ptr = raw_alloc + 16;
+                                let _ = uc.mem_write(ptr, &bytes);
+                                get_state(uc.get_data_mut()).1.record_heap_alloc(
+                                    ptr,
+                                    alloc_sz,
+                                    caller_pc,
+                                    "realpath",
+                                );
+                                ptr
+                            } else {
+                                if errno_addr != 0 {
+                                    let _ = uc.mem_write(errno_addr, &12i32.to_le_bytes());
+                                }
+                                0
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if errno_addr != 0 {
+                            let _ = uc.mem_write(errno_addr, &((-e) as i32).to_le_bytes());
+                        }
+                        0
                     }
                 }
             }
-
-            let file_bytes = if fd >= 0 {
-                let (_, _, vfs) = get_state(uc.get_data_mut());
-                vfs.read_at(fd, offset, len as usize)
+        }
+        HleBuiltin::Getcwd => {
+            // char *getcwd(char *buf, size_t size)
+            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
+            let cwd = b"/\0";
+            if x0 == 0 {
+                let alloc_sz = (x1 as usize).max(cwd.len()) as u64;
+                let raw_alloc = match alloc_sz.checked_add(16) {
+                    Some(total) => get_state(uc.get_data_mut())
+                        .1
+                        .alloc_heap(total)
+                        .unwrap_or(0),
+                    None => 0,
+                };
+                if raw_alloc != 0 {
+                    let _ = uc.mem_write(raw_alloc, &0x4845_4150_424C_4B31u64.to_le_bytes());
+                    let _ = uc.mem_write(raw_alloc + 8, &alloc_sz.to_le_bytes());
+                    let ptr = raw_alloc + 16;
+                    let _ = uc.mem_write(ptr, cwd);
+                    get_state(uc.get_data_mut()).1.record_heap_alloc(
+                        ptr,
+                        alloc_sz,
+                        caller_pc,
+                        "getcwd",
+                    );
+                    ptr
+                } else {
+                    if errno_addr != 0 {
+                        let _ = uc.mem_write(errno_addr, &12i32.to_le_bytes());
+                    }
+                    0
+                }
+            } else if (x1 as usize) < cwd.len() {
+                if errno_addr != 0 {
+                    let _ = uc.mem_write(errno_addr, &34i32.to_le_bytes()); // ERANGE
+                }
+                0
+            } else if uc.mem_write(x0, cwd).is_ok() {
+                x0
             } else {
-                None
+                if errno_addr != 0 {
+                    let _ = uc.mem_write(errno_addr, &14i32.to_le_bytes()); // EFAULT
+                }
+                0
+            }
+        }
+        HleBuiltin::Uname => {
+            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
+            let res = crate::os::syscall::dispatch_syscall(
+                uc,
+                crate::os::syscall::SYS_UNAME,
+                [x0, 0, 0, 0, 0, 0],
+                &mut |d| {
+                    let (_, mem, vfs) = get_state(d);
+                    (mem, vfs)
+                },
+            );
+            c_errno_ret(uc, errno_addr, res)
+        }
+        HleBuiltin::Getrandom => {
+            // ssize_t getrandom(void *buf, size_t buflen, unsigned int flags)
+            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
+            let len = (x1 as usize).min(1024 * 1024);
+            let mut buf = vec![0u8; len];
+            {
+                let (tramp, _, vfs) = get_state(uc.get_data_mut());
+                vfs.fill_random(&mut buf);
+                if x0 != 0 && !buf.is_empty() {
+                    let mut f8 = [0u8; 8];
+                    let n = buf.len().min(8);
+                    f8[..n].copy_from_slice(&buf[..n]);
+                    tramp.push_hle_event(crate::tracer::HleOpEvent {
+                        kind: crate::tracer::ExtKind::HleSource,
+                        subop_or_byte: 4,
+                        aux_subop: 0,
+                        dst: x0,
+                        src: u64::from_le_bytes(f8),
+                        len: buf.len() as u64,
+                        caller_pc,
+                    });
+                }
+            }
+            if !buf.is_empty() && (x0 == 0 || uc.mem_write(x0, &buf).is_err()) {
+                c_errno_ret(uc, errno_addr, -14)
+            } else {
+                len as u64
+            }
+        }
+        HleBuiltin::Statfs | HleBuiltin::Fstatfs => {
+            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
+            let nr = if matches!(builtin, HleBuiltin::Statfs) {
+                crate::os::syscall::SYS_STATFS
+            } else {
+                crate::os::syscall::SYS_FSTATFS
             };
-
+            let res = crate::os::syscall::dispatch_syscall(
+                uc,
+                nr,
+                [x0, x1, 0, 0, 0, 0],
+                &mut |d| {
+                    let (_, mem, vfs) = get_state(d);
+                    (mem, vfs)
+                },
+            );
+            c_errno_ret(uc, errno_addr, res)
+        }
+        HleBuiltin::Dup => {
+            let (errno_addr, res) = {
+                let (table, _, vfs) = get_state(uc.get_data_mut());
+                (table.errno_addr, vfs.dup_fd(x0 as i32, None))
+            };
+            c_errno_ret(uc, errno_addr, res)
+        }
+        HleBuiltin::Dup2 => {
+            let (errno_addr, res) = {
+                let (table, _, vfs) = get_state(uc.get_data_mut());
+                (table.errno_addr, vfs.dup_fd(x0 as i32, Some(x1 as i32)))
+            };
+            c_errno_ret(uc, errno_addr, res)
+        }
+        HleBuiltin::Dup3 => {
+            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
+            let res = crate::os::syscall::dispatch_syscall(
+                uc,
+                crate::os::syscall::SYS_DUP3,
+                [x0, x1, x2, 0, 0, 0],
+                &mut |d| {
+                    let (_, mem, vfs) = get_state(d);
+                    (mem, vfs)
+                },
+            );
+            c_errno_ret(uc, errno_addr, res)
+        }
+        HleBuiltin::MemfdCreate => {
+            let name = read_guest_cstr(uc, x0, 256);
+            let (errno_addr, res) = {
+                let (table, _, vfs) = get_state(uc.get_data_mut());
+                (table.errno_addr, vfs.create_memfd(&name))
+            };
+            c_errno_ret(uc, errno_addr, res)
+        }
+        HleBuiltin::Mmap => {
+            // void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset)
+            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
+            let hint = x0;
+            let len = x1;
             let flags = uc.reg_read(RegisterARM64::X3).unwrap_or(0);
-            let map_fixed = (flags & 0x10) != 0;
-            let req_hint = if map_fixed && hint != 0 { hint } else { 0 };
+            let fd = uc.reg_read(RegisterARM64::X4).unwrap_or(u64::MAX) as i32;
+            let offset = uc.reg_read(RegisterARM64::X5).unwrap_or(0) as usize;
+            const MAP_SHARED: u64 = 0x01;
+            const MAP_FIXED: u64 = 0x10;
+            const MAP_ANONYMOUS: u64 = 0x20;
+            let map_shared = (flags & MAP_SHARED) != 0;
+            let map_fixed = (flags & MAP_FIXED) != 0;
+            let map_anon = (flags & MAP_ANONYMOUS) != 0;
 
-            let label = file_path
-                .as_deref()
-                .map(|p| format!("[mmap:{p}]"))
-                .unwrap_or_else(|| "[anon:hle_mmap]".to_string());
-
-            let mapped_addr = {
-                let mut tmp_mem =
-                    std::mem::replace(get_state(uc.get_data_mut()).1, MemoryManager::new(0, 0));
-                let res = tmp_mem.mmap(uc, req_hint, aligned_len, perms, label, offset as u64);
-                *get_state(uc.get_data_mut()).1 = tmp_mem;
-                res.ok()
+            let perms_res = crate::memory::parse_linux_prot(x2);
+            let aligned_opt = if len == 0 {
+                None
+            } else {
+                crate::memory::align_up_checked(len, PAGE_SIZE)
             };
+            if perms_res.is_err()
+                || aligned_opt.is_none()
+                || (map_fixed && (hint & (PAGE_SIZE - 1)) != 0)
+            {
+                let err_code = if aligned_opt.is_none() && len != 0 {
+                    crate::os::vfs::ENOMEM
+                } else {
+                    crate::os::vfs::EINVAL
+                };
+                c_errno_ret(uc, errno_addr, err_code)
+            } else {
+                let perms = perms_res.unwrap();
+                let aligned_len = aligned_opt.unwrap();
+                let file_path = if !map_anon && fd >= 0 {
+                    let (_, _, vfs) = get_state(uc.get_data_mut());
+                    vfs.fd_path(fd).map(str::to_string)
+                } else {
+                    None
+                };
 
-            if let Some(addr) = mapped_addr {
-                if let Some(bytes) = file_bytes {
-                    if !bytes.is_empty() {
-                        let _ = uc.mem_write(addr, &bytes);
+                // MAP_SHARED 一致性：若该文件已有活跃 MAP_SHARED 映射，先将其脏页刷回 VFS 再读取
+                if let Some(ref target_path) = file_path {
+                    let existing: Vec<(u64, MmapFileBacking)> = {
+                        let (table, _, _) = get_state(uc.get_data_mut());
+                        table
+                            .mmap_backings
+                            .iter()
+                            .filter(|(_, b)| b.path == *target_path)
+                            .map(|(&a, b)| (a, b.clone()))
+                            .collect()
+                    };
+                    for (old_addr, b) in existing {
+                        let mut buf = vec![0u8; b.len];
+                        if b.len > 0 && uc.mem_read(old_addr, &mut buf).is_ok() {
+                            let (_, _, vfs) = get_state(uc.get_data_mut());
+                            vfs.write_at_path(&b.path, b.offset, &buf);
+                        }
                     }
                 }
-                if let Some(path) = file_path {
-                    let (table, _, _) = get_state(uc.get_data_mut());
-                    table.mmap_backings.insert(
-                        addr,
-                        MmapFileBacking {
-                            path,
-                            offset,
-                            len: len as usize,
-                        },
-                    );
+
+                let file_bytes = if !map_anon && fd >= 0 {
+                    let (_, _, vfs) = get_state(uc.get_data_mut());
+                    vfs.read_at(fd, offset, len as usize)
+                } else {
+                    None
+                };
+
+                let label = file_path
+                    .as_deref()
+                    .map(|p| format!("[mmap:{p}]"))
+                    .unwrap_or_else(|| "[anon:hle_mmap]".to_string());
+
+                let mapped_addr = {
+                    let mut tmp_mem =
+                        std::mem::replace(get_state(uc.get_data_mut()).1, MemoryManager::new(0, 0));
+                    let res = if map_fixed {
+                        let _ = tmp_mem.munmap(uc, hint, aligned_len);
+                        tmp_mem
+                            .map_labeled(uc, hint, aligned_len, perms, label, offset as u64)
+                            .map(|(a, _)| a)
+                    } else {
+                        let req_hint = if hint != 0
+                            && (hint & (PAGE_SIZE - 1)) == 0
+                            && hint
+                                .checked_add(aligned_len)
+                                .is_some_and(|end| !tmp_mem.has_any_mapped_page_in(hint, end - 1))
+                        {
+                            hint
+                        } else {
+                            0
+                        };
+                        tmp_mem.mmap(uc, req_hint, aligned_len, perms, label, offset as u64)
+                    };
+                    *get_state(uc.get_data_mut()).1 = tmp_mem;
+                    res.ok()
+                };
+
+                if let Some(addr) = mapped_addr {
+                    if let Some(bytes) = file_bytes {
+                        if !bytes.is_empty()
+                            && uc.mem_write(addr, &bytes).is_ok()
+                            && (perms.0 & Prot::EXEC.0) != 0
+                        {
+                            let _ = uc.flush_cache(addr, addr.saturating_add(bytes.len() as u64));
+                        }
+                    }
+                    // 仅 MAP_SHARED 映射才注册脏页回写元数据，绝不在 MAP_PRIVATE 映射上污染 VFS 原文件
+                    if map_shared {
+                        if let Some(path) = file_path {
+                            let (table, _, _) = get_state(uc.get_data_mut());
+                            table.mmap_backings.insert(
+                                addr,
+                                MmapFileBacking {
+                                    path,
+                                    offset,
+                                    len: len as usize,
+                                },
+                            );
+                        }
+                    }
+                    addr
+                } else {
+                    c_errno_ret(uc, errno_addr, crate::os::vfs::ENOMEM)
                 }
-                addr
-            } else {
-                u64::MAX // MAP_FAILED
             }
         }
         HleBuiltin::Msync => {
@@ -3383,6 +5228,26 @@ where
             *get_state(uc.get_data_mut()).1 = tmp_mem;
             0
         }
+        HleBuiltin::Mprotect => {
+            // int mprotect(void *addr, size_t len, int prot)
+            // int pkey_mprotect(void *addr, size_t len, int prot, int pkey)
+            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
+            let res = crate::os::syscall::execute_linux_mprotect(
+                uc,
+                x0,
+                x1,
+                x2,
+                &mut |d| get_state(d).1,
+            );
+            c_errno_ret(uc, errno_addr, res)
+        }
+        HleBuiltin::ClearCache => {
+            // void __clear_cache(void *begin, void *end) / int cacheflush(void *start, void *end, int flags)
+            if x1 > x0 {
+                let _ = uc.flush_cache(x0, x1);
+            }
+            0
+        }
         HleBuiltin::Atoi => {
             let s = read_guest_cstr(uc, x0, 64);
             parse_c_i64(&s) as i32 as i64 as u64
@@ -3393,29 +5258,43 @@ where
         }
         HleBuiltin::Sscanf => {
             // int sscanf(const char *str, const char *format, ...)
-            let input = read_guest_cstr(uc, x0, 4096);
+            let input = read_guest_cstr_bytes(uc, x0, 4096);
             let fmt = read_guest_cstr(uc, x1, 1024);
-            run_guest_sscanf(uc, &input, &fmt) as u64
+            run_guest_sscanf(uc, &input, &fmt) as i64 as u64
         }
-        HleBuiltin::Strtol => {
-            let s = read_guest_cstr(uc, x0, 128);
-            let base = (x2 as u32).clamp(0, 36);
-            let trimmed = s.trim();
-            let parsed = if base == 0 {
-                if let Some(hex) = trimmed.strip_prefix("0x").or_else(|| trimmed.strip_prefix("0X"))
-                {
-                    i64::from_str_radix(hex, 16).unwrap_or(0)
-                } else {
-                    trimmed.parse::<i64>().unwrap_or(0)
+        HleBuiltin::Strtol | HleBuiltin::Strtoul => {
+            let is_signed = matches!(builtin, HleBuiltin::Strtol);
+            let bytes = read_guest_cstr_bytes(uc, x0, 512);
+            let (val, end_off, errno_opt) = parse_c_int_prefix(&bytes, x2 as i32, is_signed);
+            if let Some(err) = errno_opt {
+                let eaddr = get_state(uc.get_data_mut()).0.errno_addr;
+                if eaddr != 0 {
+                    let _ = uc.mem_write(eaddr, &err.to_le_bytes());
                 }
-            } else {
-                i64::from_str_radix(trimmed.trim_start_matches("0x"), base).unwrap_or(0)
-            };
+            }
             if x1 != 0 {
-                let end_ptr = x0 + s.len() as u64;
+                let end_ptr = x0.wrapping_add(end_off as u64);
                 let _ = uc.mem_write(x1, &end_ptr.to_le_bytes());
             }
-            parsed as u64
+            val
+        }
+        HleBuiltin::Strtod | HleBuiltin::Strtof => {
+            let is_f32 = matches!(builtin, HleBuiltin::Strtof);
+            let bytes = read_guest_cstr_bytes(uc, x0, 512);
+            let (val, end_off) = parse_c_float_prefix(&bytes);
+            if x1 != 0 {
+                let end_ptr = x0.wrapping_add(end_off as u64);
+                let _ = uc.mem_write(x1, &end_ptr.to_le_bytes());
+            }
+            if is_f32 {
+                let f = val as f32;
+                let _ = uc.reg_write(RegisterARM64::S0, u64::from(f.to_bits()));
+                u64::from(f.to_bits())
+            } else {
+                let bits = val.to_bits();
+                let _ = uc.reg_write(RegisterARM64::D0, bits);
+                bits
+            }
         }
         HleBuiltin::SystemPropertyGet => {
             let key = read_guest_cstr(uc, x0, 256);
@@ -3468,11 +5347,16 @@ where
             val
         }
         HleBuiltin::Getpagesize => PAGE_SIZE,
-        HleBuiltin::Sysconf => match x0 as i32 {
-            39 | 40 => PAGE_SIZE, // Bionic _SC_PAGESIZE / _SC_PAGE_SIZE
-            96 | 97 => 4,         // Bionic _SC_NPROCESSORS_CONF / _SC_NPROCESSORS_ONLN
-            _ => 0,
-        },
+        HleBuiltin::Sysconf => {
+            let dp = get_state(uc.get_data_mut()).2.device_profile();
+            match x0 as i32 {
+                39 | 40 => PAGE_SIZE, // Bionic _SC_PAGESIZE / _SC_PAGE_SIZE
+                96 | 97 => u64::from(dp.cpu_cores.max(1)), // Bionic _SC_NPROCESSORS_CONF / _SC_NPROCESSORS_ONLN
+                98 => dp.ram_total_kb.max(1024 * 1024).saturating_mul(1024) / PAGE_SIZE, // _SC_PHYS_PAGES
+                99 => (dp.ram_total_kb.max(1024 * 1024) / 2).saturating_mul(1024) / PAGE_SIZE, // _SC_AVPHYS_PAGES
+                _ => 0,
+            }
+        }
         HleBuiltin::Crc32 => {
             // uLong crc32(uLong crc, const Bytef *buf, uInt len)
             if x1 == 0 {
@@ -4139,6 +6023,47 @@ where
                         }
                     }
                 }
+                215 => {
+                    // SYS_munmap(addr=x1, len=x2)
+                    let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
+                    let res = crate::os::syscall::dispatch_syscall(
+                        uc,
+                        crate::os::syscall::SYS_MUNMAP,
+                        [x1, x2, 0, 0, 0, 0],
+                        &mut |d| {
+                            let (_, mem, vfs) = get_state(d);
+                            (mem, vfs)
+                        },
+                    );
+                    c_errno_ret(uc, errno_addr, res)
+                }
+                222 => {
+                    // SYS_mmap(addr=x1, len=x2, prot=x3, flags=x4, fd=x5, offset=x6)
+                    let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
+                    let x6 = uc.reg_read(RegisterARM64::X6).unwrap_or(0);
+                    let res = crate::os::syscall::dispatch_syscall(
+                        uc,
+                        crate::os::syscall::SYS_MMAP,
+                        [x1, x2, x3, x4, x5, x6],
+                        &mut |d| {
+                            let (_, mem, vfs) = get_state(d);
+                            (mem, vfs)
+                        },
+                    );
+                    c_errno_ret(uc, errno_addr, res)
+                }
+                226 | 288 => {
+                    // SYS_mprotect(addr=x1, len=x2, prot=x3) / SYS_pkey_mprotect(..., pkey=x4)
+                    let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
+                    let res = crate::os::syscall::execute_linux_mprotect(
+                        uc,
+                        x1,
+                        x2,
+                        x3,
+                        &mut |d| get_state(d).1,
+                    );
+                    c_errno_ret(uc, errno_addr, res)
+                }
                 278 => {
                     // SYS_getrandom(buf, buflen, flags)
                     let len = (x2 as usize).min(1024 * 1024);
@@ -4166,7 +6091,21 @@ where
                     }
                     len as u64
                 }
-                _ => 0,
+                nr => {
+                    // 委托至统一 Linux AArch64 Syscall 分发器（覆盖 openat/close/read/write/lseek/fstat/newfstatat/readlinkat/pread64/pwrite64/uname/futex/statx/memfd_create 等全部系统调用）
+                    let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
+                    let x6 = uc.reg_read(RegisterARM64::X6).unwrap_or(0);
+                    let res = crate::os::syscall::dispatch_syscall(
+                        uc,
+                        nr,
+                        [x1, x2, x3, x4, x5, x6],
+                        &mut |d| {
+                            let (_, mem, vfs) = get_state(d);
+                            (mem, vfs)
+                        },
+                    );
+                    c_errno_ret(uc, errno_addr, res)
+                }
             }
         }
         HleBuiltin::StackChkFail => {
@@ -4179,13 +6118,47 @@ where
             let (_, _, vfs) = get_state(uc.get_data_mut());
             vfs.breadcrumbs().push("[HLE FATAL] abort()");
             tracing::error!(target: "runidbg::hle", "Guest 调用 abort()，终止仿真");
+            get_state(uc.get_data_mut()).0.threads.stop_request = Some("abort()".to_string());
             let _ = CpuBackend::stop(uc);
             0
         }
         HleBuiltin::Exit => {
+            get_state(uc.get_data_mut()).0.threads.stop_request =
+                Some(format!("exit({})", x0 as i32));
             let _ = CpuBackend::stop(uc);
             x0
         }
+        HleBuiltin::ForkParent => {
+            // fork/vfork/clone: a single-process deterministic emulator cannot
+            // create a child, so take the parent branch by returning a positive
+            // (non-zero) child pid. Returning 0 here would be the *child* branch,
+            // which packer anti-debug code uses to ptrace/trace the parent.
+            let (_, _, vfs) = get_state(uc.get_data_mut());
+            (vfs.pid as u64).wrapping_add(1).max(2)
+        }
+        HleBuiltin::WaitpidStub => {
+            // waitpid/wait4(pid=x0, status=x1, ...): no real child exists; report
+            // the requested pid as having exited cleanly (status 0) so parent-side
+            // fork/wait loops proceed instead of blocking or seeing ECHILD.
+            if x1 != 0 {
+                let _ = uc.mem_write(x1, &0i32.to_le_bytes());
+            }
+            let pid = x0 as i64;
+            if pid > 0 {
+                pid as u64
+            } else {
+                get_state(uc.get_data_mut()).2.pid as u64
+            }
+        }
+        HleBuiltin::ExecFail => {
+            // execve/execl*: cannot replace the process image; behave as a failed
+            // exec (returns -1, errno=ENOENT) so the guest follows its error path
+            // rather than vanishing into an un-emulated new program.
+            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
+            c_errno_ret(uc, errno_addr, -2)
+        }
+        HleBuiltin::Abs => (x0 as i32).unsigned_abs() as u64,
+        HleBuiltin::Llabs => (x0 as i64).unsigned_abs(),
         HleBuiltin::Memalign => {
             // void *memalign(size_t alignment, size_t size)
             let align = x0.max(16);
@@ -4745,6 +6718,7 @@ where
             let (fp, fd_val) = {
                 let (table, mem, vfs) = get_state(uc.get_data_mut());
                 let fd = vfs.open_with_flags(&path, flags, mem);
+                tracing::debug!(target: "runidbg::hle", path = %path, mode = %mode, fd, "fopen");
                 if fd < 0 {
                     (0u64, -1i32)
                 } else {
@@ -5068,19 +7042,32 @@ where
                         cur_buf
                     } else {
                         let new_cap = bytes.len().max(128) as u64;
-                        let new_ptr = {
+                        let raw_alloc = {
                             let (_, mem, _) = get_state(uc.get_data_mut());
-                            mem.alloc_heap(new_cap).unwrap_or(0)
+                            mem.alloc_heap(16 + new_cap).unwrap_or(0)
                         };
-                        if new_ptr != 0 {
+                        if raw_alloc != 0 {
+                            let _ = uc.mem_write(raw_alloc, &0x4845_4150_424C_4B31u64.to_le_bytes());
+                            let _ = uc.mem_write(raw_alloc + 8, &new_cap.to_le_bytes());
+                            let new_ptr = raw_alloc + 16;
+                            {
+                                let (_, mem, _) = get_state(uc.get_data_mut());
+                                if cur_buf != 0 {
+                                    mem.hle_free(cur_buf);
+                                    mem.record_heap_free(cur_buf, caller_pc);
+                                }
+                                mem.record_heap_alloc(new_ptr, new_cap, caller_pc, "getline");
+                            }
                             if lineptr_ptr != 0 {
                                 let _ = uc.mem_write(lineptr_ptr, &new_ptr.to_le_bytes());
                             }
                             if n_ptr != 0 {
                                 let _ = uc.mem_write(n_ptr, &new_cap.to_le_bytes());
                             }
+                            new_ptr
+                        } else {
+                            0
                         }
-                        new_ptr
                     };
                     if buf_ptr != 0 {
                         let _ = uc.mem_write(buf_ptr, &bytes);
@@ -5099,6 +7086,26 @@ where
             let fd = table.stdio_streams.get(&fp).map(|st| st.fd).unwrap_or(1);
             let w = vfs.write(fd, s.as_bytes());
             if w < 0 { (-1i64) as u64 } else { w as u64 }
+        }
+        HleBuiltin::Puts => {
+            if x0 == 0 {
+                (-1i64) as u64
+            } else {
+                let mut bytes = read_guest_cstr_bytes(uc, x0, 65536);
+                bytes.push(b'\n');
+                let (_, _, vfs) = get_state(uc.get_data_mut());
+                let w = vfs.write(1, &bytes);
+                if w < 0 { (-1i64) as u64 } else { w as u64 }
+            }
+        }
+        HleBuiltin::Putchar => {
+            let ch = x0 as u8;
+            let (_, _, vfs) = get_state(uc.get_data_mut());
+            if vfs.write(1, &[ch]) == 1 {
+                ch as u64
+            } else {
+                (-1i64) as u64
+            }
         }
         HleBuiltin::Fgetc => {
             let (table, _, vfs) = get_state(uc.get_data_mut());
@@ -5211,8 +7218,7 @@ where
             };
             match chunk {
                 Some(bytes) if !bytes.is_empty() => {
-                    let text = String::from_utf8_lossy(&bytes);
-                    let (matched, consumed) = run_guest_scanf_core(uc, &text, &fmt);
+                    let (matched, consumed) = run_guest_scanf_core(uc, &bytes, &fmt);
                     let excess = bytes.len().saturating_sub(consumed);
                     if excess > 0 {
                         let (table, _, vfs) = get_state(uc.get_data_mut());
@@ -5256,21 +7262,35 @@ where
         // ---- 动态链接器运行时 API (dlopen / dlsym / dlclose / dlerror / dladdr / dl_iterate_phdr) ----
         HleBuiltin::Dlopen => {
             // void* dlopen(const char* filename, int flags)
-            const DL_HANDLE_MAIN: u64 = 0xD100_0000;
             const DL_HANDLE_SYS: u64 = 0xD1FF_0001;
             if x0 == 0 {
                 DL_HANDLE_MAIN
             } else {
                 let raw = read_guest_cstr(uc, x0, 512);
                 let base = raw.rsplit('/').next().unwrap_or(&raw);
-                let (table, _, _) = get_state(uc.get_data_mut());
-                if let Some(idx) = table
-                    .loaded_modules
-                    .iter()
-                    .position(|m| m.name == raw || m.name == base)
-                {
+                let canon = canonical_so_name(base);
+                let (table, _, vfs) = get_state(uc.get_data_mut());
+                // The very file a path names, when the guest file system has it.
+                let (wanted, file) = if raw.contains('/') {
+                    let elf = vfs
+                        .read_overlay_or_rw(&raw)
+                        .filter(|b| b.starts_with(b"\x7fELF"));
+                    (vfs.normalize_path(&raw), elf)
+                } else {
+                    (raw.clone(), None)
+                };
+                if let Some(idx) = table.find_dlopen_module(&wanted, file.as_deref()) {
                     table.last_dlerror = None;
                     DL_HANDLE_MAIN + 1 + (idx as u64)
+                } else if let Some(bytes) = file {
+                    // A library the guest wrote itself: loaded outside the hook, as below.
+                    table.pending_dlopen = Some(PendingDlopen::Guest {
+                        path: wanted,
+                        bytes,
+                    });
+                    table.last_dlerror = None;
+                    let _ = uc.stop();
+                    return;
                 } else if matches!(
                     base,
                     "libc.so"
@@ -5290,6 +7310,18 @@ where
                 ) {
                     table.last_dlerror = None;
                     DL_HANDLE_SYS
+                } else if let Some(host) = table
+                    .dlopen_search_paths
+                    .iter()
+                    .map(|d| d.join(canon))
+                    .find(|p| p.is_file() && !table.is_hidden_library(&wanted, p))
+                {
+                    // Load outside the hook: stop here with the request recorded; the emulator
+                    // loads the library and resumes the caller (`LR`) with the handle in `X0`.
+                    table.pending_dlopen = Some(PendingDlopen::Host(host));
+                    table.last_dlerror = None;
+                    let _ = uc.stop();
+                    return;
                 } else {
                     table.last_dlerror = Some(format!("library \"{raw}\" not found"));
                     0
@@ -5298,42 +7330,77 @@ where
         }
         HleBuiltin::Dlsym => {
             // void* dlsym(void* handle, const char* symbol)
-            const DL_HANDLE_MAIN: u64 = 0xD100_0000;
             const DL_HANDLE_SYS: u64 = 0xD1FF_0001;
             let sym = read_guest_cstr(uc, x1, 256);
             if sym.is_empty() {
                 0
             } else {
-                // 1. 先按句柄在已加载 ELF 模块中查找
-                let found_in_mod = {
+                // 1. 先按句柄在已加载 ELF 模块中查找（RTLD_DEFAULT 优先真实模块再查系统库桩）
+                // `strict_handle` marks a stub that exports ONLY its own symbols (libart.so): no
+                // libc-family non-NULL fallback, so an unknown symbol resolves to NULL.
+                let (found_in_mod, is_sys_stub_handle, strict_handle) = {
                     let (table, _, _) = get_state(uc.get_data_mut());
                     if x0 > DL_HANDLE_MAIN && x0 < DL_HANDLE_SYS {
                         let idx = (x0 - DL_HANDLE_MAIN - 1) as usize;
-                        table
-                            .loaded_modules
-                            .get(idx)
-                            .and_then(|m| m.symbols.get(&sym).copied())
+                        match table.loaded_modules.get(idx) {
+                            Some(m) => (
+                                m.symbols.get(&sym).copied(),
+                                crate::loader::sys_stubs::is_sys_stub_addr(m.base_addr),
+                                m.name.rsplit('/').next().unwrap_or(&m.name) == "libart.so",
+                            ),
+                            None => (None, false, false),
+                        }
                     } else if x0 == 0 || x0 == DL_HANDLE_MAIN || x0 == (-1i64) as u64 {
-                        table
+                        let addr = table
                             .loaded_modules
                             .iter()
+                            .filter(|m| !crate::loader::sys_stubs::is_sys_stub_addr(m.base_addr))
                             .find_map(|m| m.symbols.get(&sym).copied())
+                            .or_else(|| {
+                                table
+                                    .loaded_modules
+                                    .iter()
+                                    .filter(|m| {
+                                        crate::loader::sys_stubs::is_sys_stub_addr(m.base_addr)
+                                    })
+                                    .find_map(|m| m.symbols.get(&sym).copied())
+                            });
+                        (addr, false, false)
                     } else {
-                        None
+                        (None, false, false)
                     }
                 };
                 if let Some(addr) = found_in_mod {
                     addr
+                } else if strict_handle {
+                    // libart.so exports only its own symbols: an unmodelled symbol resolves to
+                    // NULL (with a recorded diagnostic), not the libc-family non-NULL fallback.
+                    get_state(uc.get_data_mut())
+                        .2
+                        .diag()
+                        .record_missing_hle(&format!("libart.so:{sym}"));
+                    0
                 } else if x0 == 0
                     || x0 == DL_HANDLE_MAIN
                     || x0 == DL_HANDLE_SYS
                     || x0 == (-1i64) as u64
+                    || is_sys_stub_handle
                 {
                     // 2. 先查内置/已分配 HLE 数据符号（如 environ / stdin / __sF / __stack_chk_guard / _ctype_；兼容旧版 .rtape 增量补初始化）
                     let data_sym_addr = lookup_or_init_data_symbol(uc, get_state, &sym);
                     if let Some(addr) = data_sym_addr {
                         addr
-                    } else if HleBuiltin::from_symbol(&sym).is_some() {
+                    } else {
+                        // On a real device, dlsym() against a loaded libc resolves every
+                        // symbol libc exports — including ones whose behavior runidbg does
+                        // not model. The ELF import resolver (`resolve_or_register_import`)
+                        // and the sys-stub builder already mirror this by handing back a
+                        // non-NULL `UnimplementedStub` trampoline (which records a missing-HLE
+                        // diagnostic and returns 0 if ever actually invoked). dlsym was the
+                        // one resolver still returning NULL for unmodelled symbols, so a guest
+                        // or packer custom-linker that resolves its imports via dlsym would
+                        // abort the whole link on the first such symbol. Fall back the same
+                        // way here so resolution is consistent across all three paths.
                         let existing = get_state(uc.get_data_mut()).0.get_addr(&sym);
                         if let Some(addr) = existing {
                             addr
@@ -5343,7 +7410,8 @@ where
                                 let (table, mem, _) = get_state(uc.get_data_mut());
                                 let slot_idx = table.slots.len() as u64;
                                 let a = TRAMPOLINE_BASE + slot_idx * 4;
-                                let action = HleBuiltin::from_symbol(&sym).unwrap();
+                                let action = HleBuiltin::from_symbol(&sym)
+                                    .unwrap_or_else(|| HleBuiltin::UnimplementedStub(sym.clone()));
                                 table.slots.push(action);
                                 table.name_to_addr.insert(sym.clone(), a);
                                 let _ = mem;
@@ -5360,10 +7428,6 @@ where
                             }
                             addr
                         }
-                    } else {
-                        let (table, _, _) = get_state(uc.get_data_mut());
-                        table.last_dlerror = Some(format!("undefined symbol: {sym}"));
-                        0
                     }
                 } else {
                     0
@@ -5463,11 +7527,25 @@ where
                 } else {
                     let mods: Vec<(String, u64, u64, u16)> = {
                         let (table, _, _) = get_state(uc.get_data_mut());
-                        table
+                        let is_sys_stub = |base: u64| {
+                            (crate::loader::sys_stubs::SYS_STUB_BASE
+                                ..crate::loader::sys_stubs::SYS_STUB_LIMIT)
+                                .contains(&base)
+                        };
+                        let mut out: Vec<(String, u64, u64, u16)> = table
                             .loaded_modules
                             .iter()
+                            .filter(|m| !is_sys_stub(m.base_addr))
                             .map(|m| (m.name.clone(), m.base_addr, m.phdr_addr, m.phnum))
-                            .collect()
+                            .collect();
+                        out.extend(
+                            table
+                                .loaded_modules
+                                .iter()
+                                .filter(|m| is_sys_stub(m.base_addr))
+                                .map(|m| (m.name.clone(), m.base_addr, m.phdr_addr, m.phnum)),
+                        );
+                        out
                     };
                     if mods.is_empty() {
                         (0, 0)
@@ -5750,8 +7828,18 @@ where
         }
         HleBuiltin::PthreadJoin => {
             // int pthread_join(pthread_t thread, void **retval)
+            enum JoinAction {
+                /// Run the still-pending thread now on the caller's stack (join-on-demand).
+                RunNow(u64, u64, u64),
+                /// Thread already finished at a safe point: return its stored retval.
+                Finished(u64),
+                /// Error code (EINVAL for detached threads).
+                Error(u64),
+                /// Unknown / abandoned thread: legacy non-blocking `*retval = NULL`, rc 0.
+                Legacy,
+            }
             let cur_sp = uc.reg_read(RegisterARM64::SP).unwrap_or(0);
-            let pending = {
+            let action = {
                 let (table, _, _) = get_state(uc.get_data_mut());
                 while let Some(&(frame_sp, _)) = table.pthread_exit_stack.last() {
                     if frame_sp < cur_sp {
@@ -5762,31 +7850,64 @@ where
                 }
                 let dummy_slot = table.errno_addr + 8;
                 let retval_slot = if x1 != 0 { x1 } else { dummy_slot };
-                if let Some((start_routine, arg)) = table.pending_threads.remove(&x0) {
+                if table.threads.auto_run && table.threads.detached.contains(&x0) {
+                    JoinAction::Error(22) // EINVAL: thread is detached
+                } else if let Some((start_routine, arg)) = table.pending_threads.remove(&x0) {
                     table
                         .pthread_exit_stack
-                        .push((cur_sp.wrapping_sub(32), retval_slot));
-                    Some((start_routine, arg, retval_slot))
+                        .push((cur_sp.wrapping_sub(PTHREAD_CREATE_FRAME_SIZE), retval_slot));
+                    JoinAction::RunNow(start_routine, arg, retval_slot)
+                } else if let Some(retval) = table.threads.finished.remove(&x0) {
+                    JoinAction::Finished(retval)
                 } else {
-                    None
+                    // An abandoned thread would block a real join forever; keep the legacy
+                    // non-blocking result instead.
+                    table.threads.abandoned.remove(&x0);
+                    JoinAction::Legacy
                 }
             };
-            if let Some((start_routine, arg, retval_slot)) = pending {
-                let _ = uc.reg_write(RegisterARM64::X0, arg);
-                let _ = uc.reg_write(RegisterARM64::X1, start_routine);
-                let _ = uc.reg_write(RegisterARM64::X2, retval_slot);
-                let _ = uc.reg_write(RegisterARM64::PC, PTHREAD_CREATE_STUB_ADDR);
-                return;
+            match action {
+                JoinAction::RunNow(start_routine, arg, retval_slot) => {
+                    let _ = uc.reg_write(RegisterARM64::X0, arg);
+                    let _ = uc.reg_write(RegisterARM64::X1, start_routine);
+                    let _ = uc.reg_write(RegisterARM64::X2, retval_slot);
+                    let _ = uc.reg_write(RegisterARM64::PC, PTHREAD_CREATE_STUB_ADDR);
+                    return;
+                }
+                JoinAction::Finished(retval) => {
+                    if x1 != 0 {
+                        let _ = uc.mem_write(x1, &retval.to_le_bytes());
+                    }
+                    0
+                }
+                JoinAction::Error(rc) => rc,
+                JoinAction::Legacy => {
+                    if x1 != 0 {
+                        let _ = uc.mem_write(x1, &0u64.to_le_bytes());
+                    }
+                    0
+                }
             }
-            if x1 != 0 {
-                let _ = uc.mem_write(x1, &0u64.to_le_bytes());
-            }
-            0
         }
         HleBuiltin::PthreadDetach => {
             let (table, _, _) = get_state(uc.get_data_mut());
-            table.pending_threads.remove(&x0);
-            0
+            if table.threads.auto_run {
+                // POSIX: the thread still runs; it just can no longer be joined.
+                if table.pending_threads.contains_key(&x0) || table.threads.running == Some(x0) {
+                    table.threads.detached.insert(x0);
+                    0
+                } else if table.threads.finished.remove(&x0).is_some()
+                    || table.threads.abandoned.remove(&x0)
+                {
+                    0
+                } else {
+                    3 // ESRCH
+                }
+            } else {
+                // Legacy join-only model: a detached thread is never joined, so drop it.
+                table.pending_threads.remove(&x0);
+                0
+            }
         }
         HleBuiltin::PthreadExit => {
             // void pthread_exit(void *retval)
@@ -5807,10 +7928,14 @@ where
                 let _ = uc.reg_write(RegisterARM64::SP, frame_sp);
                 let _ = uc.reg_write(RegisterARM64::X19, retval_slot);
                 let _ = uc.reg_write(RegisterARM64::X0, x0);
-                let _ = uc.reg_write(RegisterARM64::PC, PTHREAD_CREATE_STUB_ADDR + 16);
+                let _ = uc.reg_write(RegisterARM64::PC, PTHREAD_EXIT_RESUME_ADDR);
                 return;
             }
-            let _ = CpuBackend::stop(uc);
+            // No join/thread frame (e.g. a thread routine invoked directly through the host
+            // API, or the main thread exiting): end the current host-initiated call cleanly
+            // with `retval` in X0 instead of stopping mid-flight (which surfaced as a timeout).
+            let _ = uc.reg_write(RegisterARM64::X0, x0);
+            let _ = uc.reg_write(RegisterARM64::PC, crate::cpu::RET_MAGIC_ADDR);
             return;
         }
         HleBuiltin::Setjmp => {
@@ -5860,8 +7985,10 @@ where
             if x1 != 0 {
                 let mut act = [0u8; 32];
                 if uc.mem_read(x1, &mut act).is_ok() {
-                    let (table, _, _) = get_state(uc.get_data_mut());
+                    let (table, _, vfs) = get_state(uc.get_data_mut());
                     table.sigactions.insert(signum, act);
+                    let (b, i, c) = table.signal_summary();
+                    vfs.set_signal_summary(b, i, c);
                 }
             }
             0
@@ -5878,6 +8005,9 @@ where
             let mut next = [0u8; 32];
             next[0..8].copy_from_slice(&x1.to_le_bytes());
             table.sigactions.insert(signum, next);
+            let (b, i, c) = table.signal_summary();
+            let (_, _, vfs) = get_state(uc.get_data_mut());
+            vfs.set_signal_summary(b, i, c);
             prev
         }
         HleBuiltin::Sigprocmask => {
@@ -5891,13 +8021,15 @@ where
             }
             if x1 != 0 {
                 let new_set = read_guest_u64(uc, x1);
-                let (table, _, _) = get_state(uc.get_data_mut());
+                let (table, _, vfs) = get_state(uc.get_data_mut());
                 match x0 as i32 {
                     0 => table.sigmask |= new_set,  // SIG_BLOCK
                     1 => table.sigmask &= !new_set, // SIG_UNBLOCK
                     2 => table.sigmask = new_set,   // SIG_SETMASK
                     _ => {}
                 }
+                let (b, i, c) = table.signal_summary();
+                vfs.set_signal_summary(b, i, c);
             }
             0
         }

@@ -1,7 +1,8 @@
 use unicorn_engine::unicorn_const::Prot;
 use unicorn_engine::{RegisterARM64, UcHookId, Unicorn};
 
-use crate::backend::{BackendWithData, CpuBackend};
+use crate::backend::{decode_arm64_svc_imm, BackendWithData, CpuBackend, SVC_IMM_HLE_BY_INDEX};
+use crate::loader::trampoline::TRAMPOLINE_BASE;
 
 use crate::error::EmuResult;
 use crate::memory::{read_guest_cstr as read_guest_c_string, MemoryManager};
@@ -9,24 +10,30 @@ use crate::os::net::{
     parse_sockaddr, serialize_sockaddr, AF_INET, FIONBIO, O_NONBLOCK, SIOCGIFADDR, SIOCGIFCONF,
     SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCGIFNETMASK,
 };
-use crate::os::vfs::{VirtualFs, EBADF, EINVAL, ENOSYS};
+use crate::os::vfs::{VirtualFs, EBADF, EINVAL, ENOMEM, ENOSYS};
 
 /// ARM64 Unicorn SVC #0 中断号 (`EXCP_SWI`)
 pub const ARM64_EXCP_SWI: u32 = 2;
 
 /// Linux AArch64 常用系统调用号 (asm-generic/unistd.h)
+pub const SYS_GETCWD: u64 = 17;
 pub const SYS_EVENTFD2: u64 = 19;
 pub const SYS_EPOLL_CREATE1: u64 = 20;
 pub const SYS_EPOLL_CTL: u64 = 21;
 pub const SYS_EPOLL_PWAIT: u64 = 22;
+pub const SYS_DUP: u64 = 23;
+pub const SYS_DUP3: u64 = 24;
 pub const SYS_FCNTL: u64 = 25;
 pub const SYS_IOCTL: u64 = 29;
+pub const SYS_RENAMEAT: u64 = 38;
 pub const SYS_OPENAT: u64 = 56;
 pub const SYS_CLOSE: u64 = 57;
 pub const SYS_PIPE2: u64 = 59;
 pub const SYS_LSEEK: u64 = 62;
 pub const SYS_READ: u64 = 63;
 pub const SYS_WRITE: u64 = 64;
+pub const SYS_READV: u64 = 65;
+pub const SYS_WRITEV: u64 = 66;
 pub const SYS_PPOLL: u64 = 73;
 pub const SYS_READLINKAT: u64 = 78;
 pub const SYS_NEWFSTATAT: u64 = 79;
@@ -72,10 +79,16 @@ pub const SYS_BRK: u64 = 214;
 pub const SYS_MUNMAP: u64 = 215;
 pub const SYS_MMAP: u64 = 222;
 pub const SYS_MPROTECT: u64 = 226;
+pub const SYS_MSYNC: u64 = 227;
+pub const SYS_MINCORE: u64 = 232;
 pub const SYS_MADVISE: u64 = 233;
 pub const SYS_ACCEPT4: u64 = 242;
 pub const SYS_PRLIMIT64: u64 = 261;
+pub const SYS_RENAMEAT2: u64 = 276;
 pub const SYS_GETRANDOM: u64 = 278;
+pub const SYS_MEMFD_CREATE: u64 = 279;
+pub const SYS_PKEY_MPROTECT: u64 = 288;
+pub const SYS_STATX: u64 = 291;
 pub const SYS_MKDIRAT: u64 = 34;
 pub const SYS_UNLINKAT: u64 = 35;
 pub const SYS_STATFS: u64 = 43;
@@ -87,6 +100,96 @@ pub const SYS_PREAD64: u64 = 67;
 pub const SYS_PWRITE64: u64 = 68;
 pub const SYS_SYSINFO: u64 = 179;
 pub const SYS_FACCESSAT2: u64 = 439;
+
+/// glibc `gnu_dev_makedev` 编码：将 `(major, minor)` 编码为 64 位 `st_dev`，使访客 `major()`/`minor()` 宏可还原。
+#[inline]
+pub fn makedev(major: u32, minor: u32) -> u64 {
+    let (major, minor) = (u64::from(major), u64::from(minor));
+    ((major & 0xffff_f000) << 32)
+        | ((major & 0x0000_0fff) << 8)
+        | ((minor & 0xffff_ff00) << 12)
+        | (minor & 0xff)
+}
+
+/// 由访客文件路径推导 `(st_dev, st_ino)`，与 `/proc/<pid>/maps` 的 `guest_file_identity` 共用同一映射，
+/// 使 `stat()` 与 `maps` 对同一文件给出一致的设备号/inode。伪文件系统路径（`/proc`、`/sys`、`/dev`）
+/// 与套接字等无磁盘 inode 概念的对象沿用历史伪值 `(1, 1)`。
+#[inline]
+pub fn stat_dev_ino(path: Option<&str>) -> (u64, u64) {
+    // 伪文件系统前缀按路径分量匹配（`/sys` 不得误伤 `/system`，`/dev` 不得误伤 `/developer` 等）。
+    let is_pseudo = |p: &str| {
+        ["/proc", "/sys", "/dev"]
+            .iter()
+            .any(|base| p == *base || p.starts_with(&format!("{base}/")))
+    };
+    match path {
+        Some(p) if p.starts_with('/') && !is_pseudo(p) => {
+            let (maj, min, ino) = crate::memory::guest_file_identity(p);
+            (makedev(maj, min), ino)
+        }
+        _ => (1, 1),
+    }
+}
+
+/// 按 Linux AArch64 ABI 填充 128 字节 `struct stat`（供 `SYS_fstat`/`SYS_newfstatat` 与 libc `stat`/`fstat`/`lstat` 共用）。
+/// `path` 为访客解析后的路径（若可得），用于与 `maps` 一致的 `st_dev`/`st_ino`；`None` 时沿用伪值。
+#[inline]
+pub fn write_aarch64_stat<B: CpuBackend + ?Sized>(
+    uc: &mut B,
+    stat_buf: u64,
+    mode: u32,
+    size: u64,
+    path: Option<&str>,
+) -> bool {
+    if stat_buf == 0 {
+        return false;
+    }
+    let (dev, ino) = stat_dev_ino(path);
+    let mut st = [0u8; 128];
+    st[0..8].copy_from_slice(&dev.to_le_bytes()); // st_dev
+    st[8..16].copy_from_slice(&ino.to_le_bytes()); // st_ino
+    st[16..20].copy_from_slice(&mode.to_le_bytes()); // st_mode
+    st[20..24].copy_from_slice(&1u32.to_le_bytes()); // st_nlink
+    st[48..56].copy_from_slice(&size.to_le_bytes()); // st_size
+    st[56..60].copy_from_slice(&4096i32.to_le_bytes()); // st_blksize
+    st[64..72].copy_from_slice(&(size.div_ceil(512) as i64).to_le_bytes()); // st_blocks
+    uc.mem_write(stat_buf, &st).is_ok()
+}
+
+/// 按 Linux AArch64 ABI 填充 256 字节 `struct statx`（供 `SYS_statx` 使用）。`path` 语义同 `write_aarch64_stat`。
+#[inline]
+pub fn write_aarch64_statx<B: CpuBackend + ?Sized>(
+    uc: &mut B,
+    statx_buf: u64,
+    mode: u32,
+    size: u64,
+    path: Option<&str>,
+) -> bool {
+    if statx_buf == 0 {
+        return false;
+    }
+    let (dev, ino) = stat_dev_ino(path);
+    let mut stx = [0u8; 256];
+    // STATX_BASIC_STATS = 0x07ff
+    stx[0x00..0x04].copy_from_slice(&0x07ffu32.to_le_bytes()); // stx_mask
+    stx[0x04..0x08].copy_from_slice(&4096u32.to_le_bytes()); // stx_blksize
+    stx[0x10..0x14].copy_from_slice(&1u32.to_le_bytes()); // stx_nlink
+    stx[0x1c..0x1e].copy_from_slice(&(mode as u16).to_le_bytes()); // stx_mode
+    stx[0x20..0x28].copy_from_slice(&ino.to_le_bytes()); // stx_ino
+    stx[0x28..0x30].copy_from_slice(&size.to_le_bytes()); // stx_size
+    stx[0x30..0x38].copy_from_slice(&size.div_ceil(512).to_le_bytes()); // stx_blocks
+    // stx_dev_major / stx_dev_minor (offsets 0x80 / 0x84)
+    let (dev_major, dev_minor) = match path {
+        Some(p) if dev != 1 => {
+            let (maj, min, _) = crate::memory::guest_file_identity(p);
+            (maj, min)
+        }
+        _ => (0, 0),
+    };
+    stx[0x88..0x8c].copy_from_slice(&dev_major.to_le_bytes()); // stx_dev_major
+    stx[0x8c..0x90].copy_from_slice(&dev_minor.to_le_bytes()); // stx_dev_minor
+    uc.mem_write(statx_buf, &stx).is_ok()
+}
 
 /// 构造 Linux AArch64 64-bit `struct sysinfo`（112 字节，`mem_unit = 1`），供 `SYS_sysinfo` 与 libc `sysinfo()` 共用
 pub fn build_linux_sysinfo(vfs: &mut VirtualFs) -> [u8; 112] {
@@ -119,20 +222,78 @@ pub fn build_linux_sysinfo(vfs: &mut VirtualFs) -> [u8; 112] {
     buf
 }
 
-/// 将 Linux `PROT_READ/WRITE/EXEC` 转换为 Unicorn `Prot`
-#[inline]
-fn linux_prot_to_uc(prot: u64) -> Prot {
-    let mut p = Prot::NONE;
-    if prot & 0x1 != 0 {
-        p |= Prot::READ;
+/// 统一执行 Linux AArch64 `mprotect(addr, len, prot)` 语义
+/// （供 `SVC #0` `SYS_mprotect`/`SYS_pkey_mprotect`、libc `mprotect`/`pkey_mprotect` 与 `syscall(226/288)` 共用）
+pub fn execute_linux_mprotect<B, D, F>(
+    uc: &mut B,
+    addr: u64,
+    len: u64,
+    prot: u64,
+    get_mem: &mut F,
+) -> i64
+where
+    B: BackendWithData<D> + ?Sized,
+    F: FnMut(&mut D) -> &mut MemoryManager,
+{
+    if (addr & (crate::memory::PAGE_SIZE - 1)) != 0 {
+        return EINVAL;
     }
-    if prot & 0x2 != 0 {
-        p |= Prot::WRITE;
+    let perms = match crate::memory::parse_linux_prot(prot) {
+        Ok(p) => p,
+        Err(e) => return e,
+    };
+    if len == 0 {
+        return 0;
     }
-    if prot & 0x4 != 0 {
-        p |= Prot::EXEC;
+    let Some(raw_end) = addr.checked_add(len) else {
+        return ENOMEM;
+    };
+    let Some(aligned_end) = crate::memory::align_up_checked(raw_end, crate::memory::PAGE_SIZE)
+    else {
+        return ENOMEM;
+    };
+    let aligned_len = aligned_end - addr;
+
+    let mut tmp_mem = std::mem::replace(get_mem(uc.get_data_mut()), MemoryManager::new(0, 0));
+    let res = tmp_mem.mprotect(uc, addr, aligned_len, perms);
+    *get_mem(uc.get_data_mut()) = tmp_mem;
+
+    match res {
+        Ok(()) => {
+            tracing::debug!(
+                target: "runidbg::syscall",
+                addr = format_args!("0x{addr:x}"),
+                len = format_args!("0x{aligned_len:x}"),
+                prot = format_args!("0x{prot:x}"),
+                "mprotect 成功"
+            );
+            0
+        }
+        Err(
+            crate::error::EmuError::Unicorn(unicorn_engine::unicorn_const::uc_error::NOMEM)
+            | crate::error::EmuError::UnmappedMemory { .. },
+        ) => {
+            tracing::debug!(
+                target: "runidbg::syscall",
+                addr = format_args!("0x{addr:x}"),
+                len = format_args!("0x{aligned_len:x}"),
+                prot = format_args!("0x{prot:x}"),
+                "mprotect 失败: ENOMEM"
+            );
+            ENOMEM
+        }
+        Err(err) => {
+            tracing::debug!(
+                target: "runidbg::syscall",
+                addr = format_args!("0x{addr:x}"),
+                len = format_args!("0x{aligned_len:x}"),
+                prot = format_args!("0x{prot:x}"),
+                error = %err,
+                "mprotect 失败: EINVAL"
+            );
+            EINVAL
+        }
     }
-    p
 }
 
 /// 挂载 ARM64 `SVC #0` 系统调用拦截 Hook
@@ -166,6 +327,39 @@ where
     let hook_id = uc.add_intr_hook(move |uc, intno| {
         if intno != ARM64_EXCP_SWI {
             return;
+        }
+
+        // `SVC #0x1004` (synthetic system-library function body): HLE dispatch by slot index in
+        // X16. Redirect to the trampoline slot; its code hook runs the HLE and its `ret` returns
+        // to the untouched LR. PC is past the SVC here, so the trapping word is at PC - 4.
+        let pc = uc.reg_read(RegisterARM64::PC).unwrap_or(0);
+        let mut word = [0u8; 4];
+        if pc >= 4 && uc.mem_read(pc - 4, &mut word).is_ok() {
+            if decode_arm64_svc_imm(u32::from_le_bytes(word)) == Some(SVC_IMM_HLE_BY_INDEX) {
+                let idx = uc.reg_read(RegisterARM64::X16).unwrap_or(0);
+                let _ = uc.reg_write(
+                    RegisterARM64::PC,
+                    TRAMPOLINE_BASE.wrapping_add(idx.wrapping_mul(4)),
+                );
+                return;
+            }
+        }
+
+        // Synthetic libc syscall-wrapper `svc #0` (`sys_stubs`): dispatch to the function's HLE
+        // slot (identical result to the dispatcher body), returning to the untouched LR. `svc #0`
+        // anywhere else falls through to the real Linux-syscall path below.
+        if pc >= 4 {
+            let slot = {
+                let (mem, _vfs) = get_state(uc.get_data_mut());
+                mem.stub_svc_slot(pc - 4)
+            };
+            if let Some(idx) = slot {
+                let _ = uc.reg_write(
+                    RegisterARM64::PC,
+                    TRAMPOLINE_BASE.wrapping_add(idx.wrapping_mul(4)),
+                );
+                return;
+            }
         }
 
         // AArch64 Linux ABI: X8 = syscall 号, X0..X5 = 6 个参数, 返回值写回 X0
@@ -202,6 +396,52 @@ where
     F: FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs),
 {
     match nr {
+        SYS_GETCWD => {
+            let buf_addr = args[0];
+            let size = args[1] as usize;
+            let cwd = b"/\0";
+            if buf_addr == 0 || size < cwd.len() {
+                return -34; // -ERANGE
+            }
+            if uc.mem_write(buf_addr, cwd).is_err() {
+                return -14; // -EFAULT
+            }
+            cwd.len() as i64
+        }
+        SYS_DUP => {
+            let (_, vfs) = get_state(uc.get_data_mut());
+            vfs.dup_fd(args[0] as i32, None)
+        }
+        SYS_DUP3 => {
+            let oldfd = args[0] as i32;
+            let newfd = args[1] as i32;
+            if oldfd == newfd {
+                return EINVAL;
+            }
+            let (_, vfs) = get_state(uc.get_data_mut());
+            vfs.dup_fd(oldfd, Some(newfd))
+        }
+        SYS_RENAMEAT | SYS_RENAMEAT2 => {
+            let old_dirfd = args[0] as i32;
+            let old_raw = read_guest_c_string(uc, args[1], 512);
+            let new_dirfd = args[2] as i32;
+            let new_raw = read_guest_c_string(uc, args[3], 512);
+            let (_, vfs) = get_state(uc.get_data_mut());
+            let old_path = match vfs.resolve_at_path(old_dirfd, &old_raw) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            let new_path = match vfs.resolve_at_path(new_dirfd, &new_raw) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            vfs.rename(&old_path, &new_path)
+        }
+        SYS_MEMFD_CREATE => {
+            let name = read_guest_c_string(uc, args[0], 256);
+            let (_, vfs) = get_state(uc.get_data_mut());
+            vfs.create_memfd(&name)
+        }
         SYS_OPENAT => {
             // openat(dirfd, pathname, flags, mode)
             let dirfd = args[0] as i32;
@@ -232,8 +472,14 @@ where
                     Err(errno) => return errno,
                 }
             };
-            if !data.is_empty() && uc.mem_write(buf_addr, &data).is_err() {
-                return EINVAL;
+            if !data.is_empty() {
+                if uc.mem_write(buf_addr, &data).is_err() {
+                    return EINVAL;
+                }
+                let dlen = data.len() as u64;
+                if get_state(uc.get_data_mut()).0.has_exec_overlap(buf_addr, dlen) {
+                    let _ = uc.flush_cache(buf_addr, buf_addr.saturating_add(dlen));
+                }
             }
             data.len() as i64
         }
@@ -247,6 +493,71 @@ where
             }
             let (_, vfs) = get_state(uc.get_data_mut());
             vfs.write(fd, &buf)
+        }
+        SYS_READV => {
+            let fd = args[0] as i32;
+            let iov_ptr = args[1];
+            let iovcnt = (args[2] as i32).clamp(0, 1024) as usize;
+            let mut total = 0i64;
+            for i in 0..iovcnt {
+                let mut iov = [0u8; 16];
+                if uc.mem_read(iov_ptr + (i as u64) * 16, &mut iov).is_err() {
+                    return if total > 0 { total } else { -14 };
+                }
+                let base = u64::from_le_bytes(iov[0..8].try_into().unwrap());
+                let len = (u64::from_le_bytes(iov[8..16].try_into().unwrap()) as usize)
+                    .min(16 * 1024 * 1024);
+                if len == 0 {
+                    continue;
+                }
+                let data = match get_state(uc.get_data_mut()).1.read(fd, len) {
+                    Ok(d) => d,
+                    Err(e) => return if total > 0 { total } else { e },
+                };
+                if data.is_empty() {
+                    break;
+                }
+                if uc.mem_write(base, &data).is_err() {
+                    return if total > 0 { total } else { -14 };
+                }
+                let dlen = data.len() as u64;
+                if get_state(uc.get_data_mut()).0.has_exec_overlap(base, dlen) {
+                    let _ = uc.flush_cache(base, base.saturating_add(dlen));
+                }
+                total += data.len() as i64;
+                if data.len() < len {
+                    break;
+                }
+            }
+            total
+        }
+        SYS_WRITEV => {
+            let fd = args[0] as i32;
+            let iov_ptr = args[1];
+            let iovcnt = (args[2] as i32).clamp(0, 1024) as usize;
+            let mut total = 0i64;
+            for i in 0..iovcnt {
+                let mut iov = [0u8; 16];
+                if uc.mem_read(iov_ptr + (i as u64) * 16, &mut iov).is_err() {
+                    return if total > 0 { total } else { -14 };
+                }
+                let base = u64::from_le_bytes(iov[0..8].try_into().unwrap());
+                let len = (u64::from_le_bytes(iov[8..16].try_into().unwrap()) as usize)
+                    .min(16 * 1024 * 1024);
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u8; len];
+                if uc.mem_read(base, &mut buf).is_err() {
+                    return if total > 0 { total } else { -14 };
+                }
+                let w = get_state(uc.get_data_mut()).1.write(fd, &buf);
+                if w < 0 {
+                    return if total > 0 { total } else { w };
+                }
+                total += w;
+            }
+            total
         }
         SYS_READLINKAT => {
             let dirfd = args[0] as i32;
@@ -275,18 +586,14 @@ where
         SYS_FSTAT => {
             let fd = args[0] as i32;
             let stat_buf = args[1];
-            let (mode, size) = {
+            let (mode, size, fd_path) = {
                 let (_, vfs) = get_state(uc.get_data_mut());
                 match vfs.fstat_fd(fd) {
-                    Ok(s) => s,
+                    Ok((mode, size)) => (mode, size, vfs.fd_path(fd).map(str::to_string)),
                     Err(e) => return e,
                 }
             };
-            // AArch64 `struct stat` 为 128 字节：st_mode @ +16, st_size @ +48
-            let mut st = [0u8; 128];
-            st[16..20].copy_from_slice(&mode.to_le_bytes());
-            st[48..56].copy_from_slice(&size.to_le_bytes());
-            if uc.mem_write(stat_buf, &st).is_err() {
+            if !write_aarch64_stat(uc, stat_buf, mode, size, fd_path.as_deref()) {
                 return EBADF;
             }
             0
@@ -319,8 +626,14 @@ where
                     Err(e) => return e,
                 }
             };
-            if !data.is_empty() && uc.mem_write(buf, &data).is_err() {
-                return EBADF;
+            if !data.is_empty() {
+                if uc.mem_write(buf, &data).is_err() {
+                    return EBADF;
+                }
+                let dlen = data.len() as u64;
+                if get_state(uc.get_data_mut()).0.has_exec_overlap(buf, dlen) {
+                    let _ = uc.flush_cache(buf, buf.saturating_add(dlen));
+                }
             }
             data.len() as i64
         }
@@ -386,17 +699,19 @@ where
             const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
             const AT_EMPTY_PATH: u64 = 0x1000;
             let follow_symlinks = (flags & AT_SYMLINK_NOFOLLOW) == 0;
-            let (mode, size) = {
+            let (mode, size, eff_path) = {
                 let (mem, vfs) = get_state(uc.get_data_mut());
                 if raw_path.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
-                    let res = if dirfd == AT_FDCWD {
-                        vfs.stat_path_with_follow("/", mem, follow_symlinks)
+                    if dirfd == AT_FDCWD {
+                        match vfs.stat_path_with_follow("/", mem, follow_symlinks) {
+                            Ok((m, s)) => (m, s, Some("/".to_string())),
+                            Err(e) => return e,
+                        }
                     } else {
-                        vfs.fstat_fd(dirfd)
-                    };
-                    match res {
-                        Ok(s) => s,
-                        Err(e) => return e,
+                        match vfs.fstat_fd(dirfd) {
+                            Ok((m, s)) => (m, s, vfs.fd_path(dirfd).map(str::to_string)),
+                            Err(e) => return e,
+                        }
                     }
                 } else {
                     let path = match vfs.resolve_at_path(dirfd, &raw_path) {
@@ -404,16 +719,53 @@ where
                         Err(e) => return e,
                     };
                     match vfs.stat_path_with_follow(&path, mem, follow_symlinks) {
-                        Ok(s) => s,
+                        Ok((m, s)) => (m, s, Some(path)),
                         Err(e) => return e,
                     }
                 }
             };
-            let mut st = [0u8; 128];
-            st[16..20].copy_from_slice(&mode.to_le_bytes());
-            st[48..56].copy_from_slice(&size.to_le_bytes());
-            if uc.mem_write(stat_buf, &st).is_err() {
+            if !write_aarch64_stat(uc, stat_buf, mode, size, eff_path.as_deref()) {
                 return EINVAL;
+            }
+            0
+        }
+        SYS_STATX => {
+            // statx(dirfd, pathname, flags, mask, statxbuf)
+            let dirfd = args[0] as i32;
+            let raw_path = read_guest_c_string(uc, args[1], 512);
+            let flags = args[2];
+            let statx_buf = args[4];
+            const AT_FDCWD: i32 = -100;
+            const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+            const AT_EMPTY_PATH: u64 = 0x1000;
+            let follow_symlinks = (flags & AT_SYMLINK_NOFOLLOW) == 0;
+            let (mode, size, eff_path) = {
+                let (mem, vfs) = get_state(uc.get_data_mut());
+                if raw_path.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
+                    if dirfd == AT_FDCWD {
+                        match vfs.stat_path_with_follow("/", mem, follow_symlinks) {
+                            Ok((m, s)) => (m, s, Some("/".to_string())),
+                            Err(e) => return e,
+                        }
+                    } else {
+                        match vfs.fstat_fd(dirfd) {
+                            Ok((m, s)) => (m, s, vfs.fd_path(dirfd).map(str::to_string)),
+                            Err(e) => return e,
+                        }
+                    }
+                } else {
+                    let path = match vfs.resolve_at_path(dirfd, &raw_path) {
+                        Ok(p) => p,
+                        Err(e) => return e,
+                    };
+                    match vfs.stat_path_with_follow(&path, mem, follow_symlinks) {
+                        Ok((m, s)) => (m, s, Some(path)),
+                        Err(e) => return e,
+                    }
+                }
+            };
+            if !write_aarch64_statx(uc, statx_buf, mode, size, eff_path.as_deref()) {
+                return -14; // -EFAULT
             }
             0
         }
@@ -425,64 +777,126 @@ where
             // mmap(addr, length, prot, flags, fd, offset)
             let hint = args[0];
             let len = args[1];
-            let perms = linux_prot_to_uc(args[2]);
+            let prot_raw = args[2];
+            let flags = args[3];
             let fd = args[4] as i32;
             let offset = args[5];
 
-            let file_bytes = if fd >= 0 {
-                let (_, vfs) = get_state(uc.get_data_mut());
-                vfs.lseek(fd, offset as i64, 0);
-                vfs.read(fd, len as usize).ok()
-            } else {
-                None
-            };
-
-            let aligned_len = crate::memory::align_up(
-                len.max(crate::memory::PAGE_SIZE),
-                crate::memory::PAGE_SIZE,
-            );
-            let addr = if hint == 0 {
-                let (mem, _) = get_state(uc.get_data_mut());
-                let mut candidate = crate::memory::MMAP_BASE;
-                for r in mem.regions() {
-                    if candidate + aligned_len <= r.start {
-                        break;
-                    }
-                    if candidate < r.end {
-                        candidate = crate::memory::align_up(r.end, crate::memory::PAGE_SIZE);
-                    }
-                }
-                candidate
-            } else {
-                crate::memory::align_down(hint, crate::memory::PAGE_SIZE)
-            };
-
-            if uc.mem_map(addr, aligned_len, perms).is_err() {
+            if len == 0 {
                 return EINVAL;
             }
+            let perms = match crate::memory::parse_linux_prot(prot_raw) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            let Some(aligned_len) =
+                crate::memory::align_up_checked(len, crate::memory::PAGE_SIZE)
+            else {
+                return ENOMEM;
+            };
+            const MAP_FIXED: u64 = 0x10;
+            const MAP_ANONYMOUS: u64 = 0x20;
+            let map_fixed = (flags & MAP_FIXED) != 0;
+            let map_anon = (flags & MAP_ANONYMOUS) != 0;
+            if map_fixed && (hint & (crate::memory::PAGE_SIZE - 1)) != 0 {
+                return EINVAL;
+            }
+
+            let (file_path, file_bytes) = if !map_anon && fd >= 0 {
+                let (_, vfs) = get_state(uc.get_data_mut());
+                let path = vfs.fd_path(fd).map(str::to_string);
+                let bytes = vfs.read_at(fd, offset as usize, len as usize);
+                (path, bytes)
+            } else {
+                (None, None)
+            };
+
+            let label = file_path
+                .as_deref()
+                .map(|p| format!("[mmap:{p}]"))
+                .unwrap_or_else(|| "[anon:svc_mmap]".to_string());
+
+            let mut tmp_mem =
+                std::mem::replace(get_state(uc.get_data_mut()).0, MemoryManager::new(0, 0));
+            let map_res = if map_fixed {
+                let _ = tmp_mem.munmap(uc, hint, aligned_len);
+                tmp_mem
+                    .map_labeled(uc, hint, aligned_len, perms, label, offset)
+                    .map(|(a, _)| a)
+            } else {
+                let req_hint = if hint != 0
+                    && (hint & (crate::memory::PAGE_SIZE - 1)) == 0
+                    && hint
+                        .checked_add(aligned_len)
+                        .is_some_and(|end| !tmp_mem.has_any_mapped_page_in(hint, end - 1))
+                {
+                    hint
+                } else {
+                    0
+                };
+                tmp_mem.mmap(uc, req_hint, aligned_len, perms, label, offset)
+            };
+            *get_state(uc.get_data_mut()).0 = tmp_mem;
+
+            let addr = match map_res {
+                Ok(a) => a,
+                Err(crate::error::EmuError::OutOfMemory { .. }) => return ENOMEM,
+                Err(_) => return EINVAL,
+            };
             if let Some(bytes) = file_bytes {
-                let _ = uc.mem_write(addr, &bytes);
+                if !bytes.is_empty() {
+                    let _ = uc.mem_write(addr, &bytes);
+                    if (perms.0 & Prot::EXEC.0) != 0 {
+                        let _ = uc.flush_cache(addr, addr.saturating_add(bytes.len() as u64));
+                    }
+                }
             }
             addr as i64
         }
         SYS_MUNMAP => {
-            let aligned_addr = crate::memory::align_down(args[0], crate::memory::PAGE_SIZE);
-            let aligned_len = crate::memory::align_up(args[1], crate::memory::PAGE_SIZE);
-            if aligned_len > 0 && uc.mem_unmap(aligned_addr, aligned_len).is_err() {
+            let addr = args[0];
+            let len = args[1];
+            if (addr & (crate::memory::PAGE_SIZE - 1)) != 0 || len == 0 {
+                return EINVAL;
+            }
+            let mut tmp_mem =
+                std::mem::replace(get_state(uc.get_data_mut()).0, MemoryManager::new(0, 0));
+            let res = tmp_mem.munmap(uc, addr, len);
+            *get_state(uc.get_data_mut()).0 = tmp_mem;
+            if res.is_err() {
                 return EINVAL;
             }
             0
         }
-        SYS_MPROTECT => {
-            let aligned_addr = crate::memory::align_down(args[0], crate::memory::PAGE_SIZE);
-            let aligned_len = crate::memory::align_up(args[1], crate::memory::PAGE_SIZE);
-            let perms = linux_prot_to_uc(args[2]);
-            if aligned_len > 0 && uc.mem_protect(aligned_addr, aligned_len, perms).is_err() {
+        SYS_MPROTECT | SYS_PKEY_MPROTECT => {
+            execute_linux_mprotect(uc, args[0], args[1], args[2], &mut |d| get_state(d).0)
+        }
+        SYS_MINCORE => {
+            // mincore(addr, length, vec)
+            let addr = args[0];
+            let len = args[1];
+            let vec_ptr = args[2];
+            if (addr & (crate::memory::PAGE_SIZE - 1)) != 0 {
                 return EINVAL;
+            }
+            let pages = len.div_ceil(crate::memory::PAGE_SIZE).min(65_536) as usize;
+            let mut out = vec![0u8; pages];
+            {
+                let (mem, _) = get_state(uc.get_data_mut());
+                for (i, slot) in out.iter_mut().enumerate() {
+                    let p = addr.saturating_add((i as u64) * crate::memory::PAGE_SIZE);
+                    if mem.has_any_mapped_page_in(p, p) {
+                        *slot = 1;
+                    }
+                }
+            }
+            if !out.is_empty() && (vec_ptr == 0 || uc.mem_write(vec_ptr, &out).is_err()) {
+                return -14; // -EFAULT
             }
             0
         }
-        SYS_MADVISE
+        SYS_MSYNC
+        | SYS_MADVISE
         | SYS_RT_SIGACTION
         | SYS_RT_SIGPROCMASK
         | SYS_PRCTL

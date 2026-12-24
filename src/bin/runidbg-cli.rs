@@ -172,8 +172,11 @@ fn print_usage() {
          已编译执行后端: {compiled_backends}（Trace / GDB 模式仅支持 unicorn，其余后端仅限仿真模式）\n\
          全局选项 (置于子命令之前):\n\
            [--log-level <trace|debug|info|warn|error>] [--log-format <compact|json>]\n\
+           [--threads <safepoint|join>]  guest pthread 执行模型：safepoint = 未 join 的线程在顶层调用返回后按预算运行；join = 仅在 pthread_join 时运行（亦可用 RUNIDBG_THREADS）\n\
          用法:\n\
            runidbg-cli run [--freeze-layout] <script.js> [-- <args...>]                       运行 QuickJS 仿真脚本（--freeze-layout 隔离宿主分配，稳定 guest 堆地址）\n\
+           runidbg-cli calls <lib.so> [--include <lib,...>] [--exclude <lib,...>] [--config <clog.json>] [--out <file>] [--pkg PKG]\n\
+                     加载 .so 并实时打印其全部 libc / JNI / 系统调用（参数、返回值、调用位置）；默认已过滤高频噪声\n\
            runidbg-cli serve <script.js> [--listen 127.0.0.1:8080] [--workers 1|auto]         启动异步 HTTP/JSON-RPC 2.0 服务\n\
                      [--max-queue 1024] [--timeout-ms 30000] [--max-insns 0]\n\
                      [--allow-reload] [--allow-eval] [-- <args...>]\n\
@@ -261,6 +264,71 @@ fn run_js_command(args: &[String]) -> Result<()> {
         freeze_layout,
     )?;
     Ok(())
+}
+
+const CALLS_USAGE: &str = "usage: runidbg-cli calls <lib.so> [--include <lib,...>] [--exclude <lib,...>] \
+[--config <clog.json>] [--out <file>] [--pkg <name>]";
+
+/// Loads a library with the call log on: what it does, without writing a script.
+#[cfg(feature = "mcp")]
+fn calls_command(args: &[String]) -> Result<()> {
+    use serde_json::{json, Value};
+    let mut lib: Option<PathBuf> = None;
+    let mut pkg = "com.example.app";
+    let mut options = json!({});
+    let (mut include, mut exclude) = (Vec::new(), Vec::new());
+    let mut out = None;
+    let names = |v: &str| -> Vec<Value> {
+        v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(Value::from).collect()
+    };
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--include" => include.extend(names(take_flag_value(args, &mut i, "calls", "--include")?)),
+            "--exclude" => exclude.extend(names(take_flag_value(args, &mut i, "calls", "--exclude")?)),
+            "--out" => out = Some(take_flag_value(args, &mut i, "calls", "--out")?),
+            "--pkg" => pkg = take_flag_value(args, &mut i, "calls", "--pkg")?,
+            "--config" => {
+                let path = take_flag_value(args, &mut i, "calls", "--config")?;
+                let text = std::fs::read_to_string(path).with_context(|| format!("cannot read {path}"))?;
+                options = serde_json::from_str(&text).with_context(|| format!("{path} is not valid JSON"))?;
+                if !options.is_object() || !matches!(options["exclude"], Value::Null | Value::Object(_)) {
+                    bail!("{path} is not a call log configuration");
+                }
+            }
+            "-h" | "--help" => {
+                println!("{CALLS_USAGE}");
+                return Ok(());
+            }
+            flag if flag.starts_with('-') => bail!("unknown option {flag}\n{CALLS_USAGE}"),
+            path if lib.is_none() => {
+                lib = Some(PathBuf::from(path));
+                i += 1;
+            }
+            extra => bail!("unexpected argument {extra}\n{CALLS_USAGE}"),
+        }
+    }
+    let Some(lib) = lib else { bail!("{CALLS_USAGE}") };
+    // The command line wins over the file.
+    if !include.is_empty() {
+        options["libname"] = include.into();
+    }
+    if !exclude.is_empty() {
+        options["exclude"]["libname"] = exclude.into();
+    }
+    if let Some(out) = out {
+        options["output"] = out.into();
+    }
+    let lib = std::path::absolute(&lib)?;
+    let dir = lib.parent().unwrap_or(&lib).display().to_string();
+    let script_args = [lib.display().to_string(), dir, pkg.to_string(), options.to_string()];
+    let source = include_str!("../script/calls.js");
+    runidbg_arm64_emu_tracer::script::JsRunner::run_source_with_args(source, &script_args)
+}
+
+#[cfg(not(feature = "mcp"))]
+fn calls_command(_args: &[String]) -> Result<()> {
+    bail!("{CALLS_USAGE}\nthis build has no script engine: build with the default features")
 }
 
 #[cfg(not(feature = "js"))]
@@ -2674,6 +2742,13 @@ fn main() -> Result<()> {
                 log_format = raw_args[idx + 1].clone();
                 idx += 2;
             }
+            "--threads" if idx + 1 < raw_args.len() => {
+                let mode: runidbg_arm64_emu_tracer::os::ThreadMode = raw_args[idx + 1]
+                    .parse()
+                    .map_err(|e: String| anyhow::anyhow!(e))?;
+                runidbg_arm64_emu_tracer::os::threads::set_default_thread_mode(mode);
+                idx += 2;
+            }
             _ => {
                 args.extend_from_slice(&raw_args[idx..]);
                 break;
@@ -2698,6 +2773,7 @@ fn main() -> Result<()> {
 
     match cmd {
         "run" => return run_js_command(&args[2..]),
+        "calls" => return calls_command(&args[2..]),
         "serve" => return serve_rpc_command(&args[2..]),
         "mcp" => return mcp_command(&args[2..]),
         "debug" => return debug_gdb_command(&args[2..]),

@@ -207,7 +207,24 @@ impl CpuContext {
 
     /// 重置函数调用帧并按 AAPCS64 调用约定写入前 8 个整型/指针参数 (X0..X7)
     pub fn prepare_call<B: CpuBackend + ?Sized>(&self, uc: &mut B, args: &[u64]) -> EmuResult<()> {
-        const ARG_REGS: [RegisterARM64; 8] = [
+        let (reg_args, stack_args) = if args.len() > 8 {
+            (&args[..8], &args[8..])
+        } else {
+            (args, &[][..])
+        };
+        self.prepare_call_aapcs(uc, reg_args, &[], stack_args)
+    }
+
+    /// 重置函数调用帧并按完整 AAPCS64 调用约定写入整型/指针参数 (`X0..X7`)、浮点/双精度参数
+    /// (`D0..D7`，其中 `float` 放入低 32 位 / `S0..S7`) 及栈溢出参数（16 字节对齐）。
+    pub fn prepare_call_aapcs<B: CpuBackend + ?Sized>(
+        &self,
+        uc: &mut B,
+        int_args: &[u64],
+        fp_args: &[u64],
+        stack_args: &[u64],
+    ) -> EmuResult<()> {
+        const INT_REGS: [RegisterARM64; 8] = [
             RegisterARM64::X0,
             RegisterARM64::X1,
             RegisterARM64::X2,
@@ -217,11 +234,35 @@ impl CpuContext {
             RegisterARM64::X6,
             RegisterARM64::X7,
         ];
+        const FP_REGS: [RegisterARM64; 8] = [
+            RegisterARM64::D0,
+            RegisterARM64::D1,
+            RegisterARM64::D2,
+            RegisterARM64::D3,
+            RegisterARM64::D4,
+            RegisterARM64::D5,
+            RegisterARM64::D6,
+            RegisterARM64::D7,
+        ];
 
-        uc.reg_write(RegisterARM64::SP, self.stack_top)?;
+        let mut sp = self.stack_top;
+        if !stack_args.is_empty() {
+            let bytes = ((stack_args.len() * 8) + 15) & !15;
+            sp = sp.saturating_sub(bytes as u64) & !0xF;
+            let mut raw = vec![0u8; bytes];
+            for (i, &val) in stack_args.iter().enumerate() {
+                raw[i * 8..(i + 1) * 8].copy_from_slice(&val.to_le_bytes());
+            }
+            uc.mem_write(sp, &raw)?;
+        }
+
+        uc.reg_write(RegisterARM64::SP, sp)?;
         uc.reg_write(RegisterARM64::LR, RET_MAGIC_ADDR)?;
 
-        for (reg, &val) in ARG_REGS.iter().zip(args.iter()) {
+        for (reg, &val) in INT_REGS.iter().zip(int_args.iter()) {
+            uc.reg_write(*reg, val)?;
+        }
+        for (reg, &val) in FP_REGS.iter().zip(fp_args.iter()) {
             uc.reg_write(*reg, val)?;
         }
 
