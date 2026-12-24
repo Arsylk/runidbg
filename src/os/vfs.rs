@@ -286,6 +286,32 @@ impl VirtualFs {
         self.auxv_overrides.insert(at_type, value);
     }
 
+    /// The auxiliary vector of the process, as `getauxval`, the initial stack and
+    /// `/proc/self/auxv` show it: `(type, value)` without the closing `AT_NULL`.
+    pub fn auxv(&self) -> Vec<(u64, u64)> {
+        let cpu = self.device.cpu_spec();
+        let id = u64::from(self.uid);
+        let mut out = vec![
+            (16, cpu.hwcap),
+            (6, crate::memory::PAGE_SIZE),
+            (17, 100),
+            (8, 0),
+            (11, id),
+            (12, id),
+            (13, id),
+            (14, id),
+            (23, 0),
+            (26, cpu.hwcap2),
+        ];
+        for (&kind, &value) in &self.auxv_overrides {
+            match out.iter_mut().find(|(k, _)| *k == kind) {
+                Some(entry) => entry.1 = value,
+                None => out.push((kind, value)),
+            }
+        }
+        out
+    }
+
     /// 查询用户覆写的 `getauxval(type)` 值
     pub fn get_auxv(&self, at_type: u64) -> Option<u64> {
         self.auxv_overrides.get(&at_type).copied()
