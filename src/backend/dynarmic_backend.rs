@@ -506,7 +506,14 @@ impl Callbacks for DynarmicCb {
         let arena = unsafe { &*st.arena_ptr };
         let mut raw = [0u8; 4];
         if arena.read_bytes(addr, &mut raw).is_ok() {
-            Some(u32::from_le_bytes(raw))
+            // The JIT compiles its own CNTFRQ_EL0 into the code. Shown another register, one it does
+            // not know, it stops here and `emulate_mrs` answers for the instruction in memory.
+            const MRS_CNTFRQ_EL0: u32 = 0xD53B_E000;
+            const MRS_MIDR_EL1: u32 = 0xD538_0000;
+            match u32::from_le_bytes(raw) {
+                insn if insn & !31 == MRS_CNTFRQ_EL0 => Some(MRS_MIDR_EL1 | insn & 31),
+                insn => Some(insn),
+            }
         } else {
             if st.pending_fault.is_none() {
                 st.pending_fault = Some(PendingFault {
@@ -743,11 +750,6 @@ pub struct DynarmicCpu {
 
 impl DynarmicCpu {
     pub fn new() -> EmuResult<Self> {
-        Self::with_counter_hz(19_200_000)
-    }
-
-    /// `counter_hz` is `CNTFRQ_EL0`. The JIT compiles it into the code: it stays as it is.
-    pub fn with_counter_hz(counter_hz: u32) -> EmuResult<Self> {
         let mut arena = Box::new(MemoryArena::new()?);
         let mut page_table = vec![ptr::null_mut::<c_void>(); ARENA_PAGES].into_boxed_slice();
         let mut exclusive_monitor = Box::new(ExclusiveMonitor::new(1));
@@ -773,8 +775,6 @@ impl DynarmicCpu {
 
         // 坑 3 修复：注入 ExclusiveMonitor
         inject_global_monitor(&mut cfg, exclusive_monitor.as_mut() as *mut ExclusiveMonitor)?;
-
-        cfg.cntfrq_el0(counter_hz);
 
         // 坑 4 修复：只设 tpidr_el0，绝不调用存在上游笔误的 tpidrro_el0
         unsafe {

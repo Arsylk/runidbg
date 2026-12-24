@@ -179,7 +179,7 @@ impl ThreadOutcome {
 /// Diagnostic record of one safe-point thread run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadReport {
-    /// `pthread_t` / `gettid()` value of the thread.
+    /// `gettid()` of the thread.
     pub tid: u64,
     pub start_routine: u64,
     pub arg: u64,

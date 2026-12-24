@@ -12,39 +12,25 @@
 use std::io::Write as _;
 use std::time::Instant;
 
-use unicorn_engine::unicorn_const::Prot;
 use unicorn_engine::RegisterARM64;
 
 use super::{AndroidEmulator, CallStep};
 use crate::backend::{BackendWithData, CpuBackend};
-use crate::cpu::{CpuContext, CpuSnapshot, RET_MAGIC_ADDR, TLS_SIZE, TLS_SLOT_SELF, TLS_SLOT_THREAD_ID};
+use crate::cpu::{CpuContext, CpuSnapshot, RET_MAGIC_ADDR};
 use crate::crash::CrashReport;
 use crate::error::{EmuError, EmuResult};
 use crate::loader::trampoline::{PTHREAD_CREATE_FRAME_SIZE, PTHREAD_CREATE_STUB_ADDR};
-use crate::memory::MemoryManager;
+use crate::loader::pthread;
+use crate::memory::{read_guest_u64, MemoryManager};
 use crate::os::threads::{
     ThreadBudget, ThreadMode, ThreadOutcome, ThreadReport, THREAD_TRACE_ENV,
 };
 
-/// Preferred address of the (reused) safe-point thread stack.
-const THREAD_STACK_BASE: u64 = 0x7100_0000;
-const THREAD_STACK_SIZE: u64 = 0x0010_0000;
-/// Preferred address of the safe-point thread TLS block.
-const THREAD_TLS_BASE: u64 = 0x6010_0000;
-/// Offset of the emulated `pthread_internal_t` inside a TLS block (see `CpuContext::init_tls`).
-const PTHREAD_INTERNAL_OFFSET: u64 = 0x1000;
-const PTHREAD_INTERNAL_TID_OFFSET: u64 = 0x10;
-
-#[derive(Debug, Clone, Copy)]
-struct ThreadArena {
-    stack_base: u64,
-    stack_top: u64,
-    tls_base: u64,
-}
-
 /// State saved while a thread runs, restored by `finish_thread_run`.
 pub(super) struct ActiveThreadRun {
-    tid: u64,
+    /// Its `pthread_t`.
+    handle: u64,
+    tid: u32,
     start_routine: u64,
     arg: u64,
     detached: bool,
@@ -66,8 +52,7 @@ pub(super) struct ThreadRunState {
     /// >0 while a nested host load/call runs inside a guest call (not a safe point).
     pub(super) host_call_nesting: u32,
     pub(super) active: Option<Box<ActiveThreadRun>>,
-    arena: Option<ThreadArena>,
-    arena_failed: bool,
+    /// Memory of the thread that runs.
     reports: Vec<ThreadReport>,
     total_runs: usize,
     safe_point_seq: u64,
@@ -82,8 +67,6 @@ impl ThreadRunState {
             budget,
             host_call_nesting: 0,
             active: None,
-            arena: None,
-            arena_failed: false,
             reports: Vec::new(),
             total_runs: 0,
             safe_point_seq: 0,
@@ -159,7 +142,6 @@ impl AndroidEmulator {
         if self.threads.mode != ThreadMode::SafePoint
             || self.threads.active.is_some()
             || self.threads.host_call_nesting > 0
-            || self.threads.arena_failed
             || self.tt_recorder.is_some()
             || self.pending_thread_count() == 0
         {
@@ -180,15 +162,7 @@ impl AndroidEmulator {
             }
             return Ok(None);
         }
-        let arena = match self.ensure_thread_arena() {
-            Ok(a) => a,
-            Err(e) => {
-                self.threads.arena_failed = true;
-                tracing::warn!(target: "runidbg::thread", "cannot map thread stack/TLS ({e}); safe-point thread runs disabled");
-                return Ok(None);
-            }
-        };
-        let Some((tid, start_routine, arg, detached)) = self
+        let Some((handle, thread, detached)) = self
             .engine
             .get_data_mut()
             .trampolines
@@ -196,6 +170,7 @@ impl AndroidEmulator {
         else {
             return Ok(None);
         };
+        let pthread::PendingThread { start: start_routine, arg, tid } = thread;
         self.threads.runs_this_safe_point += 1;
         self.threads.total_runs += 1;
 
@@ -213,32 +188,15 @@ impl AndroidEmulator {
         };
         let saved_tid = self.engine.get_data().vfs.tid;
 
-        // --- per-thread TLS: copy of the creator's block (keeps static TLS / stack guard),
-        //     with SELF / pthread_internal_t / tid patched ---
-        let mut tls = vec![0u8; TLS_SIZE as usize];
-        let _ = self.engine.mem_read(main_tls, &mut tls);
-        self.engine.mem_write(arena.tls_base, &tls)?;
-        let pthread_internal = arena.tls_base + PTHREAD_INTERNAL_OFFSET;
-        self.engine.mem_write(
-            arena.tls_base + TLS_SLOT_SELF * 8,
-            &arena.tls_base.to_le_bytes(),
-        )?;
-        self.engine.mem_write(
-            arena.tls_base + TLS_SLOT_THREAD_ID * 8,
-            &pthread_internal.to_le_bytes(),
-        )?;
-        self.engine.mem_write(
-            pthread_internal + PTHREAD_INTERNAL_TID_OFFSET,
-            &(tid as u32).to_le_bytes(),
-        )?;
-
-        let retval_slot = arena.stack_top + 0x10;
+        // --- the thread's own stack and TLS block, a copy of the creator's (static TLS, guard) ---
+        let stack_top = pthread::activate(&mut self.engine, handle, main_tls);
+        let retval_slot = stack_top + 0x10;
         self.engine.mem_write(retval_slot, &0u64.to_le_bytes())?;
-        let frame = (arena.stack_top - PTHREAD_CREATE_FRAME_SIZE, retval_slot);
+        let frame = (stack_top - PTHREAD_CREATE_FRAME_SIZE, retval_slot);
         let saved_exit_stack = {
             let st = self.engine.get_data_mut();
-            st.vfs.tid = tid as u32;
-            st.trampolines.threads.running = Some(tid);
+            st.vfs.tid = tid;
+            st.trampolines.threads.running = Some(handle);
             st.trampolines.threads.stop_request = None;
             st.manual_stop = false;
             st.tt_stopped_at_pc = false;
@@ -248,19 +206,19 @@ impl AndroidEmulator {
         };
 
         // Cooperative stub: X0 = arg, X1 = start_routine, X2 = retval slot, LR = RET_MAGIC.
-        self.engine.reg_write(RegisterARM64::SP, arena.stack_top)?;
+        self.engine.reg_write(RegisterARM64::SP, stack_top)?;
         self.engine.reg_write(RegisterARM64::X0, arg)?;
         self.engine.reg_write(RegisterARM64::X1, start_routine)?;
         self.engine.reg_write(RegisterARM64::X2, retval_slot)?;
         self.engine.reg_write(RegisterARM64::X29, 0)?;
         self.engine.reg_write(RegisterARM64::LR, RET_MAGIC_ADDR)?;
-        self.engine.reg_write(RegisterARM64::TPIDR_EL0, arena.tls_base)?;
+        self.engine.reg_write(RegisterARM64::TPIDR_EL0, pthread::tls_of(handle))?;
         self.engine.reg_write(RegisterARM64::PC, PTHREAD_CREATE_STUB_ADDR)?;
 
         let saved_cpu = self.cpu;
-        self.cpu.stack_base = arena.stack_base;
-        self.cpu.stack_top = arena.stack_top;
-        self.cpu.tls_base = arena.tls_base;
+        self.cpu.stack_base = read_guest_u64(&self.engine, handle + pthread::PTHREAD_ATTR + 8);
+        self.cpu.stack_top = stack_top;
+        self.cpu.tls_base = pthread::tls_of(handle);
         let saved_limits = (self.exec_timeout_us, self.max_instructions);
         self.exec_timeout_us = budget.timeout_us;
         self.max_instructions = budget.max_instructions;
@@ -268,10 +226,11 @@ impl AndroidEmulator {
 
         tracing::debug!(
             target: "runidbg::thread",
-            "safe point {}: running thread tid=0x{tid:x} start=0x{start_routine:x} arg=0x{arg:x}",
+            "safe point {}: running thread tid={tid} start=0x{start_routine:x} arg=0x{arg:x}",
             self.threads.safe_point_seq
         );
         self.threads.active = Some(Box::new(ActiveThreadRun {
+            handle,
             tid,
             start_routine,
             arg,
@@ -379,7 +338,11 @@ impl AndroidEmulator {
             let st = self.engine.get_data_mut();
             st.trampolines.swap_pthread_exit_stack(active.saved_exit_stack);
             st.trampolines.threads.running = None;
-            st.trampolines.record_thread_end(active.tid, outcome.retval());
+            st.trampolines.record_thread_end(active.handle, outcome.retval());
+            if outcome.is_finished() {
+                st.vfs.end_thread_state(active.tid);
+            }
+            st.vfs.process.joined_threads.clear();
             st.trampolines.pending_dlopen = None;
             st.vfs.tid = active.saved_tid;
             st.manual_stop = false;
@@ -391,11 +354,17 @@ impl AndroidEmulator {
         }
         active.snap.restore(&mut self.engine)?;
         self.cpu = active.saved_cpu;
+        if active.detached && outcome.is_finished() {
+            let mut mem =
+                std::mem::replace(&mut self.engine.get_data_mut().mem, MemoryManager::new(0, 0));
+            pthread::release(&mut self.engine, &mut mem, active.handle);
+            self.engine.get_data_mut().mem = mem;
+        }
         (self.exec_timeout_us, self.max_instructions) = active.saved_limits;
         self.last_crash = active.saved_last_crash;
 
         let report = ThreadReport {
-            tid: active.tid,
+            tid: active.tid.into(),
             start_routine: active.start_routine,
             arg: active.arg,
             detached: active.detached,
@@ -466,60 +435,5 @@ impl AndroidEmulator {
                 }
             }
         }
-    }
-
-    fn ensure_thread_arena(&mut self) -> EmuResult<ThreadArena> {
-        if let Some(a) = self.threads.arena {
-            // Still mapped (a snapshot/tape restore may have dropped it)?
-            let mem = &self.engine.get_data().mem;
-            if mem.is_page_mapped(a.stack_base) && mem.is_page_mapped(a.tls_base) {
-                return Ok(a);
-            }
-            self.threads.arena = None;
-        }
-        let mut mem = std::mem::replace(&mut self.engine.get_data_mut().mem, MemoryManager::new(0, 0));
-        let res = (|| -> EmuResult<ThreadArena> {
-            let rw = Prot::READ | Prot::WRITE;
-            let stack_label = "[anon:stack_and_tls:thread]";
-            let tls_label = "[anon:thread tls]";
-            // Reuse our own regions when they already exist (e.g. restored from a tape).
-            let own = |mem: &MemoryManager, base: u64, size: u64, label: &str| {
-                mem.regions()
-                    .any(|r| r.start == base && r.end == base + size && r.label == label)
-            };
-            if own(&mem, THREAD_STACK_BASE, THREAD_STACK_SIZE, stack_label)
-                && own(&mem, THREAD_TLS_BASE, TLS_SIZE, tls_label)
-            {
-                return Ok(ThreadArena {
-                    stack_base: THREAD_STACK_BASE,
-                    stack_top: (THREAD_STACK_BASE + THREAD_STACK_SIZE - 0x100) & !0xF,
-                    tls_base: THREAD_TLS_BASE,
-                });
-            }
-            let stack_base = if !mem.has_any_mapped_page_in(
-                THREAD_STACK_BASE,
-                THREAD_STACK_BASE + THREAD_STACK_SIZE - 1,
-            ) {
-                mem.map_labeled(&mut self.engine, THREAD_STACK_BASE, THREAD_STACK_SIZE, rw, stack_label, 0)?;
-                THREAD_STACK_BASE
-            } else {
-                mem.mmap(&mut self.engine, 0, THREAD_STACK_SIZE, rw, stack_label, 0)?
-            };
-            let tls_base = if !mem.has_any_mapped_page_in(THREAD_TLS_BASE, THREAD_TLS_BASE + TLS_SIZE - 1) {
-                mem.map_labeled(&mut self.engine, THREAD_TLS_BASE, TLS_SIZE, rw, tls_label, 0)?;
-                THREAD_TLS_BASE
-            } else {
-                mem.mmap(&mut self.engine, 0, TLS_SIZE, rw, tls_label, 0)?
-            };
-            Ok(ThreadArena {
-                stack_base,
-                stack_top: (stack_base + THREAD_STACK_SIZE - 0x100) & !0xF,
-                tls_base,
-            })
-        })();
-        self.engine.get_data_mut().mem = mem;
-        let arena = res?;
-        self.threads.arena = Some(arena);
-        Ok(arena)
     }
 }

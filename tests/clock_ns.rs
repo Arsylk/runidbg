@@ -77,7 +77,8 @@ fn test_syscall_nanosecond_clock_freeze_step_res_and_nanosleep() {
         .expect("call syscall test");
     assert_eq!(rc, 0);
 
-    assert_eq!(read_timespec(&emu, buf_addr), (1_735_000_000, 123_456_789));
+    // CLOCK_MONOTONIC counts from boot, an hour before.
+    assert_eq!(read_timespec(&emu, buf_addr), (3600, 0));
     assert_eq!(
         read_timespec(&emu, buf_addr + 16),
         (1_735_000_000, 123_456_789)
@@ -93,7 +94,7 @@ fn test_syscall_nanosecond_clock_freeze_step_res_and_nanosleep() {
     let req_abs = buf_addr + 0x120;
     write_timespec(&mut emu, req_rel, 0, 500);
     write_timespec(&mut emu, rem_out, 99, 99);
-    write_timespec(&mut emu, req_abs, 1_735_000_000, 123_460_000);
+    write_timespec(&mut emu, req_abs, 3600, 3211);
 
     let insns2: Vec<u32> = vec![
         0xAA00_03F3, // mov x19, x0 (req_rel)
@@ -105,7 +106,7 @@ fn test_syscall_nanosecond_clock_freeze_step_res_and_nanosleep() {
         0xAA14_03E1,
         mov_imm(8, SYS_NANOSLEEP as u16),
         svc0,
-        // clock_gettime(1, tp_out) -> 123_456_789 + 500 + 7 = 123_457_296
+        // clock_gettime(1, tp_out) -> 500 + 7
         mov_imm(0, 1),
         0xAA16_03E1,
         mov_imm(8, SYS_CLOCK_GETTIME as u16),
@@ -117,7 +118,7 @@ fn test_syscall_nanosecond_clock_freeze_step_res_and_nanosleep() {
         mov_imm(3, 0),
         mov_imm(8, SYS_CLOCK_NANOSLEEP as u16),
         svc0,
-        // clock_gettime(1, tp_out+16) -> 123_460_000 + 7 = 123_460_007
+        // clock_gettime(1, tp_out+16) -> 3211 + 7
         mov_imm(0, 1),
         0x9100_42C1, // add x1, x22, #16
         mov_imm(8, SYS_CLOCK_GETTIME as u16),
@@ -134,11 +135,11 @@ fn test_syscall_nanosecond_clock_freeze_step_res_and_nanosleep() {
     assert_eq!(read_timespec(&emu, rem_out), (0, 0));
     assert_eq!(
         read_timespec(&emu, buf_addr + 0x200),
-        (1_735_000_000, 123_457_296)
+        (3600, 507)
     );
     assert_eq!(
         read_timespec(&emu, buf_addr + 0x210),
-        (1_735_000_000, 123_460_007)
+        (3600, 3218)
     );
 }
 
@@ -237,7 +238,7 @@ fn test_js_lossless_nanosecond_time_and_jni_sync() {
         const nanoVal = emu.regs.getBigInt("x0");
         emu.call(fnCallStaticLong, envPtr, clsSys, midMs);
         const msVal = emu.regs.getBigInt("x0");
-        if (nanoVal !== 1735000000123457789n) {
+        if (nanoVal !== 123457789n) {
             throw new Error("System.nanoTime mismatch: " + nanoVal);
         }
         if (msVal !== 1735000000123n) {
@@ -264,7 +265,7 @@ fn test_js_lossless_nanosecond_time_and_jni_sync() {
         const nanoAfterOff = emu.regs.getBigInt("x0");
         emu.call(fnCallStaticLong, envPtr, clsSys, midMs);
         const msAfterOff = emu.regs.getBigInt("x0");
-        if (nanoAfterOff !== 1735000001123457789n || msAfterOff !== 1735000000123n) {
+        if (nanoAfterOff !== 1123457789n || msAfterOff !== 1735000000123n) {
             throw new Error("realtimeOffsetNs JNI mismatch: nano=" + nanoAfterOff + " ms=" + msAfterOff);
         }
 
@@ -486,7 +487,7 @@ fn test_hle_time_localtime_sleep_and_efault() {
     assert_eq!(emu.call_address(p_lt, &[0, buf + 0x40]).unwrap(), 0);
     assert_eq!(emu.call_address(p_lt, &[buf, 0]).unwrap(), 0);
 
-    // 1_700_000_000 -> 2023-11-14 22:13:20 UTC (Tuesday, yday=317)
+    // 1_700_000_000 -> 2023-11-14 14:13:20 PST on the default device (Tuesday, yday=317)
     emu.cpu_mut()
         .mem_write(buf + 0x10, &1_700_000_000i64.to_le_bytes())
         .unwrap();
@@ -496,10 +497,10 @@ fn test_hle_time_localtime_sleep_and_efault() {
     let rd_i32 = |off: usize| i32::from_le_bytes(tm[off..off + 4].try_into().unwrap());
     assert_eq!(
         (rd_i32(0), rd_i32(4), rd_i32(8), rd_i32(12), rd_i32(16), rd_i32(20), rd_i32(24), rd_i32(28)),
-        (20, 13, 22, 14, 10, 123, 2, 317)
+        (20, 13, 14, 14, 10, 123, 2, 317)
     );
 
-    // 闰日 2024-02-29 00:00:00 UTC (1_709_164_800, Thursday, yday=59)
+    // 闰日 2024-02-29 00:00:00 UTC = 02-28 16:00 PST (1_709_164_800, Wednesday, yday=58)
     emu.cpu_mut()
         .mem_write(buf + 0x10, &1_709_164_800i64.to_le_bytes())
         .unwrap();
@@ -508,7 +509,7 @@ fn test_hle_time_localtime_sleep_and_efault() {
     let rd_i32 = |off: usize| i32::from_le_bytes(tm[off..off + 4].try_into().unwrap());
     assert_eq!(
         (rd_i32(0), rd_i32(4), rd_i32(8), rd_i32(12), rd_i32(16), rd_i32(20), rd_i32(24), rd_i32(28)),
-        (0, 0, 0, 29, 1, 124, 4, 59)
+        (0, 0, 16, 28, 1, 124, 3, 58)
     );
 }
 
@@ -766,7 +767,7 @@ fn test_round2_audit_regressions_snapshot_localtime_zone_abstime_and_jni_date() 
     assert_eq!(emu.call_address(p_cns, &[0, 1, buf, 0]).unwrap(), 0);
     assert_eq!(emu.time_nanos(), 25_000_000_000);
 
-    // 6. LocaltimeR: tm_zone 指向有效 "UTC\0" 字符串 + 极端 time_t 返回 NULL(0) (EOVERFLOW)
+    // 6. LocaltimeR: tm_zone 指向设备时区名 "PST\0" + 极端 time_t 返回 NULL(0) (EOVERFLOW)
     emu.cpu_mut()
         .mem_write(buf + 0x20, &1_700_000_000i64.to_le_bytes())
         .unwrap();
@@ -777,7 +778,7 @@ fn test_round2_audit_regressions_snapshot_localtime_zone_abstime_and_jni_date() 
     assert_ne!(zone_ptr, 0, "tm_zone must not be NULL");
     let mut zone_str = [0u8; 4];
     emu.cpu().mem_read(zone_ptr, &mut zone_str).unwrap();
-    assert_eq!(&zone_str, b"UTC\0");
+    assert_eq!(&zone_str, b"PST\0");
 
     // i64::MAX -> EOVERFLOW, returns NULL
     emu.cpu_mut()

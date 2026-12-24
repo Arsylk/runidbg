@@ -1,7 +1,7 @@
 use unicorn_engine::unicorn_const::Prot;
 use unicorn_engine::{RegisterARM64, UcHookId, Unicorn};
 
-use crate::backend::{decode_arm64_svc_imm, BackendWithData, CpuBackend, SVC_IMM_HLE_BY_INDEX};
+use crate::backend::{decode_arm64_svc_imm, BackendWithData, CpuBackend, SVC_IMM_HLE_BY_INDEX, SVC_IMM_THREAD_END};
 use crate::loader::trampoline::TRAMPOLINE_BASE;
 
 use crate::error::EmuResult;
@@ -10,7 +10,12 @@ use crate::os::net::{
     parse_sockaddr, serialize_sockaddr, AF_INET, FIONBIO, O_NONBLOCK, SIOCGIFADDR, SIOCGIFCONF,
     SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCGIFNETMASK,
 };
+use crate::os::process::SignalCause;
+use crate::os::signal::{deliver_pending, SIGSYS};
+use crate::os::usermem::{accessible, read_prefix, read_user, write_user};
 use crate::os::vfs::{VirtualFs, EBADF, EINVAL, ENOMEM, ENOSYS};
+
+pub use super::process_calls::set_sigaction;
 
 /// ARM64 Unicorn SVC #0 中断号 (`EXCP_SWI`)
 pub const ARM64_EXCP_SWI: u32 = 2;
@@ -97,9 +102,67 @@ pub const SYS_FTRUNCATE: u64 = 46;
 pub const SYS_FACCESSAT: u64 = 48;
 pub const SYS_GETDENTS64: u64 = 61;
 pub const SYS_PREAD64: u64 = 67;
+pub const SYS_PREADV: u64 = 69;
+pub const SYS_PWRITEV: u64 = 70;
 pub const SYS_PWRITE64: u64 = 68;
 pub const SYS_SYSINFO: u64 = 179;
 pub const SYS_FACCESSAT2: u64 = 439;
+pub const SYS_FLOCK: u64 = 32;
+pub const SYS_FSYNC: u64 = 82;
+pub const SYS_FDATASYNC: u64 = 83;
+pub const SYS_CAPGET: u64 = 90;
+pub const SYS_PERSONALITY: u64 = 92;
+pub const SYS_SCHED_SETPARAM: u64 = 118;
+pub const SYS_SCHED_SETSCHEDULER: u64 = 119;
+pub const SYS_SCHED_GETSCHEDULER: u64 = 120;
+pub const SYS_SCHED_GETPARAM: u64 = 121;
+pub const SYS_SCHED_SETAFFINITY: u64 = 122;
+pub const SYS_SCHED_GETAFFINITY: u64 = 123;
+pub const SYS_SCHED_GET_PRIORITY_MAX: u64 = 125;
+pub const SYS_SCHED_GET_PRIORITY_MIN: u64 = 126;
+pub const SYS_KILL: u64 = 129;
+pub const SYS_SIGALTSTACK: u64 = 132;
+pub const SYS_RT_SIGPENDING: u64 = 136;
+pub const SYS_RT_SIGRETURN: u64 = 139;
+pub const SYS_SETPRIORITY: u64 = 140;
+pub const SYS_GETPRIORITY: u64 = 141;
+pub const SYS_SETUID: u64 = 146;
+pub const SYS_SETGID: u64 = 144;
+pub const SYS_SETRESUID: u64 = 147;
+pub const SYS_GETRESUID: u64 = 148;
+pub const SYS_GETRESGID: u64 = 150;
+pub const SYS_TIMES: u64 = 153;
+pub const SYS_SETPGID: u64 = 154;
+pub const SYS_GETPGID: u64 = 155;
+pub const SYS_GETSID: u64 = 156;
+pub const SYS_SETSID: u64 = 157;
+pub const SYS_GETGROUPS: u64 = 158;
+pub const SYS_GETRLIMIT: u64 = 163;
+pub const SYS_SETRLIMIT: u64 = 164;
+pub const SYS_GETRUSAGE: u64 = 165;
+pub const SYS_UMASK: u64 = 166;
+pub const SYS_GETCPU: u64 = 168;
+pub const SYS_MREMAP: u64 = 216;
+pub const SYS_CLONE: u64 = 220;
+pub const SYS_MLOCK: u64 = 228;
+pub const SYS_MUNLOCK: u64 = 229;
+pub const SYS_PERF_EVENT_OPEN: u64 = 241;
+pub const SYS_WAIT4: u64 = 260;
+pub const SYS_PROCESS_VM_READV: u64 = 270;
+pub const SYS_PROCESS_VM_WRITEV: u64 = 271;
+pub const SYS_BPF: u64 = 280;
+pub const SYS_USERFAULTFD: u64 = 282;
+pub const SYS_MLOCK2: u64 = 284;
+
+pub const EPERM: i64 = -1;
+pub const ESRCH: i64 = -3;
+pub const EACCES: i64 = -13;
+pub const EFAULT: i64 = -14;
+pub const ENODEV: i64 = -19;
+
+/// Longest path the kernel takes, with its NUL (`PATH_MAX`).
+pub const PATH_MAX: usize = 4096;
+pub const ENAMETOOLONG: i64 = -36;
 
 /// glibc `gnu_dev_makedev` 编码：将 `(major, minor)` 编码为 64 位 `st_dev`，使访客 `major()`/`minor()` 宏可还原。
 #[inline]
@@ -111,97 +174,14 @@ pub fn makedev(major: u32, minor: u32) -> u64 {
         | (minor & 0xff)
 }
 
-/// 由访客文件路径推导 `(st_dev, st_ino)`，与 `/proc/<pid>/maps` 的 `guest_file_identity` 共用同一映射，
-/// 使 `stat()` 与 `maps` 对同一文件给出一致的设备号/inode。伪文件系统路径（`/proc`、`/sys`、`/dev`）
-/// 与套接字等无磁盘 inode 概念的对象沿用历史伪值 `(1, 1)`。
-#[inline]
-pub fn stat_dev_ino(path: Option<&str>) -> (u64, u64) {
-    // 伪文件系统前缀按路径分量匹配（`/sys` 不得误伤 `/system`，`/dev` 不得误伤 `/developer` 等）。
-    let is_pseudo = |p: &str| {
-        ["/proc", "/sys", "/dev"]
-            .iter()
-            .any(|base| p == *base || p.starts_with(&format!("{base}/")))
-    };
-    match path {
-        Some(p) if p.starts_with('/') && !is_pseudo(p) => {
-            let (maj, min, ino) = crate::memory::guest_file_identity(p);
-            (makedev(maj, min), ino)
-        }
-        _ => (1, 1),
-    }
-}
-
-/// 按 Linux AArch64 ABI 填充 128 字节 `struct stat`（供 `SYS_fstat`/`SYS_newfstatat` 与 libc `stat`/`fstat`/`lstat` 共用）。
-/// `path` 为访客解析后的路径（若可得），用于与 `maps` 一致的 `st_dev`/`st_ino`；`None` 时沿用伪值。
-#[inline]
-pub fn write_aarch64_stat<B: CpuBackend + ?Sized>(
-    uc: &mut B,
-    stat_buf: u64,
-    mode: u32,
-    size: u64,
-    path: Option<&str>,
-) -> bool {
-    if stat_buf == 0 {
-        return false;
-    }
-    let (dev, ino) = stat_dev_ino(path);
-    let mut st = [0u8; 128];
-    st[0..8].copy_from_slice(&dev.to_le_bytes()); // st_dev
-    st[8..16].copy_from_slice(&ino.to_le_bytes()); // st_ino
-    st[16..20].copy_from_slice(&mode.to_le_bytes()); // st_mode
-    st[20..24].copy_from_slice(&1u32.to_le_bytes()); // st_nlink
-    st[48..56].copy_from_slice(&size.to_le_bytes()); // st_size
-    st[56..60].copy_from_slice(&4096i32.to_le_bytes()); // st_blksize
-    st[64..72].copy_from_slice(&(size.div_ceil(512) as i64).to_le_bytes()); // st_blocks
-    uc.mem_write(stat_buf, &st).is_ok()
-}
-
-/// 按 Linux AArch64 ABI 填充 256 字节 `struct statx`（供 `SYS_statx` 使用）。`path` 语义同 `write_aarch64_stat`。
-#[inline]
-pub fn write_aarch64_statx<B: CpuBackend + ?Sized>(
-    uc: &mut B,
-    statx_buf: u64,
-    mode: u32,
-    size: u64,
-    path: Option<&str>,
-) -> bool {
-    if statx_buf == 0 {
-        return false;
-    }
-    let (dev, ino) = stat_dev_ino(path);
-    let mut stx = [0u8; 256];
-    // STATX_BASIC_STATS = 0x07ff
-    stx[0x00..0x04].copy_from_slice(&0x07ffu32.to_le_bytes()); // stx_mask
-    stx[0x04..0x08].copy_from_slice(&4096u32.to_le_bytes()); // stx_blksize
-    stx[0x10..0x14].copy_from_slice(&1u32.to_le_bytes()); // stx_nlink
-    stx[0x1c..0x1e].copy_from_slice(&(mode as u16).to_le_bytes()); // stx_mode
-    stx[0x20..0x28].copy_from_slice(&ino.to_le_bytes()); // stx_ino
-    stx[0x28..0x30].copy_from_slice(&size.to_le_bytes()); // stx_size
-    stx[0x30..0x38].copy_from_slice(&size.div_ceil(512).to_le_bytes()); // stx_blocks
-    // stx_dev_major / stx_dev_minor (offsets 0x80 / 0x84)
-    let (dev_major, dev_minor) = match path {
-        Some(p) if dev != 1 => {
-            let (maj, min, _) = crate::memory::guest_file_identity(p);
-            (maj, min)
-        }
-        _ => (0, 0),
-    };
-    stx[0x88..0x8c].copy_from_slice(&dev_major.to_le_bytes()); // stx_dev_major
-    stx[0x8c..0x90].copy_from_slice(&dev_minor.to_le_bytes()); // stx_dev_minor
-    uc.mem_write(statx_buf, &stx).is_ok()
-}
-
 /// 构造 Linux AArch64 64-bit `struct sysinfo`（112 字节，`mem_unit = 1`），供 `SYS_sysinfo` 与 libc `sysinfo()` 共用
 pub fn build_linux_sysinfo(vfs: &mut VirtualFs) -> [u8; 112] {
     let mut buf = [0u8; 112];
     let uptime_sec: i64 = vfs.uptime_secs_recorded();
     let loads: [u64; 3] = [98_304, 81_920, 65_536]; // ~1.50, 1.25, 1.00 (SI_LOAD_SHIFT = 16)
-    let totalram: u64 = vfs.device_profile().ram_total_kb.saturating_mul(1024).max(4 * 1024 * 1024 * 1024);
-    let freeram: u64 = totalram / 3;
-    let sharedram: u64 = 64 * 1024 * 1024;
-    let bufferram: u64 = 128 * 1024 * 1024;
-    let totalswap: u64 = 4 * 1024 * 1024 * 1024;
-    let freeswap: u64 = 3 * 1024 * 1024 * 1024;
+    let mem = vfs.device_profile().mem_info();
+    let [totalram, freeram, sharedram, bufferram, totalswap, freeswap] =
+        [mem.total, mem.free, mem.shmem, mem.buffers, mem.swap_total, mem.swap_free].map(|kb| kb * 1024);
     let procs: u16 = 342;
     let mem_unit: u32 = 1;
 
@@ -335,6 +315,10 @@ where
         let pc = uc.reg_read(RegisterARM64::PC).unwrap_or(0);
         let mut word = [0u8; 4];
         if pc >= 4 && uc.mem_read(pc - 4, &mut word).is_ok() {
+            if decode_arm64_svc_imm(u32::from_le_bytes(word)) == Some(SVC_IMM_THREAD_END) {
+                end_joined_thread(uc, &mut get_state);
+                return;
+            }
             if decode_arm64_svc_imm(u32::from_le_bytes(word)) == Some(SVC_IMM_HLE_BY_INDEX) {
                 let idx = uc.reg_read(RegisterARM64::X16).unwrap_or(0);
                 let _ = uc.reg_write(
@@ -377,11 +361,318 @@ where
             return;
         }
 
-        let ret = dispatch_syscall(uc, nr, args, &mut get_state);
+        let ret = handle_svc(uc, nr, args, &mut get_state);
         let _ = uc.reg_write(RegisterARM64::X0, ret as u64);
     })?;
 
     Ok(hook_id)
+}
+
+/// Most bytes one read or write call moves here.
+const MAX_IO: usize = 16 * 1024 * 1024;
+
+/// A file mapped with `MAP_SHARED`: written back by `msync`, `munmap` and before the next `mmap`.
+#[derive(Debug, Clone)]
+pub(crate) struct MmapFileBacking {
+    pub path: String,
+    pub offset: usize,
+    pub len: usize,
+}
+
+/// A system call as the app makes it with `svc #0`: past its seccomp filter, and with the signals
+/// it caused delivered. Returns `x0`; `PC` is where the app goes on.
+pub fn handle_svc<B, D, F>(uc: &mut B, nr: u64, args: [u64; 6], get_state: &mut F) -> i64
+where
+    B: BackendWithData<D> + ?Sized,
+    F: FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs),
+{
+    let ret = if refused_by_seccomp(get_state(uc.get_data_mut()).1, nr, args) {
+        args[0] as i64
+    } else {
+        dispatch_syscall(uc, nr, args, get_state)
+    };
+    if get_state(uc.get_data_mut()).1.process.pending_signals.is_empty() {
+        return ret;
+    }
+    let pc = uc.reg_read(RegisterARM64::PC).unwrap_or(0);
+    let mut process = std::mem::take(&mut get_state(uc.get_data_mut()).1.process);
+    let delivered = deliver_pending(uc, &mut process, (pc, ret as u64));
+    get_state(uc.get_data_mut()).1.process = process;
+    if delivered {
+        uc.reg_read(RegisterARM64::X0).unwrap_or(0) as i64
+    } else {
+        ret
+    }
+}
+
+/// Raises `SIGSYS` for a system call the filter of an app does not let through.
+pub(crate) fn refused_by_seccomp(vfs: &mut VirtualFs, nr: u64, args: [u64; 6]) -> bool {
+    if super::seccomp::app_may_call(nr, vfs.device_profile().sdk_int) {
+        return false;
+    }
+    vfs.breadcrumbs().push(format!("[seccomp] system call {nr} refused: SIGSYS"));
+    vfs.process.send(SIGSYS, 1, SignalCause::Seccomp { nr, args }); // SYS_SECCOMP
+    true
+}
+
+/// The start stub of a thread has ended: its frame goes, and when `pthread_join` ran it, the caller
+/// goes on with its own stack, TLS and thread id.
+pub fn end_joined_thread<B, D, F>(uc: &mut B, get_state: &mut F)
+where
+    B: BackendWithData<D> + ?Sized,
+    F: FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs),
+{
+    let sp = uc.reg_read(RegisterARM64::SP).unwrap_or(0);
+    let (_, vfs) = get_state(uc.get_data_mut());
+    let Some(at) = vfs.process.joined_threads.iter().rposition(|t| t.frame == sp) else {
+        // Run at a safe point: the emulator cleans up after it.
+        let _ = uc.reg_write(
+            RegisterARM64::SP,
+            sp + crate::loader::trampoline::PTHREAD_CREATE_FRAME_SIZE,
+        );
+        return;
+    };
+    let thread = vfs.process.joined_threads[at];
+    vfs.process.joined_threads.truncate(at);
+    vfs.tid = thread.caller_tid;
+    vfs.end_thread_state(thread.tid);
+    let _ = uc.reg_write(RegisterARM64::SP, thread.caller_sp);
+    let _ = uc.reg_write(RegisterARM64::TPIDR_EL0, thread.caller_tls);
+    with_mem(uc, get_state, |uc, mem| {
+        crate::loader::pthread::release(uc, mem, thread.handle);
+    });
+}
+
+/// `read`, or `pread` when `at` is given.
+fn read_file<B, D, F>(
+    uc: &mut B,
+    get_state: &mut F,
+    fd: i32,
+    buf: u64,
+    len: usize,
+    at: Option<u64>,
+) -> Result<i64, i64>
+where
+    B: BackendWithData<D> + ?Sized,
+    F: FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs),
+{
+    let room = accessible(uc, &mut |d| get_state(d).0, buf, len, Prot::WRITE);
+    let vfs = get_state(uc.get_data_mut()).1;
+    let get = |vfs: &mut VirtualFs, n: usize| match at {
+        Some(off) => vfs.pread(fd, off as usize, n),
+        None => vfs.read(fd, n),
+    };
+    if room == 0 && len > 0 {
+        get(vfs, 0)?;
+        return Err(EFAULT);
+    }
+    let data = get(vfs, room)?;
+    write_user(uc, |d| get_state(d).0, buf, &data)?;
+    Ok(data.len() as i64)
+}
+
+/// `write`, or `pwrite` when `at` is given.
+fn write_file<B, D, F>(
+    uc: &mut B,
+    get_state: &mut F,
+    fd: i32,
+    buf: u64,
+    len: usize,
+    at: Option<u64>,
+) -> Result<i64, i64>
+where
+    B: BackendWithData<D> + ?Sized,
+    F: FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs),
+{
+    let known = |vfs: &VirtualFs| vfs.fd_path(fd).is_some() || vfs.net.contains_fd(fd);
+    if !known(get_state(uc.get_data_mut()).1) {
+        return Err(EBADF);
+    }
+    let data = read_prefix(uc, |d| get_state(d).0, buf, len)?;
+    let (_, vfs) = get_state(uc.get_data_mut());
+    match at {
+        Some(off) => Ok(vfs.write_at(fd, off as usize, &data)),
+        None => Ok(vfs.write(fd, &data)),
+    }
+}
+
+/// Runs `f` with the memory manager taken out of the state, so that it can work on the CPU too.
+fn with_mem<B, D, F, R>(
+    uc: &mut B,
+    get_state: &mut F,
+    f: impl FnOnce(&mut B, &mut MemoryManager) -> R,
+) -> R
+where
+    B: BackendWithData<D> + ?Sized,
+    F: FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs),
+{
+    let mut mem = std::mem::replace(get_state(uc.get_data_mut()).0, MemoryManager::new(0, 0));
+    let res = f(uc, &mut mem);
+    *get_state(uc.get_data_mut()).0 = mem;
+    res
+}
+
+/// Writes the pages of a shared file mapping back to the file.
+fn write_back<B, D, F>(uc: &mut B, get_state: &mut F, addr: u64, b: &MmapFileBacking, len: usize)
+where
+    B: BackendWithData<D> + ?Sized,
+    F: FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs),
+{
+    let mut buf = vec![0u8; len.min(b.len)];
+    if !buf.is_empty() && uc.mem_read(addr, &mut buf).is_ok() {
+        get_state(uc.get_data_mut()).1.write_at_path(&b.path, b.offset, &buf);
+    }
+}
+
+/// `mmap(addr, length, prot, flags, fd, offset)`.
+fn map_memory<B, D, F>(uc: &mut B, get_state: &mut F, args: [u64; 6]) -> Result<i64, i64>
+where
+    B: BackendWithData<D> + ?Sized,
+    F: FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs),
+{
+    use crate::memory::{align_up_checked, PAGE_SIZE};
+    const MAP_SHARED: u64 = 1;
+    const MAP_PRIVATE: u64 = 2;
+    const MAP_FIXED: u64 = 0x10;
+    const MAP_ANONYMOUS: u64 = 0x20;
+    const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
+    let [hint, len, prot, flags, fd, offset] = args;
+    let fd = fd as i32;
+    let perms = crate::memory::parse_linux_prot(prot)?;
+    let anon = flags & MAP_ANONYMOUS != 0;
+    let noreplace = flags & MAP_FIXED_NOREPLACE != 0;
+    let fixed = flags & MAP_FIXED != 0 || noreplace;
+    // MAP_SHARED_VALIDATE is both bits.
+    if len == 0 || flags & 3 == 0 || offset % PAGE_SIZE != 0 || (fixed && hint % PAGE_SIZE != 0) {
+        return Err(EINVAL);
+    }
+    let size = align_up_checked(len, PAGE_SIZE).ok_or(ENOMEM)?;
+    let end = hint.checked_add(size).ok_or(ENOMEM)?;
+
+    let path = if anon {
+        None
+    } else {
+        let (_, vfs) = get_state(uc.get_data_mut());
+        Some(vfs.fd_path(fd).ok_or(EBADF)?.to_string())
+    };
+    let mut bytes = Vec::new();
+    if let Some(path) = &path {
+        // What another shared mapping of the file holds is part of the file.
+        let shared: Vec<(u64, MmapFileBacking)> = get_state(uc.get_data_mut())
+            .1
+            .process
+            .mmap_backings
+            .iter()
+            .filter(|(_, b)| b.path == *path)
+            .map(|(&a, b)| (a, b.clone()))
+            .collect();
+        for (addr, b) in shared {
+            write_back(uc, get_state, addr, &b, b.len);
+        }
+        let (_, vfs) = get_state(uc.get_data_mut());
+        // Directories and the like cannot be mapped.
+        bytes = vfs.read_at(fd, offset as usize, len as usize).ok_or(ENODEV)?;
+    }
+
+    let label = match &path {
+        Some(path) => get_state(uc.get_data_mut()).1.display_path(path),
+        None => "[anon]".to_string(),
+    };
+    let addr = with_mem(uc, get_state, |uc, mem| {
+        let free = hint != 0 && hint % PAGE_SIZE == 0 && !mem.has_any_mapped_page_in(hint, end - 1);
+        if fixed {
+            if noreplace && !free {
+                return Err(-17); // EEXIST
+            }
+            let _ = mem.munmap(uc, hint, size);
+            return mem.map_labeled(uc, hint, size, perms, label, offset).map(|(a, _)| a).map_err(|_| ENOMEM);
+        }
+        let at = if free { hint } else { 0 };
+        mem.mmap(uc, at, size, perms, label, offset).map_err(|e| match e {
+            crate::error::EmuError::OutOfMemory { .. } => ENOMEM,
+            _ => EINVAL,
+        })
+    })?;
+    if !bytes.is_empty() && uc.mem_write(addr, &bytes).is_ok() && perms.0 & Prot::EXEC.0 != 0 {
+        let _ = uc.flush_cache(addr, addr + size);
+    }
+    if flags & MAP_SHARED != 0 {
+        get_state(uc.get_data_mut()).0.set_shared(addr, addr + size);
+    }
+    if let Some(path) = path.filter(|_| flags & (MAP_SHARED | MAP_PRIVATE) != MAP_PRIVATE) {
+        let backing = MmapFileBacking { path, offset: offset as usize, len: len as usize };
+        get_state(uc.get_data_mut()).1.process.mmap_backings.insert(addr, backing);
+    }
+    Ok(addr as i64)
+}
+
+/// `munmap`. A range without mappings is no error.
+fn unmap_memory<B, D, F>(uc: &mut B, get_state: &mut F, addr: u64, len: u64) -> Result<i64, i64>
+where
+    B: BackendWithData<D> + ?Sized,
+    F: FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs),
+{
+    if addr % crate::memory::PAGE_SIZE != 0 || len == 0 {
+        return Err(EINVAL);
+    }
+    if let Some(b) = get_state(uc.get_data_mut()).1.process.mmap_backings.remove(&addr) {
+        write_back(uc, get_state, addr, &b, b.len);
+    }
+    with_mem(uc, get_state, |uc, mem| mem.munmap(uc, addr, len)).map_err(|_| EINVAL)?;
+    Ok(0)
+}
+
+/// `mremap(old, old_size, new_size, flags, new)`.
+fn remap_memory<B, D, F>(uc: &mut B, get_state: &mut F, args: [u64; 6]) -> Result<i64, i64>
+where
+    B: BackendWithData<D> + ?Sized,
+    F: FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs),
+{
+    use crate::memory::{align_up_checked, PAGE_SIZE};
+    const MAYMOVE: u64 = 1;
+    const FIXED: u64 = 2;
+    let [old, old_size, new_size, flags, target, _] = args;
+    if old % PAGE_SIZE != 0 || new_size == 0 || flags & !3 != 0 || flags & 3 == FIXED {
+        return Err(EINVAL);
+    }
+    let old_size = align_up_checked(old_size, PAGE_SIZE).ok_or(EINVAL)?;
+    let new_size = align_up_checked(new_size, PAGE_SIZE).ok_or(EINVAL)?;
+    let fixed = flags & FIXED != 0;
+    if fixed && (target % PAGE_SIZE != 0 || (target < old + old_size && old < target + new_size)) {
+        return Err(EINVAL);
+    }
+    with_mem(uc, get_state, |uc, mem| {
+        let region = mem.region_at(old).filter(|r| r.end >= old + old_size).cloned().ok_or(EFAULT)?;
+        if !fixed && new_size <= old_size {
+            mem.munmap(uc, old + new_size, old_size - new_size).map_err(|_| EINVAL)?;
+            return Ok(old as i64);
+        }
+        let offset = region.file_offset + if region.is_file_backed() { old - region.start } else { 0 };
+        let tail_free = old
+            .checked_add(new_size)
+            .is_some_and(|end| !mem.has_any_mapped_page_in(old + old_size, end - 1));
+        if !fixed && tail_free && !region.is_file_backed() {
+            let extra = new_size - old_size;
+            mem.map_labeled(uc, old + old_size, extra, region.perms, region.label, 0)
+                .map_err(|_| ENOMEM)?;
+            return Ok(old as i64);
+        }
+        if flags & MAYMOVE == 0 {
+            return Err(ENOMEM);
+        }
+        let mut data = vec![0u8; old_size.min(new_size) as usize];
+        uc.mem_read(old, &mut data).map_err(|_| EFAULT)?;
+        let new = if fixed {
+            let _ = mem.munmap(uc, target, new_size);
+            mem.map_labeled(uc, target, new_size, region.perms, region.label, offset).map(|(a, _)| a)
+        } else {
+            mem.mmap(uc, 0, new_size, region.perms, region.label, offset)
+        }
+        .map_err(|_| ENOMEM)?;
+        uc.mem_write(new, &data).map_err(|_| EFAULT)?;
+        mem.munmap(uc, old, old_size).map_err(|_| EINVAL)?;
+        Ok(new as i64)
+    })
 }
 
 /// 核心 Syscall 分发逻辑（供 Unicorn `SVC #0` Hook 与非 Unicorn 外部陷阱循环共用）
@@ -395,6 +686,12 @@ where
     B: BackendWithData<D> + ?Sized,
     F: FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs),
 {
+    if !matches!(nr, SYS_MMAP | SYS_MUNMAP | SYS_MADVISE | SYS_MINCORE) {
+        crate::loader::trampoline::commit_arguments(uc, get_state, &args);
+    }
+    if let Some(result) = super::file_calls::file_call(uc, nr, args, get_state) {
+        return result;
+    }
     match nr {
         SYS_GETCWD => {
             let buf_addr = args[0];
@@ -421,37 +718,10 @@ where
             let (_, vfs) = get_state(uc.get_data_mut());
             vfs.dup_fd(oldfd, Some(newfd))
         }
-        SYS_RENAMEAT | SYS_RENAMEAT2 => {
-            let old_dirfd = args[0] as i32;
-            let old_raw = read_guest_c_string(uc, args[1], 512);
-            let new_dirfd = args[2] as i32;
-            let new_raw = read_guest_c_string(uc, args[3], 512);
-            let (_, vfs) = get_state(uc.get_data_mut());
-            let old_path = match vfs.resolve_at_path(old_dirfd, &old_raw) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            let new_path = match vfs.resolve_at_path(new_dirfd, &new_raw) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            vfs.rename(&old_path, &new_path)
-        }
         SYS_MEMFD_CREATE => {
             let name = read_guest_c_string(uc, args[0], 256);
             let (_, vfs) = get_state(uc.get_data_mut());
             vfs.create_memfd(&name)
-        }
-        SYS_OPENAT => {
-            // openat(dirfd, pathname, flags, mode)
-            let dirfd = args[0] as i32;
-            let raw_path = read_guest_c_string(uc, args[1], 512);
-            let (mem, vfs) = get_state(uc.get_data_mut());
-            let path = match vfs.resolve_at_path(dirfd, &raw_path) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            vfs.open_with_flags(&path, args[2] as u32, mem)
         }
         SYS_CLOSE => {
             let (_, vfs) = get_state(uc.get_data_mut());
@@ -461,193 +731,53 @@ where
             let (_, vfs) = get_state(uc.get_data_mut());
             vfs.lseek(args[0] as i32, args[1] as i64, args[2] as i32)
         }
-        SYS_READ => {
-            let fd = args[0] as i32;
-            let buf_addr = args[1];
-            let count = (args[2] as usize).min(16 * 1024 * 1024);
-            let data = {
-                let (_, vfs) = get_state(uc.get_data_mut());
-                match vfs.read(fd, count) {
-                    Ok(d) => d,
-                    Err(errno) => return errno,
-                }
+        SYS_READ | SYS_PREAD64 => {
+            let at = (nr == SYS_PREAD64).then_some(args[3]);
+            let len = (args[2] as usize).min(MAX_IO);
+            read_file(uc, get_state, args[0] as i32, args[1], len, at).unwrap_or_else(|e| e)
+        }
+        SYS_WRITE | SYS_PWRITE64 => {
+            let at = (nr == SYS_PWRITE64).then_some(args[3]);
+            let len = (args[2] as usize).min(MAX_IO);
+            write_file(uc, get_state, args[0] as i32, args[1], len, at).unwrap_or_else(|e| e)
+        }
+        SYS_READV | SYS_WRITEV | SYS_PREADV | SYS_PWRITEV => {
+            let (fd, count) = (args[0] as i32, args[2]);
+            if count > 1024 {
+                return EINVAL;
+            }
+            let iov = match read_user(uc, |d| get_state(d).0, args[1], count as usize * 16) {
+                Ok(v) => v,
+                Err(e) => return e,
             };
-            if !data.is_empty() {
-                if uc.mem_write(buf_addr, &data).is_err() {
+            let mut at = matches!(nr, SYS_PREADV | SYS_PWRITEV).then_some(args[3]);
+            let mut total = 0i64;
+            for v in iov.chunks_exact(16) {
+                let base = u64::from_le_bytes(v[..8].try_into().unwrap());
+                let len = u64::from_le_bytes(v[8..].try_into().unwrap());
+                if len > i64::MAX as u64 {
                     return EINVAL;
                 }
-                let dlen = data.len() as u64;
-                if get_state(uc.get_data_mut()).0.has_exec_overlap(buf_addr, dlen) {
-                    let _ = uc.flush_cache(buf_addr, buf_addr.saturating_add(dlen));
-                }
-            }
-            data.len() as i64
-        }
-        SYS_WRITE => {
-            let fd = args[0] as i32;
-            let buf_addr = args[1];
-            let count = (args[2] as usize).min(16 * 1024 * 1024);
-            let mut buf = vec![0u8; count];
-            if count > 0 && uc.mem_read(buf_addr, &mut buf).is_err() {
-                return EINVAL;
-            }
-            let (_, vfs) = get_state(uc.get_data_mut());
-            vfs.write(fd, &buf)
-        }
-        SYS_READV => {
-            let fd = args[0] as i32;
-            let iov_ptr = args[1];
-            let iovcnt = (args[2] as i32).clamp(0, 1024) as usize;
-            let mut total = 0i64;
-            for i in 0..iovcnt {
-                let mut iov = [0u8; 16];
-                if uc.mem_read(iov_ptr + (i as u64) * 16, &mut iov).is_err() {
-                    return if total > 0 { total } else { -14 };
-                }
-                let base = u64::from_le_bytes(iov[0..8].try_into().unwrap());
-                let len = (u64::from_le_bytes(iov[8..16].try_into().unwrap()) as usize)
-                    .min(16 * 1024 * 1024);
+                let len = (len as usize).min(MAX_IO);
                 if len == 0 {
                     continue;
                 }
-                let data = match get_state(uc.get_data_mut()).1.read(fd, len) {
-                    Ok(d) => d,
+                let done = match nr {
+                    SYS_READV | SYS_PREADV => read_file(uc, get_state, fd, base, len, at),
+                    _ => write_file(uc, get_state, fd, base, len, at),
+                };
+                match done {
+                    Ok(n) => {
+                        total += n;
+                        at = at.map(|o| o + n as u64);
+                        if n < len as i64 {
+                            break;
+                        }
+                    }
                     Err(e) => return if total > 0 { total } else { e },
-                };
-                if data.is_empty() {
-                    break;
-                }
-                if uc.mem_write(base, &data).is_err() {
-                    return if total > 0 { total } else { -14 };
-                }
-                let dlen = data.len() as u64;
-                if get_state(uc.get_data_mut()).0.has_exec_overlap(base, dlen) {
-                    let _ = uc.flush_cache(base, base.saturating_add(dlen));
-                }
-                total += data.len() as i64;
-                if data.len() < len {
-                    break;
                 }
             }
             total
-        }
-        SYS_WRITEV => {
-            let fd = args[0] as i32;
-            let iov_ptr = args[1];
-            let iovcnt = (args[2] as i32).clamp(0, 1024) as usize;
-            let mut total = 0i64;
-            for i in 0..iovcnt {
-                let mut iov = [0u8; 16];
-                if uc.mem_read(iov_ptr + (i as u64) * 16, &mut iov).is_err() {
-                    return if total > 0 { total } else { -14 };
-                }
-                let base = u64::from_le_bytes(iov[0..8].try_into().unwrap());
-                let len = (u64::from_le_bytes(iov[8..16].try_into().unwrap()) as usize)
-                    .min(16 * 1024 * 1024);
-                if len == 0 {
-                    continue;
-                }
-                let mut buf = vec![0u8; len];
-                if uc.mem_read(base, &mut buf).is_err() {
-                    return if total > 0 { total } else { -14 };
-                }
-                let w = get_state(uc.get_data_mut()).1.write(fd, &buf);
-                if w < 0 {
-                    return if total > 0 { total } else { w };
-                }
-                total += w;
-            }
-            total
-        }
-        SYS_READLINKAT => {
-            let dirfd = args[0] as i32;
-            let raw_path = read_guest_c_string(uc, args[1], 512);
-            let target = {
-                let (_, vfs) = get_state(uc.get_data_mut());
-                let path = match vfs.resolve_at_path(dirfd, &raw_path) {
-                    Ok(p) => p,
-                    Err(e) => return e,
-                };
-                match vfs.readlink(&path) {
-                    Ok(t) => t,
-                    Err(e) => return e,
-                }
-            };
-            let max_len = args[3] as usize;
-            let copy_len = target.len().min(max_len);
-            if uc
-                .mem_write(args[2], &target.as_bytes()[..copy_len])
-                .is_err()
-            {
-                return EINVAL;
-            }
-            copy_len as i64
-        }
-        SYS_FSTAT => {
-            let fd = args[0] as i32;
-            let stat_buf = args[1];
-            let (mode, size, fd_path) = {
-                let (_, vfs) = get_state(uc.get_data_mut());
-                match vfs.fstat_fd(fd) {
-                    Ok((mode, size)) => (mode, size, vfs.fd_path(fd).map(str::to_string)),
-                    Err(e) => return e,
-                }
-            };
-            if !write_aarch64_stat(uc, stat_buf, mode, size, fd_path.as_deref()) {
-                return EBADF;
-            }
-            0
-        }
-        SYS_GETDENTS64 => {
-            let fd = args[0] as i32;
-            let dirp = args[1];
-            let count = (args[2] as usize).min(1024 * 1024);
-            let bytes = {
-                let (_, vfs) = get_state(uc.get_data_mut());
-                match vfs.read_getdents64(fd, count) {
-                    Ok(b) => b,
-                    Err(e) => return e,
-                }
-            };
-            if !bytes.is_empty() && uc.mem_write(dirp, &bytes).is_err() {
-                return EBADF;
-            }
-            bytes.len() as i64
-        }
-        SYS_PREAD64 => {
-            let fd = args[0] as i32;
-            let buf = args[1];
-            let count = (args[2] as usize).min(16 * 1024 * 1024);
-            let offset = args[3] as usize;
-            let data = {
-                let (_, vfs) = get_state(uc.get_data_mut());
-                match vfs.pread(fd, offset, count) {
-                    Ok(d) => d,
-                    Err(e) => return e,
-                }
-            };
-            if !data.is_empty() {
-                if uc.mem_write(buf, &data).is_err() {
-                    return EBADF;
-                }
-                let dlen = data.len() as u64;
-                if get_state(uc.get_data_mut()).0.has_exec_overlap(buf, dlen) {
-                    let _ = uc.flush_cache(buf, buf.saturating_add(dlen));
-                }
-            }
-            data.len() as i64
-        }
-        SYS_PWRITE64 => {
-            let fd = args[0] as i32;
-            let buf = args[1];
-            let count = (args[2] as usize).min(16 * 1024 * 1024);
-            let offset = args[3] as usize;
-            let mut data = vec![0u8; count];
-            if count > 0 && uc.mem_read(buf, &mut data).is_err() {
-                return EBADF;
-            }
-            let (_, vfs) = get_state(uc.get_data_mut());
-            vfs.write_at(fd, offset, &data)
         }
         SYS_FTRUNCATE => {
             let fd = args[0] as i32;
@@ -655,253 +785,16 @@ where
             let (_, vfs) = get_state(uc.get_data_mut());
             vfs.ftruncate(fd, len)
         }
-        SYS_MKDIRAT => {
-            let dirfd = args[0] as i32;
-            let raw_path = read_guest_c_string(uc, args[1], 512);
-            let (_, vfs) = get_state(uc.get_data_mut());
-            let path = match vfs.resolve_at_path(dirfd, &raw_path) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            vfs.mkdir(&path)
-        }
-        SYS_UNLINKAT => {
-            let dirfd = args[0] as i32;
-            let raw_path = read_guest_c_string(uc, args[1], 512);
-            let (_, vfs) = get_state(uc.get_data_mut());
-            let path = match vfs.resolve_at_path(dirfd, &raw_path) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            vfs.unlink(&path)
-        }
-        SYS_STATFS | SYS_FSTATFS => {
-            let buf = args[1];
-            // AArch64 `struct statfs` = 120 字节：f_type=EXT4_SUPER_MAGIC(0xEF53), f_bsize=4096, f_blocks/bfree/bavail
-            let mut st = [0u8; 120];
-            st[0..8].copy_from_slice(&0xEF53u64.to_le_bytes());
-            st[8..16].copy_from_slice(&4096u64.to_le_bytes());
-            st[16..24].copy_from_slice(&16_777_216u64.to_le_bytes()); // 64 GB total
-            st[24..32].copy_from_slice(&8_388_608u64.to_le_bytes()); // 32 GB free
-            st[32..40].copy_from_slice(&8_388_608u64.to_le_bytes()); // 32 GB avail
-            st[64..72].copy_from_slice(&255u64.to_le_bytes()); // f_namelen
-            if buf != 0 && uc.mem_write(buf, &st).is_err() {
-                return EBADF;
-            }
-            0
-        }
-        SYS_NEWFSTATAT => {
-            let dirfd = args[0] as i32;
-            let raw_path = read_guest_c_string(uc, args[1], 512);
-            let stat_buf = args[2];
-            let flags = args[3];
-            const AT_FDCWD: i32 = -100;
-            const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
-            const AT_EMPTY_PATH: u64 = 0x1000;
-            let follow_symlinks = (flags & AT_SYMLINK_NOFOLLOW) == 0;
-            let (mode, size, eff_path) = {
-                let (mem, vfs) = get_state(uc.get_data_mut());
-                if raw_path.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
-                    if dirfd == AT_FDCWD {
-                        match vfs.stat_path_with_follow("/", mem, follow_symlinks) {
-                            Ok((m, s)) => (m, s, Some("/".to_string())),
-                            Err(e) => return e,
-                        }
-                    } else {
-                        match vfs.fstat_fd(dirfd) {
-                            Ok((m, s)) => (m, s, vfs.fd_path(dirfd).map(str::to_string)),
-                            Err(e) => return e,
-                        }
-                    }
-                } else {
-                    let path = match vfs.resolve_at_path(dirfd, &raw_path) {
-                        Ok(p) => p,
-                        Err(e) => return e,
-                    };
-                    match vfs.stat_path_with_follow(&path, mem, follow_symlinks) {
-                        Ok((m, s)) => (m, s, Some(path)),
-                        Err(e) => return e,
-                    }
-                }
-            };
-            if !write_aarch64_stat(uc, stat_buf, mode, size, eff_path.as_deref()) {
-                return EINVAL;
-            }
-            0
-        }
-        SYS_STATX => {
-            // statx(dirfd, pathname, flags, mask, statxbuf)
-            let dirfd = args[0] as i32;
-            let raw_path = read_guest_c_string(uc, args[1], 512);
-            let flags = args[2];
-            let statx_buf = args[4];
-            const AT_FDCWD: i32 = -100;
-            const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
-            const AT_EMPTY_PATH: u64 = 0x1000;
-            let follow_symlinks = (flags & AT_SYMLINK_NOFOLLOW) == 0;
-            let (mode, size, eff_path) = {
-                let (mem, vfs) = get_state(uc.get_data_mut());
-                if raw_path.is_empty() && (flags & AT_EMPTY_PATH) != 0 {
-                    if dirfd == AT_FDCWD {
-                        match vfs.stat_path_with_follow("/", mem, follow_symlinks) {
-                            Ok((m, s)) => (m, s, Some("/".to_string())),
-                            Err(e) => return e,
-                        }
-                    } else {
-                        match vfs.fstat_fd(dirfd) {
-                            Ok((m, s)) => (m, s, vfs.fd_path(dirfd).map(str::to_string)),
-                            Err(e) => return e,
-                        }
-                    }
-                } else {
-                    let path = match vfs.resolve_at_path(dirfd, &raw_path) {
-                        Ok(p) => p,
-                        Err(e) => return e,
-                    };
-                    match vfs.stat_path_with_follow(&path, mem, follow_symlinks) {
-                        Ok((m, s)) => (m, s, Some(path)),
-                        Err(e) => return e,
-                    }
-                }
-            };
-            if !write_aarch64_statx(uc, statx_buf, mode, size, eff_path.as_deref()) {
-                return -14; // -EFAULT
-            }
-            0
-        }
         SYS_BRK => {
             let (mem, _) = get_state(uc.get_data_mut());
             mem.brk(args[0]) as i64
         }
-        SYS_MMAP => {
-            // mmap(addr, length, prot, flags, fd, offset)
-            let hint = args[0];
-            let len = args[1];
-            let prot_raw = args[2];
-            let flags = args[3];
-            let fd = args[4] as i32;
-            let offset = args[5];
-
-            if len == 0 {
-                return EINVAL;
-            }
-            let perms = match crate::memory::parse_linux_prot(prot_raw) {
-                Ok(p) => p,
-                Err(e) => return e,
-            };
-            let Some(aligned_len) =
-                crate::memory::align_up_checked(len, crate::memory::PAGE_SIZE)
-            else {
-                return ENOMEM;
-            };
-            const MAP_FIXED: u64 = 0x10;
-            const MAP_ANONYMOUS: u64 = 0x20;
-            let map_fixed = (flags & MAP_FIXED) != 0;
-            let map_anon = (flags & MAP_ANONYMOUS) != 0;
-            if map_fixed && (hint & (crate::memory::PAGE_SIZE - 1)) != 0 {
-                return EINVAL;
-            }
-
-            let (file_path, file_bytes) = if !map_anon && fd >= 0 {
-                let (_, vfs) = get_state(uc.get_data_mut());
-                let path = vfs.fd_path(fd).map(str::to_string);
-                let bytes = vfs.read_at(fd, offset as usize, len as usize);
-                (path, bytes)
-            } else {
-                (None, None)
-            };
-
-            let label = file_path
-                .as_deref()
-                .map(|p| format!("[mmap:{p}]"))
-                .unwrap_or_else(|| "[anon:svc_mmap]".to_string());
-
-            let mut tmp_mem =
-                std::mem::replace(get_state(uc.get_data_mut()).0, MemoryManager::new(0, 0));
-            let map_res = if map_fixed {
-                let _ = tmp_mem.munmap(uc, hint, aligned_len);
-                tmp_mem
-                    .map_labeled(uc, hint, aligned_len, perms, label, offset)
-                    .map(|(a, _)| a)
-            } else {
-                let req_hint = if hint != 0
-                    && (hint & (crate::memory::PAGE_SIZE - 1)) == 0
-                    && hint
-                        .checked_add(aligned_len)
-                        .is_some_and(|end| !tmp_mem.has_any_mapped_page_in(hint, end - 1))
-                {
-                    hint
-                } else {
-                    0
-                };
-                tmp_mem.mmap(uc, req_hint, aligned_len, perms, label, offset)
-            };
-            *get_state(uc.get_data_mut()).0 = tmp_mem;
-
-            let addr = match map_res {
-                Ok(a) => a,
-                Err(crate::error::EmuError::OutOfMemory { .. }) => return ENOMEM,
-                Err(_) => return EINVAL,
-            };
-            if let Some(bytes) = file_bytes {
-                if !bytes.is_empty() {
-                    let _ = uc.mem_write(addr, &bytes);
-                    if (perms.0 & Prot::EXEC.0) != 0 {
-                        let _ = uc.flush_cache(addr, addr.saturating_add(bytes.len() as u64));
-                    }
-                }
-            }
-            addr as i64
-        }
-        SYS_MUNMAP => {
-            let addr = args[0];
-            let len = args[1];
-            if (addr & (crate::memory::PAGE_SIZE - 1)) != 0 || len == 0 {
-                return EINVAL;
-            }
-            let mut tmp_mem =
-                std::mem::replace(get_state(uc.get_data_mut()).0, MemoryManager::new(0, 0));
-            let res = tmp_mem.munmap(uc, addr, len);
-            *get_state(uc.get_data_mut()).0 = tmp_mem;
-            if res.is_err() {
-                return EINVAL;
-            }
-            0
-        }
+        SYS_MMAP => map_memory(uc, get_state, args).unwrap_or_else(|e| e),
+        SYS_MUNMAP => unmap_memory(uc, get_state, args[0], args[1]).unwrap_or_else(|e| e),
+        SYS_MREMAP => remap_memory(uc, get_state, args).unwrap_or_else(|e| e),
         SYS_MPROTECT | SYS_PKEY_MPROTECT => {
             execute_linux_mprotect(uc, args[0], args[1], args[2], &mut |d| get_state(d).0)
         }
-        SYS_MINCORE => {
-            // mincore(addr, length, vec)
-            let addr = args[0];
-            let len = args[1];
-            let vec_ptr = args[2];
-            if (addr & (crate::memory::PAGE_SIZE - 1)) != 0 {
-                return EINVAL;
-            }
-            let pages = len.div_ceil(crate::memory::PAGE_SIZE).min(65_536) as usize;
-            let mut out = vec![0u8; pages];
-            {
-                let (mem, _) = get_state(uc.get_data_mut());
-                for (i, slot) in out.iter_mut().enumerate() {
-                    let p = addr.saturating_add((i as u64) * crate::memory::PAGE_SIZE);
-                    if mem.has_any_mapped_page_in(p, p) {
-                        *slot = 1;
-                    }
-                }
-            }
-            if !out.is_empty() && (vec_ptr == 0 || uc.mem_write(vec_ptr, &out).is_err()) {
-                return -14; // -EFAULT
-            }
-            0
-        }
-        SYS_MSYNC
-        | SYS_MADVISE
-        | SYS_RT_SIGACTION
-        | SYS_RT_SIGPROCMASK
-        | SYS_PRCTL
-        | SYS_SCHED_YIELD
-        | SYS_PRLIMIT64 => 0,
         SYS_IOCTL => {
             let fd = args[0] as i32;
             let req = args[1];
@@ -979,31 +872,57 @@ where
                     }
                     0
                 }
-                _ => 0,
+                _ => {
+                    const ENOTTY: i64 = -25;
+                    let (_, vfs) = get_state(uc.get_data_mut());
+                    match vfs.fd_path(fd) {
+                        // Drivers are not modelled; ashmem is set up this way.
+                        Some(path) if path.starts_with("/dev/") => 0,
+                        Some(_) => ENOTTY,
+                        None if vfs.net.contains_fd(fd) => 0,
+                        None => EBADF,
+                    }
+                }
             }
         }
         SYS_FCNTL => {
-            let fd = args[0] as i32;
-            let cmd = args[1] as i32;
-            let arg = args[2] as u32;
+            const O_CLOEXEC: u32 = 0x8_0000;
+            const O_LARGEFILE: u32 = 0x2_0000;
+            // O_CREAT, O_EXCL, O_NOCTTY, O_TRUNC and O_CLOEXEC are not kept as status flags.
+            const NOT_STATUS: u32 = 0o1700 | O_CLOEXEC;
+            let (fd, cmd, arg) = (args[0] as i32, args[1] as i32, args[2]);
             let (_, vfs) = get_state(uc.get_data_mut());
+            let socket = vfs.net.contains_fd(fd);
+            let flags = match vfs.fd_flags(fd) {
+                Some(f) => f,
+                None if socket => 2,
+                None => return EBADF,
+            };
             match cmd {
-                3 => {
-                    // F_GETFL
-                    if vfs.net.is_nonblocking(fd) {
-                        O_NONBLOCK as i64
-                    } else {
-                        0
-                    }
-                }
+                0 | 1030 => vfs.dup_fd(fd, None), // F_DUPFD, F_DUPFD_CLOEXEC
+                1 => i64::from(flags & O_CLOEXEC != 0), // F_GETFD
+                3 if socket => (flags | if vfs.net.is_nonblocking(fd) { O_NONBLOCK } else { 0 }).into(),
+                3 => (flags & !NOT_STATUS | O_LARGEFILE).into(), // F_GETFL
                 4 => {
                     // F_SETFL
-                    if vfs.net.contains_fd(fd) {
-                        vfs.net.set_nonblocking(fd, (arg & O_NONBLOCK) != 0);
+                    if socket {
+                        vfs.net.set_nonblocking(fd, (arg as u32 & O_NONBLOCK) != 0);
                     }
                     0
                 }
-                _ => 0,
+                5 => {
+                    // F_GETLK: nobody holds a lock (F_UNLCK).
+                    match write_user(uc, |d| get_state(d).0, arg, &2u16.to_le_bytes()) {
+                        Ok(()) => 0,
+                        Err(e) => e,
+                    }
+                }
+                2 | 6 | 7 | 8 | 10 | 36..=38 | 1024 | 1033 => 0,
+                9 | 11 => 0,
+                1032 => 65536, // F_GETPIPE_SZ
+                1031 => arg as i64,
+                1034 => EINVAL, // F_GET_SEALS: only memfd has any
+                _ => EINVAL,
             }
         }
         SYS_EVENTFD2 => {
@@ -1078,7 +997,7 @@ where
                 pair[0..4].copy_from_slice(&rfd.to_le_bytes());
                 pair[4..8].copy_from_slice(&wfd.to_le_bytes());
                 if uc.mem_write(fds_ptr, &pair).is_err() {
-                    return EINVAL;
+                    return EFAULT;
                 }
             }
             ret
@@ -1153,7 +1072,7 @@ where
             let addr_len = (args[2] as usize).min(128);
             let mut sa = vec![0u8; addr_len];
             if uc.mem_read(addr_ptr, &mut sa).is_err() {
-                return EINVAL;
+                return EFAULT;
             }
             let Some(sock_addr) = parse_sockaddr(&sa) else {
                 return EINVAL;
@@ -1195,7 +1114,7 @@ where
             let addr_len = (args[2] as usize).min(128);
             let mut sa = vec![0u8; addr_len];
             if uc.mem_read(addr_ptr, &mut sa).is_err() {
-                return EINVAL;
+                return EFAULT;
             }
             let Some(sock_addr) = parse_sockaddr(&sa) else {
                 return EINVAL;
@@ -1234,7 +1153,7 @@ where
             let dest_len = (args[5] as usize).min(128);
             let mut data = vec![0u8; len];
             if len > 0 && uc.mem_read(buf_ptr, &mut data).is_err() {
-                return EINVAL;
+                return EFAULT;
             }
             let dest = if dest_ptr != 0 && dest_len >= 8 {
                 let mut sa = vec![0u8; dest_len];
@@ -1257,7 +1176,7 @@ where
             match get_state(uc.get_data_mut()).1.net.recv(fd, len) {
                 Ok((data, peer)) => {
                     if !data.is_empty() && uc.mem_write(buf_ptr, &data).is_err() {
-                        return EINVAL;
+                        return EFAULT;
                     }
                     if let Some(peer_addr) = peer {
                         if src_ptr != 0 {
@@ -1294,8 +1213,6 @@ where
         }
         // 反调试对抗：`ptrace(PTRACE_TRACEME, ...)` 伪装未被任何调试器附加，直接返回 0
         SYS_PTRACE => 0,
-        // 反调试对抗：屏蔽进程自杀信号（`tkill`/`tgkill`），防止反调试检测到异常后自毁
-        SYS_TKILL | SYS_TGKILL => 0,
         // 虚拟时钟加速：`nanosleep(req, rem)` 不做真实宿主睡眠，直接将虚拟单调时钟快进对应纳秒
         SYS_NANOSLEEP => {
             let req_addr = args[0];
@@ -1331,10 +1248,10 @@ where
                 // FUTEX_WAIT (0) / FUTEX_WAIT_BITSET (9)
                 0 | 9 => {
                     let mut cur = [0u8; 4];
-                    if uaddr != 0
-                        && uc.mem_read(uaddr, &mut cur).is_ok()
-                        && u32::from_le_bytes(cur) != val
-                    {
+                    if uc.mem_read(uaddr, &mut cur).is_err() {
+                        return EFAULT;
+                    }
+                    if u32::from_le_bytes(cur) != val {
                         return -11; // -EAGAIN
                     }
                     0
@@ -1343,44 +1260,6 @@ where
                 1 | 10 => 1,
                 _ => 0,
             }
-        }
-        SYS_SET_TID_ADDRESS => {
-            let (_, vfs) = get_state(uc.get_data_mut());
-            vfs.tid as i64
-        }
-        SYS_GETPID => {
-            let (_, vfs) = get_state(uc.get_data_mut());
-            vfs.pid as i64
-        }
-        SYS_GETPPID => {
-            let (_, vfs) = get_state(uc.get_data_mut());
-            vfs.ppid as i64
-        }
-        SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => {
-            let (_, vfs) = get_state(uc.get_data_mut());
-            vfs.uid as i64
-        }
-        SYS_GETTID => {
-            let (_, vfs) = get_state(uc.get_data_mut());
-            vfs.tid as i64
-        }
-        SYS_FACCESSAT | SYS_FACCESSAT2 => {
-            // faccessat(dirfd, pathname, mode) / faccessat2(dirfd, pathname, mode, flags)
-            let dirfd = args[0] as i32;
-            let path_ptr = args[1];
-            let mode = args[2] as u32;
-            let flags = if nr == SYS_FACCESSAT2 {
-                args[3] as u32
-            } else {
-                0
-            };
-            let mut probe = [0u8; 1];
-            if path_ptr == 0 || uc.mem_read(path_ptr, &mut probe).is_err() {
-                return -14; // -EFAULT
-            }
-            let raw_path = read_guest_c_string(uc, path_ptr, 1024);
-            let (mem, vfs) = get_state(uc.get_data_mut());
-            vfs.faccessat(dirfd, &raw_path, mode, flags, mem)
         }
         SYS_SYSINFO => {
             // sysinfo(struct sysinfo *info)
@@ -1506,14 +1385,14 @@ where
         }
         SYS_GETRANDOM => {
             let buf_addr = args[0];
-            let count = (args[1] as usize).min(4096);
+            let count = (args[1] as usize).min(1024 * 1024);
             let mut out = vec![0u8; count];
             {
                 let (_, vfs) = get_state(uc.get_data_mut());
                 vfs.fill_random(&mut out);
             }
-            if uc.mem_write(buf_addr, &out).is_err() {
-                return EINVAL;
+            if let Err(e) = write_user(uc, |d| get_state(d).0, buf_addr, &out) {
+                return e;
             }
             count as i64
         }
@@ -1532,15 +1411,15 @@ where
                 release.as_str(),
                 version.as_str(),
                 "aarch64",
-                "(none)",
+                "localdomain", // init.rc
             ];
             for (i, f) in fields.iter().enumerate() {
                 let off = i * 65;
                 let copy_len = f.len().min(64);
                 uts[off..off + copy_len].copy_from_slice(&f.as_bytes()[..copy_len]);
             }
-            if uc.mem_write(buf_addr, &uts).is_err() {
-                return EINVAL;
+            if let Err(e) = write_user(uc, |d| get_state(d).0, buf_addr, &uts) {
+                return e;
             }
             0
         }
@@ -1549,6 +1428,9 @@ where
             0
         }
         _ => {
+            if let Some(ret) = super::process_calls::process_syscall(uc, nr, args, get_state) {
+                return ret;
+            }
             let (_, vfs) = get_state(uc.get_data_mut());
             vfs.diag().record_missing_syscall(nr);
             vfs.breadcrumbs()

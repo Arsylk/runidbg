@@ -34,6 +34,9 @@ pub const SVC_IMM_RET_MAGIC: u16 = 0x1003;
 /// by redirecting PC to `TRAMPOLINE_BASE + X16 * 4`, after which the regular slot path runs.
 pub const SVC_IMM_HLE_BY_INDEX: u16 = 0x1004;
 
+/// End of the start stub of a guest thread.
+pub const SVC_IMM_THREAD_END: u16 = 0x1005;
+
 /// 编码 ARM64 `SVC #imm16` 指令机器码（`0xD400_0001 | (imm16 << 5)`）
 #[inline]
 pub const fn encode_arm64_svc(imm16: u16) -> u32 {

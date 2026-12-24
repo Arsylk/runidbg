@@ -142,13 +142,13 @@ fn detached_thread_runs_at_safe_point_with_own_tid() {
     assert_eq!(ret, 7, "outer call result must be preserved");
     assert_eq!(e.read_u64(buf), 0x5a5a, "thread side effect visible after safe point");
     let t = e.read_u64(buf + 0x18);
-    assert_eq!(e.read_u64(buf + 8), t, "gettid() inside the thread reports its own tid");
-    assert_ne!(t, main_tid);
+    let tid = e.read_u64(buf + 8);
+    assert_eq!(tid, main_tid + 1, "gettid() inside the thread reports its own tid");
     assert_eq!(e.emu.vfs().tid as u64, main_tid, "main tid restored");
 
     let reports = e.emu.thread_reports();
     assert_eq!(reports.len(), 1);
-    assert_eq!(reports[0].tid, t);
+    assert_eq!(reports[0].tid, tid);
     assert!(reports[0].detached);
     assert_eq!(reports[0].outcome, ThreadOutcome::Returned { retval: 0x77 });
     assert_eq!(e.emu.pending_thread_count(), 0);

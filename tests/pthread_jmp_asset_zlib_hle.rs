@@ -101,7 +101,7 @@ fn cooperative_pthread_create_join_and_pthread_exit() {
         .unwrap();
     assert_eq!(rc2, 0);
     let tid2 = u64::from_le_bytes(read_bytes(&emu, tid_ptr, 8).try_into().unwrap());
-    assert_eq!(tid2, tid1 + 1);
+    assert_ne!(tid2, 0);
 
     let jrc2 = emu.call_address(p_join, &[tid2, ret_ptr]).unwrap();
     assert_eq!(jrc2, 0);

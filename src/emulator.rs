@@ -386,7 +386,7 @@ impl AndroidEmulatorBuilder {
                 #[cfg(feature = "dynarmic")]
                 {
                     CpuEngine::Dynarmic(Box::new(ExternalBackend::new(
-                        DynarmicCpu::with_counter_hz(vfs.device_profile().counter_hz() as u32)?,
+                        DynarmicCpu::new()?,
                         placeholder,
                     )))
                 }

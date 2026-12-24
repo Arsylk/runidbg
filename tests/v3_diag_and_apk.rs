@@ -76,24 +76,24 @@ if (!(ver > 0)) {{
 
 // 4. 触发一次缺失系统属性与缺失文件查询（通过 SVC / VFS），验证 EnvDiag 捕获并生成补环境模板
 const fnAddr = mod.symbol("WebPGetDecoderVersion");
-// Patch: mov x8, #9999 (unimplemented syscall); svc #0; ret
-// 0xd284e1e8 = mov x8, #0x270f (9999)
+// Patch: mov x8, #71 (unimplemented syscall); svc #0; ret
+// 0xd28008e8 = mov x8, #71 (sendfile)
 // 0xd4000001 = svc #0
 // 0xd65f03c0 = ret
 emu.mem.patch(fnAddr, new Uint8Array([
-    0xe8, 0xe1, 0x84, 0xd2,
+    0xe8, 0x08, 0x80, 0xd2,
     0x01, 0x00, 0x00, 0xd4,
     0xc0, 0x03, 0x5f, 0xd6,
 ]));
 emu.call(fnAddr);
 
 const rep = emu.diag.report();
-if (!rep.missingSyscalls["9999"]) {{
-    throw new Error("missing syscall 9999 not recorded: " + JSON.stringify(rep));
+if (!rep.missingSyscalls["71"]) {{
+    throw new Error("missing syscall 71 not recorded: " + JSON.stringify(rep));
 }}
 const patchJs = emu.diag.generatePatchJs();
-if (!patchJs.includes("emu.hook.syscall(9999")) {{
-    throw new Error("patchJs missing syscall 9999 template:\n" + patchJs);
+if (!patchJs.includes("emu.hook.syscall(71")) {{
+    throw new Error("patchJs missing syscall 71 template:\n" + patchJs);
 }}
 "#
     );
