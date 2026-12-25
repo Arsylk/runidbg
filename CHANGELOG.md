@@ -14,6 +14,7 @@ All notable changes to `runidbg` and `runidbg-zygisk` are documented in this fil
 - **Initial stack** with arguments, environment and a complete auxiliary vector, as the kernel writes it.
 - `JNIEnv` and `JavaVM` functions lie in `libart.so`, their tables in its data.
 - **Addresses changed** to 39-bit ones such as a phone gives (`src/loader/layout.rs`): the first library of the app is at `0x7396400000` instead of `0x40000000`, the heap at `0x7180010000` instead of `0x50000000`. Scripts should use `module.base`. Tapes of older versions are refused.
+- Only the arguments a library function or system call takes give memory to such a mapping (`calllog::ArgRegisters`). Leftover registers used to count too: with the state of a hash in them, `memcpy` mapped ART's heap in pieces of 64 KB, and Unicorn takes longer for each piece the more there are.
 - Added `emu.mem.regions()`: the mappings, with name, permissions and how much of each has memory.
 - `dynarmic` reaches the whole address space at full speed; `hypervisor` packs it into 36 bits (not tested on a Mac).
 

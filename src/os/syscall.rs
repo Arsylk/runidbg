@@ -687,7 +687,9 @@ where
     F: FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs),
 {
     if !matches!(nr, SYS_MMAP | SYS_MUNMAP | SYS_MADVISE | SYS_MINCORE) {
-        crate::loader::trampoline::commit_arguments(uc, get_state, &args);
+        crate::loader::trampoline::commit_arguments(uc, get_state, &args, || {
+            crate::calllog::ArgRegisters::of_syscall(nr)
+        });
     }
     if let Some(result) = super::file_calls::file_call(uc, nr, args, get_state) {
         return result;

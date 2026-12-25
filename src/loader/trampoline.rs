@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use unicorn_engine::unicorn_const::Prot;
 use unicorn_engine::{RegisterARM64, UcHookId, Unicorn};
 
+use crate::calllog::ArgRegisters;
 use crate::backend::{BackendWithData, CpuBackend, ARM64_SVC_HLE_INSN};
 
 use crate::error::EmuResult;
@@ -3577,21 +3578,24 @@ where
     at
 }
 
-/// Gives memory to the mappings without memory that `pointers` lead into, before the emulator
-/// reads or writes there: up to the largest length among the arguments.
+/// Gives memory to the mappings without memory that the pointers among the arguments of a call lead
+/// into, before the emulator reads or writes there: up to the largest length among the arguments.
+/// `regs` is `x0`..`x5`; `known` says what they hold and is asked only when one could matter.
 pub(crate) fn commit_arguments<B, D>(
     uc: &mut B,
     get_state: &mut impl FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs),
-    pointers: &[u64],
+    regs: &[u64; 6],
+    known: impl FnOnce() -> ArgRegisters,
 ) where
     B: BackendWithData<D> + ?Sized,
 {
     const MAX_LENGTH: u64 = 1 << 26;
-    if !pointers.iter().any(|&p| layout::may_be_sparse(p)) {
+    if !regs.iter().any(|&v| layout::may_be_sparse(v)) {
         return;
     }
-    let len = pointers.iter().copied().filter(|&v| v < MAX_LENGTH).max().unwrap_or(0).max(8);
-    for &p in pointers.iter().filter(|&&p| layout::may_be_sparse(p)) {
+    let known = known();
+    let len = known.arguments(regs).filter(|&v| v < MAX_LENGTH).max().unwrap_or(0).max(8);
+    for p in known.pointers(regs).filter(|&p| layout::may_be_sparse(p)) {
         commit(uc, get_state, p, len);
     }
 }
@@ -3718,6 +3722,7 @@ where
             (mem, vfs)
         },
         &[x0, x1, x2, x3, x4, x5],
+        || ArgRegisters::of_builtin(&builtin),
     );
     let caller_pc = if lr == crate::cpu::RET_MAGIC_ADDR || lr < 4 {
         0

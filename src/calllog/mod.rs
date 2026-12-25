@@ -113,6 +113,76 @@ fn syscall_sig(nr: u64) -> (String, Option<(&'static str, &'static str)>) {
     (name.to_string(), libc.map(|s| (s.args, s.ret)))
 }
 
+/// What the argument registers `x0`..`x5` of a call hold. The ones past the last argument hold
+/// whatever the caller left there, such as the state of a hash.
+#[derive(Clone, Copy)]
+pub(crate) struct ArgRegisters {
+    /// Bit `i`: `xi` may be a pointer.
+    pointers: u8,
+    /// Bit `i`: `xi` is an argument.
+    used: u8,
+}
+
+impl ArgRegisters {
+    const UNKNOWN: Self = Self { pointers: 0x3f, used: 0x3f };
+
+    /// From the arguments of a signature in [`tables`].
+    fn of(spec: &str) -> Self {
+        let mut regs = Self { pointers: 0, used: 0 };
+        let mut bit = 1;
+        for item in spec.split_whitespace() {
+            let (label, kind) = item.split_once(':').unwrap_or(("", item));
+            if label == "fmt" || kind.starts_with("fmt") {
+                // The variable arguments follow.
+                return Self { pointers: regs.pointers | (0x3f & !(bit - 1)), used: 0x3f };
+            }
+            if matches!(kind, "f" | "fs") || bit > 0x20 {
+                continue;
+            }
+            regs.used |= bit;
+            if !matches!(kind, "d" | "l" | "i" | "n" | "u" | "x" | "c" | "oct" | "fd" | "dfd") {
+                regs.pointers |= bit;
+            }
+            bit <<= 1;
+        }
+        regs
+    }
+
+    /// For the library function `builtin` stands for. Its aliases share it.
+    pub(crate) fn of_builtin(builtin: &HleBuiltin) -> Self {
+        type Known = HashMap<std::mem::Discriminant<HleBuiltin>, ArgRegisters>;
+        static KNOWN: std::sync::OnceLock<Known> = std::sync::OnceLock::new();
+        let known = KNOWN.get_or_init(|| {
+            let mut known = Known::new();
+            for sig in tables::LIBC {
+                let regs = Self::of(sig.args);
+                for builtin in sig.names.split_whitespace().filter_map(HleBuiltin::from_symbol) {
+                    let all = known.entry(std::mem::discriminant(&builtin)).or_insert(regs);
+                    all.pointers |= regs.pointers;
+                    all.used |= regs.used;
+                }
+            }
+            known
+        });
+        known.get(&std::mem::discriminant(builtin)).copied().unwrap_or(Self::UNKNOWN)
+    }
+
+    /// For system call `nr`.
+    pub(crate) fn of_syscall(nr: u64) -> Self {
+        syscall_sig(nr).1.map_or(Self::UNKNOWN, |(args, _)| Self::of(args))
+    }
+
+    /// The values in `regs` that may be pointers.
+    pub(crate) fn pointers(self, regs: &[u64; 6]) -> impl Iterator<Item = u64> + '_ {
+        regs.iter().enumerate().filter(move |(i, _)| self.pointers & (1 << i) != 0).map(|(_, &v)| v)
+    }
+
+    /// The values in `regs` that are arguments.
+    pub(crate) fn arguments(self, regs: &[u64; 6]) -> impl Iterator<Item = u64> + '_ {
+        regs.iter().enumerate().filter(move |(i, _)| self.used & (1 << i) != 0).map(|(_, &v)| v)
+    }
+}
+
 fn lists_library(list: &[String], path: &str) -> bool {
     let base = path.rsplit('/').next().unwrap_or(path);
     let canon = canonical_so_name(base);
@@ -794,4 +864,22 @@ pub(crate) fn dispatch_svc(
         finish(uc, call, Outcome::Returned(Errors::Negated));
     }
     ret
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leftover_registers_are_no_arguments() {
+        let regs = [0x1000, 0x2000, 64, 0x2a1a_d2f8, 0x55d4_6f0e, 0x1790_05d9];
+        let pointers = |r: ArgRegisters| r.pointers(&regs).collect::<Vec<_>>();
+        let memcpy = ArgRegisters::of_builtin(&HleBuiltin::Memcpy);
+        assert_eq!(pointers(memcpy), [0x1000, 0x2000]);
+        assert_eq!(memcpy.arguments(&regs).max(), Some(0x2000));
+        // `crc32(crc, buf, len)`: the checksum so far is no pointer.
+        assert_eq!(pointers(ArgRegisters::of("crc:x buf:in(2) len:u")), [0x2000]);
+        // Variable arguments may be pointers.
+        assert_eq!(pointers(ArgRegisters::of("buf:os size:u fmt:s")), [0x1000, 64, regs[3], regs[4], regs[5]]);
+    }
 }
