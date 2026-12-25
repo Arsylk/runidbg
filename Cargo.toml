@@ -38,6 +38,7 @@ anyhow = "1.0"
 thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+crc32fast = "1"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 rquickjs = { version = "0.9", optional = true }
 serde_json = { version = "1.0", optional = true }

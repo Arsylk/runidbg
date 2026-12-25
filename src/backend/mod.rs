@@ -66,6 +66,10 @@ pub enum BackendKind {
     Dynarmic,
     Kvm,
     Hypervisor,
+    /// Dynarmic, until something needs Unicorn: a hook, a trace, gdb, or an instruction only Unicorn
+    /// gets exactly right. The emulator then goes on there, also in the middle of a call.
+    /// Only a request: a running CPU is one of the others.
+    Auto,
 }
 
 impl BackendKind {
@@ -75,27 +79,33 @@ impl BackendKind {
             Self::Dynarmic => "dynarmic",
             Self::Kvm => "kvm",
             Self::Hypervisor => "hypervisor",
+            Self::Auto => "auto",
         }
     }
 
     /// 是否支持逐指令 / 内存读写 Trace Hook（仅 Unicorn 支持；其他后端仅限仿真模式）
     pub const fn supports_trace(self) -> bool {
-        matches!(self, Self::Unicorn)
+        matches!(self, Self::Unicorn | Self::Auto)
     }
 
     /// 是否支持 GDB Stub 远程单步调试（仅 Unicorn 支持；其他后端仅限仿真模式）
     pub const fn supports_gdb(self) -> bool {
-        matches!(self, Self::Unicorn)
+        matches!(self, Self::Unicorn | Self::Auto)
     }
 
     /// 是否支持原生指令/内存/Syscall Hook（仅 Unicorn 支持；其他后端仅限仿真模式）
     pub const fn supports_native_hooks(self) -> bool {
-        matches!(self, Self::Unicorn)
+        matches!(self, Self::Unicorn | Self::Auto)
     }
 
     /// 是否使用 `SVC #imm16` 跳板与统一外部陷阱循环（非 Unicorn 后端均为 true）
     pub const fn uses_svc_trampolines(self) -> bool {
-        !matches!(self, Self::Unicorn)
+        !matches!(self, Self::Unicorn | Self::Auto)
+    }
+
+    /// Whether the trap instructions lie in guest memory. Dynarmic only shows them to its translator.
+    pub const fn writes_svc_trampolines(self) -> bool {
+        matches!(self, Self::Kvm | Self::Hypervisor)
     }
 
     /// 当前构建与目标平台实际编译启用的执行后端列表：
@@ -116,7 +126,7 @@ impl BackendKind {
     /// 当前构建与目标平台是否已编译该后端
     pub const fn is_compiled(self) -> bool {
         match self {
-            Self::Unicorn => true,
+            Self::Unicorn | Self::Auto => true,
             Self::Dynarmic => cfg!(feature = "dynarmic"),
             Self::Kvm => cfg!(all(feature = "kvm", target_os = "linux")),
             Self::Hypervisor => cfg!(all(feature = "hypervisor", target_os = "macos")),
@@ -148,6 +158,7 @@ impl FromStr for BackendKind {
             "dynarmic" | "jit" => Ok(Self::Dynarmic),
             "kvm" => Ok(Self::Kvm),
             "hypervisor" | "hyper" | "hvf" => Ok(Self::Hypervisor),
+            "auto" => Ok(Self::Auto),
             other => Err(EmuError::Backend(format!(
                 "未知的执行后端 `{other}`（当前平台已编译: {}）",
                 Self::compiled_names()
@@ -174,6 +185,8 @@ pub enum RunStopReason {
     Timeout { pc: u64 },
     /// 主动调用 `stop()` 中止执行
     Stopped,
+    /// Only Unicorn does exactly what the instruction at `pc` asks for.
+    HandOver { pc: u64 },
 }
 
 /// 跨后端通用的 ARM64 寄存器完整快照（供 Dynarmic / KVM / Hypervisor 与 `.rtape` 跨后端磁带使用）
@@ -189,7 +202,7 @@ pub struct GenericCpuContext {
     pub fpsr: u32,
 }
 
-const GPR_REGS: [RegisterARM64; 31] = [
+pub(crate) const GPR_REGS: [RegisterARM64; 31] = [
     RegisterARM64::X0,
     RegisterARM64::X1,
     RegisterARM64::X2,
@@ -318,7 +331,7 @@ pub trait BackendWithData<D>: CpuBackend {
     fn get_data_mut(&mut self) -> &mut D;
 }
 
-fn q_reg_from_index(idx: u8) -> RegisterARM64 {
+pub(crate) fn q_reg_from_index(idx: u8) -> RegisterARM64 {
     match idx & 31 {
         0 => RegisterARM64::Q0,
         1 => RegisterARM64::Q1,
@@ -469,9 +482,8 @@ impl<D> CpuBackend for Unicorn<'_, D> {
     fn restore_context(&mut self, ctx: &CpuContextBlob) -> EmuResult<()> {
         match ctx {
             CpuContextBlob::Unicorn(inner) => Ok(Unicorn::context_restore(self, inner)?),
-            CpuContextBlob::Generic(_) => Err(EmuError::Backend(
-                "不能将非 Unicorn 快照恢复到 Unicorn 后端".to_string(),
-            )),
+            // Taken before the emulator moved here from Dynarmic.
+            CpuContextBlob::Generic(ctx) => restore_generic_context(self, ctx),
         }
     }
 }
@@ -694,6 +706,16 @@ impl<D: 'static> CpuEngine<D> {
             Some(uc)
         } else {
             None
+        }
+    }
+
+    /// What the last [`Self::run_external_step`] left of its `max_instructions`; `None` where the
+    /// host's CPU does not count them.
+    pub fn instructions_left(&self) -> Option<usize> {
+        match self {
+            #[cfg(feature = "dynarmic")]
+            CpuEngine::Dynarmic(ext) => Some(ext.cpu.instructions_left()),
+            _ => None,
         }
     }
 

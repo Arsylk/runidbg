@@ -1742,7 +1742,7 @@ impl TrampolineTable {
 
     /// Writes the instruction all slots in use consist of.
     fn write_slots<B: CpuBackend + ?Sized>(&self, uc: &mut B, mem: &MemoryManager) -> EmuResult<()> {
-        let insn = if uc.uses_svc_trampolines() { ARM64_SVC_HLE_INSN } else { ARM64_RET_INSN };
+        let insn = if uc.kind().writes_svc_trampolines() { ARM64_SVC_HLE_INSN } else { ARM64_RET_INSN };
         mem.write(uc, TRAMPOLINE_BASE, &insn.to_le_bytes().repeat(self.slot_count()))
     }
 
@@ -2191,7 +2191,7 @@ impl TrampolineTable {
         if addr >= PTHREAD_CREATE_STUB_ADDR {
             return Err(crate::error::EmuError::Backend(format!("no slot left for `{name}`")));
         }
-        let slot_insn = if uc.uses_svc_trampolines() {
+        let slot_insn = if uc.kind().writes_svc_trampolines() {
             ARM64_SVC_HLE_INSN
         } else {
             ARM64_RET_INSN
@@ -3667,15 +3667,9 @@ where
 
 /// 标准 IEEE 802.3 zlib `crc32` 计算（多项式 `0xEDB88320`）
 fn zlib_crc32(crc: u32, data: &[u8]) -> u32 {
-    let mut c = !crc;
-    for &b in data {
-        c ^= b as u32;
-        for _ in 0..8 {
-            let mask = (c & 1).wrapping_neg();
-            c = (c >> 1) ^ (0xEDB8_8320 & mask);
-        }
-    }
-    !c
+    let mut hasher = crc32fast::Hasher::new_with_initial(crc);
+    hasher.update(data);
+    hasher.finalize()
 }
 
 /// 在 HLE 回调上下文中查询已分配数据符号；若为内置数据符号且尚未延迟重建（例如从旧版 `.rtape` 恢复），按需触发初始化

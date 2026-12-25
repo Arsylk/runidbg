@@ -795,6 +795,7 @@ dependencies = [
  "axum",
  "bad64",
  "cc",
+ "crc32fast",
  "dynarmic",
  "flate2",
  "goblin",

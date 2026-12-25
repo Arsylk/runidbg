@@ -544,7 +544,6 @@ impl VirtualFs {
         self.popen_outputs = state.popen_outputs.into_iter().collect();
         self.auxv_overrides = state.auxv_overrides.into_iter().collect();
         self.process = super::process::ProcessState::from_tape(
-            self.process.backend,
             &state.sigactions,
             state.sigmask,
             state.mmap_backings,

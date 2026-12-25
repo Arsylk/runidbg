@@ -90,12 +90,14 @@ interface DeviceProfileConfig {
   apkPath?: string;
 }
 
-type EmuBackendKind = "unicorn" | "dynarmic" | "kvm" | "hypervisor" | "hyper";
+type EmuBackendKind = "unicorn" | "dynarmic" | "auto" | "kvm" | "hypervisor" | "hyper";
 
 interface EmuOptions {
   /**
    * 底层 CPU 执行后端（默认 `"unicorn"`）：
    * - `"unicorn"`: 支持完整仿真 + Trace + GDB + 原生 Hook
+   * - `"auto"`: `"dynarmic"`, about ten times as fast, until something needs Unicorn (a native hook, a trace, gdb,
+   *   or the few instructions only Unicorn gets exactly right); then it goes on there, also within a call
    * - `"dynarmic"` / `"kvm"`（Linux 默认编译） / `"hypervisor"`（`"hyper"`，macOS 默认编译）: 仅限仿真模式
    */
   backend?: EmuBackendKind;
@@ -1028,11 +1030,11 @@ interface LoadTapeOptions {
 }
 
 interface EmuHandle {
-  /** 当前实例使用的规范化 CPU 执行后端名 */
+  /** 当前实例使用的规范化 CPU 执行后端名；with `"auto"` the one in use right now */
   readonly backend: "unicorn" | "dynarmic" | "kvm" | "hypervisor";
-  /** 是否支持 Trace 模式（仅 `"unicorn"` 为 true） */
+  /** 是否支持 Trace 模式（仅 `"unicorn"` 与 `"auto"` 为 true） */
   readonly supportsTrace: boolean;
-  /** 是否支持 GDB 调试模式（仅 `"unicorn"` 为 true） */
+  /** 是否支持 GDB 调试模式（仅 `"unicorn"` 与 `"auto"` 为 true） */
   readonly supportsGdb: boolean;
   /** 若由 `Emu.loadTape()` 恢复，记录所加载的检查点摘要 */
   readonly tapeCheckpoint: TapeCheckpointInfo | null;
@@ -1748,7 +1750,7 @@ declare namespace Emu {
    */
   const bridgeApi: number;
   /** 返回当前构建在当前操作系统上默认编译启用的执行后端列表 */
-  function backends(): Array<"unicorn" | "dynarmic" | "kvm" | "hypervisor">;
+  function backends(): Array<"unicorn" | "dynarmic" | "auto" | "kvm" | "hypervisor">;
   /** 使用内置轻量 ARM64 汇编器 `good64` 将汇编文本编译为小端字节码（不依赖仿真实例） */
   function asm(source: string, pc?: number | bigint | string): Uint8Array;
   /** 使用 `good64` 重定位器将 `oldPc` 处的 ARM64 机器码搬运到 `newPc`（超距自动展开为安全跳板/地址加载，支持块内分支重映射） */

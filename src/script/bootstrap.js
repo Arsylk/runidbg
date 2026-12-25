@@ -472,9 +472,9 @@
   }
 
   function buildEmuHandle(emuId, opts = {}, tapeCheckpoint = null, prevalidatedClock = null) {
-      const backend = __native.emuBackend(emuId);
-      const supportsTrace = backend === "unicorn";
-      const supportsGdb = backend === "unicorn";
+      const isAuto = String(opts.backend ?? "").trim().toLowerCase() === "auto";
+      const supportsTrace = isAuto || __native.emuBackend(emuId) === "unicorn";
+      const supportsGdb = supportsTrace;
       let currentTapeCheckpoint = tapeCheckpoint;
 
       const memNs = {
@@ -647,7 +647,9 @@
       }
 
       return {
-        backend,
+        get backend() {
+          return __native.emuBackend(emuId);
+        },
         supportsTrace,
         supportsGdb,
         get tapeCheckpoint() {

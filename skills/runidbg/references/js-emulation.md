@@ -12,7 +12,7 @@ Generate TypeScript declarations anytime via `runidbg-cli init-types .` (writes 
 
 ```javascript
 const emu = Emu.create({
-  backend: "unicorn",            // unicorn (trace/hooks/GDB) | dynarmic | hypervisor | kvm
+  backend: "unicorn",            // unicorn (trace/hooks/GDB) | auto (JIT, moves to unicorn when needed) | dynarmic | hypervisor | kvm
   packageName: "com.example.app",
   searchPaths: ["./libs"],
   device: "pixel8pro",           // pixel5 | pixel8pro | s24ultra | xiaomi14 | custom object

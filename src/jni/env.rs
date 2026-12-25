@@ -46,7 +46,7 @@ thread_local! {
 
 /// Writes the instruction every JNI slot consists of: `RET`, or the trap of other backends.
 pub(crate) fn write_slots<B: CpuBackend + ?Sized>(uc: &mut B, mem: &MemoryManager) -> EmuResult<()> {
-    let insn = if uc.uses_svc_trampolines() { ARM64_SVC_JNI_INSN } else { ARM64_RET_INSN };
+    let insn = if uc.kind().writes_svc_trampolines() { ARM64_SVC_JNI_INSN } else { ARM64_RET_INSN };
     for slot in (0..VM_SLOT_COUNT).chain(ENV_TRAMPOLINE_SLOT_OFFSET..ENV_TRAMPOLINE_SLOT_OFFSET + ENV_SLOT_COUNT) {
         mem.write_u32(uc, JNI_TRAMPOLINE_BASE + slot as u64 * 4, insn)?;
     }

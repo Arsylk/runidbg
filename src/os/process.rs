@@ -5,7 +5,6 @@ use std::collections::BTreeMap;
 
 use super::vfs::VirtualFs;
 use super::CpuSpec;
-use crate::backend::BackendKind;
 
 pub const RLIM_INFINITY: u64 = u64::MAX;
 pub const RLIMIT_STACK: usize = 3;
@@ -68,8 +67,6 @@ pub(crate) struct JoinedThread {
 
 #[derive(Debug, Clone)]
 pub struct ProcessState {
-    /// The CPU the process runs on; decides which extensions `AT_HWCAP` may name.
-    pub backend: BackendKind,
     /// Names given with `prctl(PR_SET_NAME)` or `pthread_setname_np`, by thread id.
     names: BTreeMap<u32, String>,
     affinity: BTreeMap<u32, u64>,
@@ -101,7 +98,6 @@ pub struct ProcessState {
 impl Default for ProcessState {
     fn default() -> Self {
         Self {
-            backend: BackendKind::Unicorn,
             names: BTreeMap::new(),
             affinity: BTreeMap::new(),
             nice: BTreeMap::new(),
@@ -126,13 +122,11 @@ impl Default for ProcessState {
 impl ProcessState {
     /// The state a tape keeps; the rest starts anew.
     pub(crate) fn from_tape(
-        backend: BackendKind,
         sigactions: &[(i32, [u8; 32])],
         sigmask: u64,
         mmap_backings: Vec<(u64, super::syscall::MmapFileBacking)>,
     ) -> Self {
         Self {
-            backend,
             sigactions: sigactions.iter().map(|(n, a)| (*n, SigAction::from_bytes(a))).collect(),
             sigmask,
             mmap_backings: mmap_backings.into_iter().collect(),
@@ -159,9 +153,9 @@ impl ProcessState {
 }
 
 impl VirtualFs {
-    /// The CPU of the device with the features the running backend has.
+    /// The CPU of the device with the features the emulator runs.
     pub fn cpu_spec(&self) -> CpuSpec {
-        self.device_profile().cpu_spec_on(self.process.backend)
+        self.device_profile().cpu_spec()
     }
 
     /// `comm` of thread `tid`: its own name, else the one of the process (Zygote keeps the last

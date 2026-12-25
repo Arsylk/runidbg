@@ -75,6 +75,26 @@ pub struct EmuState {
     pub(crate) gdb: crate::debug::live::BreakState,
 }
 
+impl EmuState {
+    /// Holds the place of the real state while a CPU is being set up.
+    fn empty(package_name: &str) -> Self {
+        Self {
+            mem: MemoryManager::new(0, 0),
+            vfs: VirtualFs::new(package_name),
+            trampolines: TrampolineTable::new(),
+            jni: JniVm::default(),
+            tracer: BinaryTracer::new_in_memory(0),
+            calls: CallLog::default(),
+            syscall_interceptor: None,
+            manual_stop: false,
+            tt_stopped_at_pc: false,
+            jni_defer_handler_slots: false,
+            pending_jni_slot: None,
+            gdb: Default::default(),
+        }
+    }
+}
+
 /// 单步推进 `AndroidEmulator::step_call_until_stop` 的返回状态
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallStep {
@@ -158,6 +178,46 @@ fn attach_builtin_code_hooks(uc: &mut Unicorn<'static, EmuState>) -> EmuResult<(
         },
     )?;
     Ok((tramp_id, jni_id))
+}
+
+/// A Unicorn CPU for guests, still without memory.
+fn new_unicorn(state: EmuState) -> EmuResult<Unicorn<'static, EmuState>> {
+    let mut uc = Unicorn::new_with_data(Arch::ARM64, Mode::LITTLE_ENDIAN, state)?;
+    // The default model, a Cortex-A72, lacks everything after ARMv8.0.
+    uc.ctl_set_cpu_model(unicorn_engine::Arm64CpuModel::MAX as i32)?;
+    Ok(uc)
+}
+
+/// The hooks a Unicorn CPU serves its guest with; those of the HLE and the JNI slots are returned.
+fn attach_unicorn_hooks(uc: &mut Unicorn<'static, EmuState>) -> EmuResult<(UcHookId, UcHookId)> {
+    crate::cpu::hook_system_registers(uc, |s: &mut EmuState| &mut s.vfs)?;
+    attach_syscall_hook_with_interceptor(
+        uc,
+        |s| (&mut s.mem, &mut s.vfs),
+        |uc, nr, args| {
+            let custom = uc.get_data_mut().syscall_interceptor.take().and_then(|mut cb| {
+                let res = cb(uc, nr, args);
+                if uc.get_data().syscall_interceptor.is_none() {
+                    uc.get_data_mut().syscall_interceptor = Some(cb);
+                }
+                res
+            });
+            if !uc.get_data().calls.is_active() {
+                return custom;
+            }
+            let pc = uc.reg_read(RegisterARM64::PC).unwrap_or(0).wrapping_sub(4);
+            Some(calllog::dispatch_svc(uc, nr, pc, |uc| match custom {
+                Some(ret) => ret,
+                None => handle_svc(uc, nr, *args, &mut |s: &mut EmuState| (&mut s.mem, &mut s.vfs)) as u64,
+            }))
+        },
+    )?;
+    let ids = attach_builtin_code_hooks(uc)?;
+    // Memory of a mapping without any yet: give it some and go on.
+    uc.add_mem_hook(unicorn_engine::unicorn_const::HookType::MEM_UNMAPPED, 1, 0, |uc, _, addr, size, _| {
+        commit(uc, &mut |s: &mut EmuState| (&mut s.mem, &mut s.vfs), addr, size as u64)
+    })?;
+    Ok(ids)
 }
 
 /// 开箱即用的 Android ARM64 模拟器构建器
@@ -316,7 +376,14 @@ impl AndroidEmulatorBuilder {
         self
     }
 
-    pub fn build(self) -> EmuResult<AndroidEmulator> {
+    pub fn build(mut self) -> EmuResult<AndroidEmulator> {
+        let is_auto = self.backend == BackendKind::Auto;
+        if is_auto {
+            self.backend = match cfg!(all(feature = "dynarmic", target_os = "linux", target_arch = "x86_64")) {
+                true if !self.auto_attach_trace => BackendKind::Dynarmic,
+                _ => BackendKind::Unicorn,
+            };
+        }
         if self.auto_attach_trace && !self.backend.supports_trace() {
             return Err(EmuError::Backend(format!(
                 "当前后端 `{}` 仅支持仿真模式，不支持 Trace 模式（Trace 仅支持 `unicorn` 后端）",
@@ -360,28 +427,9 @@ impl AndroidEmulatorBuilder {
             }
         }
 
-        let placeholder = EmuState {
-            mem: MemoryManager::new(0, 0),
-            vfs: VirtualFs::new(&self.package_name),
-            trampolines: TrampolineTable::new(),
-            jni: JniVm::default(),
-            tracer: BinaryTracer::new_in_memory(0),
-            calls: CallLog::default(),
-            syscall_interceptor: None,
-            manual_stop: false,
-            tt_stopped_at_pc: false,
-            jni_defer_handler_slots: false,
-            pending_jni_slot: None,
-            gdb: Default::default(),
-        };
+        let placeholder = EmuState::empty(&self.package_name);
         let mut engine: CpuEngine<EmuState> = match self.backend {
-            BackendKind::Unicorn => {
-                let mut uc =
-                    Unicorn::new_with_data(Arch::ARM64, Mode::LITTLE_ENDIAN, placeholder)?;
-                // The default model, a Cortex-A72, lacks everything after ARMv8.0.
-                uc.ctl_set_cpu_model(unicorn_engine::Arm64CpuModel::MAX as i32)?;
-                CpuEngine::Unicorn(uc)
-            }
+            BackendKind::Unicorn | BackendKind::Auto => CpuEngine::Unicorn(new_unicorn(placeholder)?),
             BackendKind::Dynarmic => {
                 #[cfg(feature = "dynarmic")]
                 {
@@ -436,8 +484,6 @@ impl AndroidEmulatorBuilder {
             }
         };
 
-        vfs.process.backend = self.backend;
-
         // 1. 初始化堆、CPU(NEON + TLS)、HLE 跳板区、JNI 虚函数表与系统库 ELF64 桩镜像
         mem.init_heap(&mut engine)?;
         let mut cpu = CpuContext::init(&mut engine, &mut mem)?;
@@ -467,54 +513,22 @@ impl AndroidEmulatorBuilder {
         state.manual_stop = false;
         state.tt_stopped_at_pc = false;
 
-        if let Some(uc) = engine.as_unicorn_mut() {
-            crate::cpu::hook_system_registers(uc, |s: &mut EmuState| &mut s.vfs)?;
-        }
         #[cfg(feature = "dynarmic")]
         if let CpuEngine::Dynarmic(ext) = &mut engine {
             let data: *mut EmuState = &mut *ext.data;
             // SAFETY: the box with the data lives as long as the CPU beside it, and the CPU asks only
             // while it runs guest code.
+            if is_auto {
+                ext.cpu.allow_hand_over();
+            }
             ext.cpu.set_sysreg_reader(Box::new(move |reg| unsafe { &mut *data }.vfs.read_sysreg(reg)));
         }
 
         // 3. Unicorn 后端挂载 Syscall / HLE / JNI Hook；非 Unicorn 后端通过 SVC #imm16 统一外部循环分派
-        let (trampoline_hook_id, jni_hook_id) = if let Some(uc) = engine.as_unicorn_mut() {
-            attach_syscall_hook_with_interceptor(
-                uc,
-                |s| (&mut s.mem, &mut s.vfs),
-                |uc, nr, args| {
-                    let custom = uc.get_data_mut().syscall_interceptor.take().and_then(|mut cb| {
-                        let res = cb(uc, nr, args);
-                        if uc.get_data().syscall_interceptor.is_none() {
-                            uc.get_data_mut().syscall_interceptor = Some(cb);
-                        }
-                        res
-                    });
-                    if !uc.get_data().calls.is_active() {
-                        return custom;
-                    }
-                    let pc = uc.reg_read(RegisterARM64::PC).unwrap_or(0).wrapping_sub(4);
-                    Some(calllog::dispatch_svc(uc, nr, pc, |uc| match custom {
-                        Some(ret) => ret,
-                        None => handle_svc(uc, nr, *args, &mut |s: &mut EmuState| {
-                            (&mut s.mem, &mut s.vfs)
-                        }) as u64,
-                    }))
-                },
-            )?;
-            let (t_id, j_id) = attach_builtin_code_hooks(uc)?;
-            (Some(t_id), Some(j_id))
-        } else {
-            (None, None)
+        let (trampoline_hook_id, jni_hook_id) = match engine.as_unicorn_mut() {
+            Some(uc) => attach_unicorn_hooks(uc).map(|(t, j)| (Some(t), Some(j)))?,
+            None => (None, None),
         };
-
-        // Memory of a mapping without any yet: give it some and go on.
-        if let Some(uc) = engine.as_unicorn_mut() {
-            uc.add_mem_hook(unicorn_engine::unicorn_const::HookType::MEM_UNMAPPED, 1, 0, |uc, _, addr, size, _| {
-                commit(uc, &mut |s: &mut EmuState| (&mut s.mem, &mut s.vfs), addr, size as u64)
-            })?;
-        }
 
         let mut linker = DynamicLinker::new(self.enable_hle_accel);
         for dir in &self.sysroot_dirs {
@@ -531,6 +545,7 @@ impl AndroidEmulatorBuilder {
             engine,
             cpu,
             linker,
+            is_auto,
             trampoline_hook_id,
             jni_hook_id,
             trace_code_hook: None,
@@ -565,6 +580,8 @@ pub struct AndroidEmulator {
     engine: CpuEngine<EmuState>,
     cpu: CpuContext,
     linker: DynamicLinker,
+    /// Built as [`BackendKind::Auto`]: may move from Dynarmic to Unicorn.
+    is_auto: bool,
     trampoline_hook_id: Option<UcHookId>,
     jni_hook_id: Option<UcHookId>,
     trace_code_hook: Option<UcHookId>,
@@ -580,6 +597,36 @@ pub struct AndroidEmulator {
 }
 
 impl AndroidEmulator {
+    /// Goes on with Unicorn, if this emulator was built as [`BackendKind::Auto`]. Memory, registers
+    /// and the state of the process stay as they are. `true` if the backend is Unicorn now.
+    ///
+    /// Not for use while guest code runs, but fine between two steps of a call.
+    pub fn use_unicorn(&mut self) -> EmuResult<bool> {
+        if !self.is_auto || self.backend_kind() == BackendKind::Unicorn {
+            return Ok(self.backend_kind() == BackendKind::Unicorn);
+        }
+        let regs = capture_generic_context(&self.engine)?;
+        let mut uc = new_unicorn(EmuState::empty(""))?;
+        CpuContext::enable_neon_fp_alone(&mut uc)?;
+
+        #[cfg(feature = "dynarmic")]
+        if let CpuEngine::Dynarmic(ext) = &self.engine {
+            for (start, end, prot) in ext.cpu.regions() {
+                uc.mem_map(start, end - start, prot)?;
+                uc.mem_write(start, &ext.cpu.mem_read_as_vec(start, (end - start) as usize)?)?;
+            }
+        }
+
+        let state = std::mem::replace(self.engine.get_data_mut(), EmuState::empty(""));
+        *uc.get_data_mut() = state;
+        let (trampolines, jni) = attach_unicorn_hooks(&mut uc)?;
+        restore_generic_context(&mut uc, &regs)?;
+        self.engine = CpuEngine::Unicorn(uc);
+        (self.trampoline_hook_id, self.jni_hook_id) = (Some(trampolines), Some(jni));
+        tracing::debug!(target: "runidbg::backend", "went on with unicorn at 0x{:x}", regs.pc);
+        Ok(true)
+    }
+
     /// 将内建 HLE/JNI 跳板 `UC_HOOK_CODE` 移至 Unicorn FIFO 链表尾部，确保时间旅行 Hook 严格先于跳板分派执行
     pub(crate) fn move_builtin_code_hooks_to_tail(&mut self) -> EmuResult<()> {
         let old_tramp = self.trampoline_hook_id.take();
@@ -1094,7 +1141,10 @@ impl AndroidEmulator {
     /// 推进当前已准备好的调用直到到达 `RET_MAGIC_ADDR`、`manual_stop` 或触发延迟 JNI 处理器跳板。
     pub fn step_call_until_stop(&mut self, mut start_pc: u64) -> EmuResult<CallStep> {
         if self.engine.uses_svc_trampolines() {
-            return self.run_external_trap_loop(start_pc).map(CallStep::Returned);
+            match self.run_external_trap_loop(start_pc)? {
+                Some(step) => return Ok(step),
+                None => start_pc = self.engine.reg_read(RegisterARM64::PC)?,
+            }
         }
 
         let exec_res = loop {
@@ -1236,8 +1286,11 @@ impl AndroidEmulator {
     }
 
     /// 非 Unicorn 后端（Dynarmic / KVM / Hypervisor）统一的 `SVC #imm16` 外部调度循环
-    fn run_external_trap_loop(&mut self, start_pc: u64) -> EmuResult<u64> {
+    ///
+    /// `None`: the call goes on at `PC` with Unicorn.
+    fn run_external_trap_loop(&mut self, start_pc: u64) -> EmuResult<Option<CallStep>> {
         let mut cur_pc = start_pc;
+        let mut instructions = self.max_instructions;
         let deadline = if self.exec_timeout_us > 0 {
             Some(Instant::now() + Duration::from_micros(self.exec_timeout_us))
         } else {
@@ -1272,13 +1325,20 @@ impl AndroidEmulator {
                 None => 0,
             };
 
-            match self
-                .engine
-                .run_external_step(cur_pc, remaining_us, self.max_instructions)?
-            {
+            let mut stop = self.engine.run_external_step(cur_pc, remaining_us, instructions)?;
+            // The limit is for all of the call.
+            if let (true, Some(left)) = (instructions > 0, self.engine.instructions_left()) {
+                instructions = left;
+                if left == 0 && matches!(stop, RunStopReason::Svc { imm, .. } if imm != SVC_IMM_RET_MAGIC) {
+                    stop = RunStopReason::Timeout { pc: self.engine.reg_read(RegisterARM64::PC)? };
+                }
+            }
+            match stop {
                 RunStopReason::Svc { imm, next_pc } => match imm {
                     SVC_IMM_RET_MAGIC => {
-                        return self.engine.reg_read(RegisterARM64::X0);
+                        // Where a call that returned ends on Unicorn; an abandoned one ends elsewhere.
+                        self.engine.reg_write(RegisterARM64::PC, RET_MAGIC_ADDR)?;
+                        return Ok(Some(CallStep::Returned(self.engine.reg_read(RegisterARM64::X0)?)));
                     }
                     SVC_IMM_HLE_BY_INDEX => {
                         // Synthetic system-library function body: continue at the HLE trampoline
@@ -1314,7 +1374,7 @@ impl AndroidEmulator {
                         self.engine.reg_write(RegisterARM64::X0, ret)?;
                         self.check_killed()?;
                         if self.engine.get_data().manual_stop || self.engine.is_stop_requested() {
-                            return self.engine.reg_read(RegisterARM64::X0);
+                            return Ok(Some(CallStep::Returned(self.engine.reg_read(RegisterARM64::X0)?)));
                         }
                         // A signal, or the return from one, goes on elsewhere.
                         cur_pc = self.engine.reg_read(RegisterARM64::PC)?;
@@ -1341,7 +1401,7 @@ impl AndroidEmulator {
                             continue;
                         }
                         if self.engine.get_data().manual_stop || self.engine.is_stop_requested() {
-                            return self.engine.reg_read(RegisterARM64::X0);
+                            return Ok(Some(CallStep::Returned(self.engine.reg_read(RegisterARM64::X0)?)));
                         }
                         let pc_after = self.engine.reg_read(RegisterARM64::PC)?;
                         cur_pc = if pc_after != slot_addr && pc_after != next_pc {
@@ -1352,9 +1412,15 @@ impl AndroidEmulator {
                     }
                     SVC_IMM_JNI_TRAMPOLINE => {
                         let slot_addr = next_pc.wrapping_sub(4);
+                        if self.engine.get_data().jni_defer_handler_slots
+                            && crate::jni::env::is_handler_jni_slot(slot_addr)
+                        {
+                            self.engine.reg_write(RegisterARM64::PC, slot_addr)?;
+                            return Ok(Some(CallStep::PendingJniSlot(slot_addr)));
+                        }
                         calllog::dispatch_jni(&mut self.engine, slot_addr);
                         if self.engine.get_data().manual_stop || self.engine.is_stop_requested() {
-                            return self.engine.reg_read(RegisterARM64::X0);
+                            return Ok(Some(CallStep::Returned(self.engine.reg_read(RegisterARM64::X0)?)));
                         }
                         cur_pc = self.engine.reg_read(RegisterARM64::LR)?;
                     }
@@ -1422,8 +1488,13 @@ impl AndroidEmulator {
                         max_instructions: self.max_instructions,
                     });
                 }
+                RunStopReason::HandOver { pc } => {
+                    self.engine.reg_write(RegisterARM64::PC, pc)?;
+                    self.use_unicorn()?;
+                    return Ok(None);
+                }
                 RunStopReason::Stopped => {
-                    return self.engine.reg_read(RegisterARM64::X0);
+                    return Ok(Some(CallStep::Returned(self.engine.reg_read(RegisterARM64::X0)?)));
                 }
             }
         }
@@ -1457,7 +1528,7 @@ impl AndroidEmulator {
         end: u64,
         initial_active: bool,
     ) -> EmuResult<()> {
-        if !self.backend_kind().supports_trace() {
+        if !self.use_unicorn()? {
             return Err(EmuError::Backend(format!(
                 "当前后端 `{}` 仅支持仿真模式，不支持 Trace 模式（Trace 仅支持 `unicorn` 后端）",
                 self.backend_kind()
@@ -1527,7 +1598,7 @@ impl AndroidEmulator {
         tracer: BinaryTracer,
         initial_active: bool,
     ) -> EmuResult<()> {
-        if !self.backend_kind().supports_trace() {
+        if !self.use_unicorn()? {
             return Err(EmuError::Backend(format!(
                 "当前后端 `{}` 仅支持仿真模式，不支持 Trace 模式（Trace 仅支持 `unicorn` 后端）",
                 self.backend_kind()
@@ -1868,6 +1939,7 @@ impl AndroidEmulator {
                 "当前模拟器已在时间旅行录制中，请先调用 stop_time_travel_record 完成落盘".to_string(),
             ));
         }
+        self.use_unicorn()?;
         let rec = crate::timetravel::ActiveTimeTravelRecorder::start(self, config)?;
         self.tt_recorder = Some(rec);
         Ok(())
@@ -2174,6 +2246,9 @@ impl AndroidEmulator {
 
     /// 获取底层 `Unicorn` 可变引用（仅 Unicorn 后端可用；非 Unicorn 后端请改用 `cpu_mut()` / `try_uc_mut()`）
     pub fn uc_mut(&mut self) -> &mut Unicorn<'static, EmuState> {
+        if let Err(e) = self.use_unicorn() {
+            tracing::error!(target: "runidbg::backend", "cannot go on with unicorn: {e}");
+        }
         let kind = self.engine.kind();
         self.engine.as_unicorn_mut().unwrap_or_else(|| {
             panic!("当前后端 `{kind}` 不是 Unicorn，请改用 `emu.cpu_mut()` 或 `emu.try_uc_mut()`")

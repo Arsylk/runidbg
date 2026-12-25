@@ -4,6 +4,21 @@ All notable changes to `runidbg` and `runidbg-zygisk` are documented in this fil
 
 ## [Unreleased]
 
+### The JIT does exactly what Unicorn does (`src/backend/dynarmic_backend/`, `src/emulator.rs`)
+- **`backend: "auto"`** runs on `dynarmic` and goes on with `unicorn` by itself when something needs it: a native hook, a trace, gdb, a time-travel recording, or an instruction that reads or writes `FPSR`. This also works in the middle of a call; memory, registers and the process stay as they are. An RC4 loop runs 11 times as fast as on `unicorn`. On Linux x86-64; elsewhere `auto` is `unicorn`. The default stays `unicorn`.
+- **`dynarmic` was not exact, and some packers noticed.** Fixed:
+  - After a fault in the middle of a block, instructions that had already run ran again. This happened on every first access to memory that is committed on demand.
+  - Page permissions had no effect; now the host's MMU enforces them.
+  - Code that changed without a cache flush kept running in its old form.
+  - The guest saw `svc` instructions in place of library functions, and a CPU with fewer features. Now memory and `AT_HWCAP` are the same as on `unicorn`: LSE atomics run natively, all other instructions the JIT lacks on a small Unicorn CPU.
+  - `maxInstructions` started anew after every library call, so that background threads ran until their time was up.
+  - A thread that returned counted as stopped, and `pthread_join` lost its result.
+  - `svc #n` with another number than 0 is a system call. JNI handlers can call `emu.call`. Mapping memory over other memory fails.
+- What remains: with `backend: "dynarmic"`, which cannot move to `unicorn`, the exception flags in `FPSR` are approximate.
+- **`brk` and undefined instructions end the call** on `unicorn` with a crash report. Before, they ran again and again until the time limit.
+- `crc32` of zlib no longer goes bit by bit.
+- `tests/dynarmic_same_as_unicorn.rs` runs random programs on both and compares registers, memory and faults.
+
 ### A process image like the phone's (`src/loader/{layout,sys_stubs,process_image}.rs`, `src/memory.rs`)
 - **libc functions live in libc.** Imports, `dlsym`, `dladdr` and the symbol table in memory give one address inside the `r-xp` segment of the library that exports the function, with ordinary code there. Before, imports pointed to an unnamed block at `0x10000000`. Hooks by name, call log, gdb, crash reports and traces work as before; a trace still shows one instruction per call.
 - **Export lists of Android 14** for bionic, `liblog` and the public NDK libraries. `dlsym` of a name nobody exports gives `NULL` and `undefined symbol: …`; before it gave a function for any name. An exported function the emulator does not model exists and is reported when called.
@@ -16,7 +31,7 @@ All notable changes to `runidbg` and `runidbg-zygisk` are documented in this fil
 - **Addresses changed** to 39-bit ones such as a phone gives (`src/loader/layout.rs`): the first library of the app is at `0x7396400000` instead of `0x40000000`, the heap at `0x7180010000` instead of `0x50000000`. Scripts should use `module.base`. Tapes of older versions are refused.
 - Only the arguments a library function or system call takes give memory to such a mapping (`calllog::ArgRegisters`). Leftover registers used to count too: with the state of a hash in them, `memcpy` mapped ART's heap in pieces of 64 KB, and Unicorn takes longer for each piece the more there are.
 - Added `emu.mem.regions()`: the mappings, with name, permissions and how much of each has memory.
-- `dynarmic` reaches the whole address space at full speed; `hypervisor` packs it into 36 bits (not tested on a Mac).
+- `hypervisor` packs the address space into 36 bits (not tested on a Mac).
 
 ### The files of a phone, with an app's rights (`src/os/{procfs,files,file_calls}.rs`)
 - **One table of system files** answers `open`, `stat`, `access`, `readlink`, `opendir` and the script API. It has `/proc/self/*` of a GKI 6.1 kernel (`stat`, `statm`, `smaps`, `mounts`, `mountinfo`, `cgroup`, `attr/current`, `limits`, `auxv`, `mem`, `ns/*`, …), the same for every thread under `task/<tid>`, `/proc/thread-self`, `/proc/sys`, `/sys/devices/system/cpu` with frequencies and `midr_el1`, `/dev` with real device nodes, `/system`, `/product`, `/vendor` and `/apex` with their links.
@@ -34,7 +49,7 @@ All notable changes to `runidbg` and `runidbg-zygisk` are documented in this fil
 - **libc and `svc #0` are one implementation** for limits, scheduling, ids, groups, `prctl`, signals, `mmap` and its relatives, `read`/`write`, `times`, `getrusage`, `uname`. `/proc` reads the same state (`vfs.process`): `RLIMIT_NOFILE` is 32768, `sched_getaffinity` names all cores, `kill(1, 0)` is `EPERM`. Before, many of them returned 0 and left the result untouched.
 - **Bad pointers give `EFAULT`, `ENOMEM` or `EINVAL`.** `write` of unmapped memory succeeded before. `write` to a pipe, `mincore`, `msync`, `madvise`, `process_vm_readv` and `mprotect` all tell the truth about a mapping, `PROT_NONE` included; `MADV_DONTNEED` gives zero pages, `mremap` works.
 - **Clock and identity registers**: `CNTVCT_EL0` and `CNTPCT_EL0` follow the emulated clock at the frequency of the SoC. They showed the host's uptime, so that two runs differed. `CNTFRQ_EL0`, `MIDR_EL1`, `MPIDR_EL1`, `REVIDR_EL1` and `ID_AA64*` read as Linux shows them to an app, `MIDR_EL1` for the core `sched_getcpu` names. On `kvm` and `hypervisor` these registers are still the host's.
-- **Unicorn runs its `max` CPU model** instead of a Cortex-A72: atomics, half precision, dot product, SHA-3/512, SM3/4, `FJCVTZS`, `FCMLA`, `FRINT32Z` and flag manipulation work, at the same speed. `AT_HWCAP(2)`, `Features` and the `ID_AA64*` registers name exactly the extensions of the device that the backend executes; SVE, pointer authentication, BTI, i8mm, bf16, DIT and unaligned atomics are left out.
+- **Unicorn runs its `max` CPU model** instead of a Cortex-A72: atomics, half precision, dot product, SHA-3/512, SM3/4, `FJCVTZS`, `FCMLA`, `FRINT32Z` and flag manipulation work, at the same speed. `AT_HWCAP(2)`, `Features` and the `ID_AA64*` registers name exactly the extensions of the device that the emulator executes; SVE, pointer authentication, BTI, i8mm, bf16, DIT and unaligned atomics are left out.
 - **The seccomp filter of an app**: a system call outside bionic's list raises `SIGSYS`. A handler gets `siginfo_t` and `ucontext_t` and can answer the call through `uc_mcontext`; without one the run ends with a crash report. `raise`, `kill` and `tgkill` run handlers too. `sigaction` reads bionic's structure (flags first).
 - **Threads as in bionic**: each has its own mapping with guard, stack and TLS, also when `pthread_join` runs it; `pthread_t` points to its `pthread_internal_t`; `gettid`, `pthread_getattr_np`, `pthread_attr_*`, names and `/proc/self/task` agree. `ThreadReport.tid` is the kernel's thread id now.
 - **Local time** follows the device's zone or `TZ` in `localtime`, `mktime`, `tzset`, `tzname`; it was UTC. Today's rule of a zone is applied to all times. `sysconf` knows bionic's constants and gives `EINVAL` for others.

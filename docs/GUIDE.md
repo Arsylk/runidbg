@@ -47,7 +47,7 @@ runidbg-cli [--log-level <trace|debug|info|warn|error>] [--log-format <compact|j
 ### 2.1 创建模拟器、多后端、堆布局冻结与设备画像（`DeviceProfile`）
 ```javascript
 const emu = Emu.create({
-  backend: "unicorn",               // "unicorn"(全功能) | "dynarmic" | "kvm"(Linux) | "hypervisor"/"hyper"(macOS)
+  backend: "unicorn",               // "unicorn"(全功能) | "auto"(JIT，需要时自动转 unicorn) | "dynarmic" | "kvm"(Linux) | "hypervisor"/"hyper"(macOS)
   packageName: "com.example.app",
   searchPaths: ["./libs"],          // DT_NEEDED 依赖搜索路径
   hleAccel: true,                   // 默认 true，开启高频 libc/libm HLE 加速
@@ -353,7 +353,8 @@ let vm  = reader.analyze_vm(&VmAnalysisOptions::default());
 
 ### 8.3 多后端选型建议
 
-- **逆向分析 / 指令 Trace / GDB 调试 / 原生指令与内存 Hook** → 必须选择 **`unicorn`**（其余后端仅限仿真模式，调用上述接口会立即返回明确错误）。
+- **`auto`**（Linux x86-64）→ 以 Dynarmic JIT 运行，遇到原生 Hook、Trace、GDB、时间旅行录制或 `FPSR` 访问时，自动在当前指令处转到 Unicorn 继续执行（调用中途亦可），内存、寄存器与进程状态保持不变；其他平台等同 `unicorn`。
+- **逆向分析 / 指令 Trace / GDB 调试 / 原生指令与内存 Hook** → 必须选择 **`unicorn`** 或 **`auto`**（其余后端仅限仿真模式，调用上述接口会立即返回明确错误）。
 - **高吞吐算法计算 / 批量离线签名 / 多核 RPC 生产服务** → 优先选择 **`dynarmic`**（无签名限制、支持单进程无限多 Worker 并发）或硬件虚拟化 **`hypervisor`**（macOS Apple Silicon，需 `com.apple.security.hypervisor` 签名，单进程限 1 VM）/ **`kvm`**（Linux ARM64 `/dev/kvm`，支持单进程多 VM）。
 
 ---

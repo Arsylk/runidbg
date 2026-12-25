@@ -107,7 +107,7 @@ impl GdbServer {
         start_pc: u64,
         args: &[u64],
     ) -> Result<()> {
-        if !emu.backend_kind().supports_gdb() {
+        if !emu.use_unicorn()? {
             return Err(crate::error::EmuError::Backend(format!(
                 "当前后端 `{}` 仅支持仿真模式，不支持 GDB 调试模式（GDB 仅支持 `unicorn` 后端）",
                 emu.backend_kind()
@@ -132,7 +132,7 @@ impl GdbServer {
         start_pc: u64,
         args: &[u64],
     ) -> Result<()> {
-        if !emu.backend_kind().supports_gdb() {
+        if !emu.use_unicorn()? {
             return Err(crate::error::EmuError::Backend(format!(
                 "当前后端 `{}` 仅支持仿真模式，不支持 GDB 调试模式（GDB 仅支持 `unicorn` 后端）",
                 emu.backend_kind()
@@ -152,7 +152,7 @@ impl GdbServer {
 
     /// 绑定并启动“无损恢复” GDB RSP 会话（不改写已保存的 `PC`/`LR`/`SP`/`X0..X7`，适用于 `.rtape` 断点/函数体中段恢复调试）
     pub fn serve_resume(emu: &mut AndroidEmulator, listen_addr: &str) -> Result<()> {
-        if !emu.backend_kind().supports_gdb() {
+        if !emu.use_unicorn()? {
             return Err(crate::error::EmuError::Backend(format!(
                 "当前后端 `{}` 仅支持仿真模式，不支持 GDB 调试模式（GDB 仅支持 `unicorn` 后端）",
                 emu.backend_kind()
@@ -176,7 +176,7 @@ impl GdbServer {
         emu: &mut AndroidEmulator,
         listener: TcpListener,
     ) -> Result<()> {
-        if !emu.backend_kind().supports_gdb() {
+        if !emu.use_unicorn()? {
             return Err(crate::error::EmuError::Backend(format!(
                 "当前后端 `{}` 仅支持仿真模式，不支持 GDB 调试模式（GDB 仅支持 `unicorn` 后端）",
                 emu.backend_kind()

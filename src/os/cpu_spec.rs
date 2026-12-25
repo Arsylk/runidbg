@@ -2,7 +2,6 @@
 //! vector and the registers user space can read all take it from here, so that they agree.
 
 use super::{DeviceProfile, VirtualFs};
-use crate::backend::BackendKind;
 
 /// One CPU core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,26 +48,17 @@ fn bits(table: &[&str], names: &str) -> u64 {
     })
 }
 
-/// `(AT_HWCAP, AT_HWCAP2)` bits whose instructions `backend` runs.
+/// `(AT_HWCAP, AT_HWCAP2)` names whose instructions the emulator runs.
 ///
-/// Unicorn's `max` CPU model lacks SVE, DIT, unaligned atomics (`uscat`), i8mm and bf16. Pointer
+/// QEMU's `max` CPU lacks SVE, DIT, unaligned atomics (`uscat`), i8mm and bf16. Pointer
 /// authentication and BTI decode there, but as instructions without effect, so they are not
-/// advertised either. Dynarmic has none of the 8.1 to 8.4 integer extensions. KVM and
-/// Hypervisor.framework run on the host's CPU.
-fn executable(backend: BackendKind) -> (u64, u64) {
-    let (caps, caps2) = match backend {
-        BackendKind::Dynarmic => (
-            "fp asimd evtstrm aes pmull sha1 sha2 crc32 cpuid dcpop sha3 sm3 sm4 asimddp sha512",
-            "",
-        ),
-        _ => (
-            "fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt \
-             fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 asimdfhm ilrcpc flagm sb",
-            "dcpodp flagm2 frint",
-        ),
-    };
-    (bits(&HWCAP_NAMES, caps), bits(&HWCAP2_NAMES, caps2))
-}
+/// advertised either. What Dynarmic lacks, its interpreter runs. KVM and Hypervisor.framework run on
+/// the host's CPU.
+const EXECUTABLE: (&str, &str) = (
+    "fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc \
+     dcpop sha3 sm3 sm4 asimddp sha512 asimdfhm ilrcpc flagm sb",
+    "dcpodp flagm2 frint",
+);
 
 const fn core(midr: u32, max_khz: u32) -> CpuCore {
     CpuCore { midr, max_khz }
@@ -83,13 +73,8 @@ impl DeviceProfile {
         }
     }
 
-    /// The CPU of this device, with the features Unicorn runs.
+    /// The CPU of this device, with the features the emulator runs.
     pub fn cpu_spec(&self) -> CpuSpec {
-        self.cpu_spec_on(BackendKind::Unicorn)
-    }
-
-    /// The CPU of this device, with the features `backend` runs.
-    pub fn cpu_spec_on(&self, backend: BackendKind) -> CpuSpec {
         const V8_2: &str = "fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid \
                             asimdrdm lrcpc dcpop asimddp";
         const V9_0: &str = "fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid \
@@ -131,12 +116,11 @@ impl DeviceProfile {
         };
         let little = cores[0];
         cores.resize(self.cpu_cores.max(1) as usize, little);
-        let (run, run2) = executable(backend);
         CpuSpec {
             cores,
             counter_hz: self.counter_hz(),
-            hwcap: bits(&HWCAP_NAMES, caps) & run,
-            hwcap2: bits(&HWCAP2_NAMES, caps2) & run2,
+            hwcap: bits(&HWCAP_NAMES, caps) & bits(&HWCAP_NAMES, EXECUTABLE.0),
+            hwcap2: bits(&HWCAP2_NAMES, caps2) & bits(&HWCAP2_NAMES, EXECUTABLE.1),
         }
     }
 }
@@ -265,7 +249,5 @@ mod tests {
         assert_eq!((isar0 >> 20 & 15, isar0 >> 52 & 15), (2, 2));
         assert_eq!(g3.id_register(sysreg(3, 0, 0, 0, 0), 8), Some(0x411f_d4e0));
         assert_eq!(decode_mrs(0xd53b_e040), Some((CNTVCT_EL0, 0)));
-        let jit = DeviceProfile::pixel_8_pro().cpu_spec_on(BackendKind::Dynarmic);
-        assert_eq!(jit.id_register(sysreg(3, 0, 0, 6, 0), 0).unwrap() >> 20 & 15, 0);
     }
 }

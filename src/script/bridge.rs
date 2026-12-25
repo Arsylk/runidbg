@@ -85,6 +85,7 @@ fn with_unicorn_only<R>(
         .emus
         .get_mut(emu_id)
         .ok_or_else(|| throw_err(ctx, "无效的 emuId"))?;
+    entry.emu.use_unicorn().map_err(|e| throw_err(ctx, e))?;
     let kind = entry.emu.backend_kind();
     let uc = entry.emu.try_uc_mut().ok_or_else(|| {
         throw_err(
@@ -1174,6 +1175,7 @@ pub(super) fn register_native_bridge<'js>(
         Function::new(ctx.clone(), move || -> rquickjs::Result<Vec<String>> {
             Ok(BackendKind::compiled_backends()
                 .iter()
+                .chain([&BackendKind::Auto])
                 .map(|b| b.as_str().to_string())
                 .collect())
         })?,
@@ -1187,7 +1189,9 @@ pub(super) fn register_native_bridge<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'_>, emu_id: usize| -> rquickjs::Result<String> {
-                    let h = host.borrow();
+                    let h = host
+                        .try_borrow()
+                        .map_err(|_| throw_err(&ctx, "`emu.backend` cannot be read while guest code runs"))?;
                     let entry = h
                         .emus
                         .get(emu_id)
@@ -5342,7 +5346,7 @@ pub(super) fn register_native_bridge<'js>(
                         .emus
                         .get_mut(emu_id)
                         .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
-                    if !entry.emu.backend_kind().supports_trace() {
+                    if !entry.emu.use_unicorn().map_err(|e| throw_err(&ctx, e))? {
                         return Err(throw_err(
                             &ctx,
                             format!(
@@ -5535,7 +5539,7 @@ pub(super) fn register_native_bridge<'js>(
                         .emus
                         .get_mut(emu_id)
                         .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
-                    if !entry.emu.backend_kind().supports_trace() {
+                    if !entry.emu.use_unicorn().map_err(|e| throw_err(&ctx, e))? {
                         return Err(throw_err(
                             &ctx,
                             format!(

@@ -81,7 +81,7 @@ impl CpuContext {
             "[emu:ret_magic]",
             0,
         )?;
-        if uc.uses_svc_trampolines() {
+        if uc.kind().writes_svc_trampolines() {
             mem.write_u32(uc, RET_MAGIC_ADDR, ARM64_SVC_RET_INSN)?;
         }
 
@@ -112,13 +112,6 @@ impl CpuContext {
         uc: &mut B,
         mem: &mut MemoryManager,
     ) -> EmuResult<()> {
-        // 4 条 ARM64 机器码（32-bit 定长，小端序）：
-        //   0xD538_1040: mrs x0, cpacr_el1       ; 读取 CPACR_EL1 (op0=3, op1=0, CRn=1, CRm=0, op2=2) 到 X0
-        //   0xB26C_0400: orr x0, x0, #0x300000   ; 置位 FPEN[21:20] = 0b11 (sf=1, N=1, immr=44, imms=1)
-        //   0xD518_1040: msr cpacr_el1, x0       ; 写回 CPACR_EL1
-        //   0xD503_3FDF: isb                     ; 指令同步屏障，确保系统寄存器生效
-        const ENABLE_NEON_INSNS: [u32; 4] = [0xD538_1040, 0xB26C_0400, 0xD518_1040, 0xD503_3FDF];
-
         let mut code = [0u8; 16];
         for (i, insn) in ENABLE_NEON_INSNS.iter().enumerate() {
             code[i * 4..(i + 1) * 4].copy_from_slice(&insn.to_le_bytes());
@@ -137,6 +130,16 @@ impl CpuContext {
         )?;
         mem.write(uc, stub, &[0; 16])?;
         uc.flush_cache(stub, stub + PAGE_SIZE)
+    }
+
+    /// [`Self::enable_neon_fp`] for a CPU that gets its memory only afterwards.
+    pub(crate) fn enable_neon_fp_alone<B: CpuBackend + ?Sized>(uc: &mut B) -> EmuResult<()> {
+        let code: Vec<u8> = ENABLE_NEON_INSNS.iter().flat_map(|i| i.to_le_bytes()).collect();
+        uc.mem_map(0, PAGE_SIZE, Prot::READ | Prot::EXEC)?;
+        uc.mem_write(0, &code)?;
+        uc.run_simple(0, code.len() as u64, 0, ENABLE_NEON_INSNS.len())?;
+        uc.flush_cache(0, PAGE_SIZE)?;
+        uc.mem_unmap(0, PAGE_SIZE)
     }
 
     /// 映射并填充 Android 10–12 Bionic TLS 块，并写入 `TPIDR_EL0` 系统寄存器
@@ -187,7 +190,7 @@ impl CpuContext {
         uc: &mut B,
         mem: &MemoryManager,
     ) -> EmuResult<()> {
-        let insn: u32 = if uc.uses_svc_trampolines() {
+        let insn: u32 = if uc.kind().writes_svc_trampolines() {
             ARM64_SVC_RET_INSN
         } else {
             0xD65F_03C0 // RET
@@ -273,6 +276,14 @@ impl CpuContext {
         snapshot.restore(uc)
     }
 }
+
+/// 4 条 ARM64 机器码（32-bit 定长，小端序）：
+pub(crate) const ENABLE_NEON_INSNS: [u32; 4] = [
+    0xD538_1040, // mrs x0, cpacr_el1       ; 读取 CPACR_EL1 (op0=3, op1=0, CRn=1, CRm=0, op2=2) 到 X0
+    0xB26C_0400, // orr x0, x0, #0x300000   ; 置位 FPEN[21:20] = 0b11 (sf=1, N=1, immr=44, imms=1)
+    0xD518_1040, // msr cpacr_el1, x0       ; 写回 CPACR_EL1
+    0xD503_3FDF, // isb                     ; 指令同步屏障，确保系统寄存器生效
+];
 
 /// Answers the clock and identity registers of a Unicorn CPU from the state of the emulated process
 /// ([`crate::os::VirtualFs::read_sysreg`]), instead of the host's clock and QEMU's CPU model.

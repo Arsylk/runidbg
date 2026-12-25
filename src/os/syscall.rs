@@ -306,6 +306,15 @@ where
 {
     let hook_id = uc.add_intr_hook(move |uc, intno| {
         if intno != ARM64_EXCP_SWI {
+            // Unicorn takes it for handled and would run the same instruction forever.
+            let what = match intno {
+                1 => "SIGILL: undefined instruction".to_string(),
+                4 => "SIGBUS: unaligned access".to_string(),
+                7 => "SIGTRAP: breakpoint instruction".to_string(),
+                other => format!("CPU exception {other}"),
+            };
+            get_state(uc.get_data_mut()).1.process.fatal = Some(what);
+            let _ = uc.emu_stop();
             return;
         }
 

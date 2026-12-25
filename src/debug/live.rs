@@ -478,7 +478,7 @@ impl AndroidEmulator {
     /// everything this emulator runs. Only on the `unicorn` backend.
     pub fn listen_for_gdb(&mut self, addr: &str, options: GdbOptions) -> Result<SocketAddr> {
         anyhow::ensure!(
-            self.backend_kind().supports_gdb(),
+            self.use_unicorn()?,
             "gdb needs the `unicorn` backend, not `{}`",
             self.backend_kind()
         );
