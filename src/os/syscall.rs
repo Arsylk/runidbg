@@ -1255,12 +1255,13 @@ where
             let how = args[1] as i32;
             get_state(uc.get_data_mut()).1.net.shutdown(fd, how)
         }
-        // 反调试对抗：`ptrace(PTRACE_TRACEME, ...)` 伪装未被任何调试器附加，直接返回 0
+        // The parent becomes the tracer, which works once. Nobody traces for real, and
+        // `/proc/self/status` does not say so either: apps look there for a debugger.
         SYS_PTRACE => {
-            if let (0, Some(child)) =
-                (args[0], &mut get_state(uc.get_data_mut()).1.process.child)
-            {
-                child.traced = true;
+            const PTRACE_TRACEME: u64 = 0;
+            let process = &mut get_state(uc.get_data_mut()).1.process;
+            if args[0] == PTRACE_TRACEME && std::mem::replace(&mut process.traceme, true) {
+                return EPERM;
             }
             0
         }

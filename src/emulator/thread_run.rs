@@ -409,28 +409,7 @@ impl AndroidEmulator {
             outcome,
             wall_us: active.started.elapsed().as_micros() as u64,
         };
-        if report.outcome.is_finished() {
-            tracing::info!(target: "runidbg::thread", "thread run: {report}");
-        } else {
-            tracing::warn!(target: "runidbg::thread", "thread abandoned: {report}");
-        }
-        self.engine
-            .get_data()
-            .vfs
-            .breadcrumbs()
-            .push(format!("[THREAD] {report}"));
-        if let Ok(path) = std::env::var(THREAD_TRACE_ENV) {
-            if !path.is_empty() {
-                if let Ok(mut f) = std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&path)
-                {
-                    let _ = writeln!(f, "{report}");
-                }
-            }
-        }
-        self.threads.reports.push(report.clone());
+        self.record_thread(report.clone());
         Ok(report)
     }
 
@@ -583,6 +562,23 @@ impl AndroidEmulator {
         self.engine.get_data_mut().vfs.end_thread_state(tid);
     }
 
+    /// Reports how a thread ended: in the log, a crash report and the file of `THREAD_TRACE_ENV`.
+    fn record_thread(&mut self, report: ThreadReport) {
+        if report.outcome.is_finished() {
+            tracing::info!(target: "runidbg::thread", "thread run: {report}");
+        } else {
+            tracing::warn!(target: "runidbg::thread", "thread abandoned: {report}");
+        }
+        self.engine.get_data().vfs.breadcrumbs().push(format!("[THREAD] {report}"));
+        if let Some(path) = std::env::var_os(THREAD_TRACE_ENV).filter(|p| !p.is_empty()) {
+            let file = std::fs::OpenOptions::new().create(true).append(true).open(path);
+            if let Ok(mut f) = file {
+                let _ = writeln!(f, "{report}");
+            }
+        }
+        self.threads.reports.push(report);
+    }
+
     fn finish_active_coop_worker(
         &mut self,
         tid: u32,
@@ -615,7 +611,7 @@ impl AndroidEmulator {
                 .finish_thread(tid, retval),
         };
         self.apply_coop_exit_effects(tid, effects);
-        self.threads.reports.push(ThreadReport {
+        self.record_thread(ThreadReport {
             tid: tid.into(),
             start_routine,
             arg,

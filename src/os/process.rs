@@ -88,8 +88,6 @@ pub(crate) struct ForkRequest {
 /// What the kernel knows of the child while it runs.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ChildRun {
-    /// It called `ptrace(PTRACE_TRACEME)`.
-    pub traced: bool,
     /// Its statuses, once it has ended or stopped for its tracer.
     pub ended: Option<Vec<i32>>,
 }
@@ -136,6 +134,8 @@ pub struct ProcessState {
     pub(crate) fork_request: Option<ForkRequest>,
     /// Set while the guest code that runs is a forked child.
     pub(crate) child: Option<ChildRun>,
+    /// It called `ptrace(PTRACE_TRACEME)`.
+    pub(crate) traceme: bool,
 }
 
 impl Default for ProcessState {
@@ -161,6 +161,7 @@ impl Default for ProcessState {
             children: Vec::new(),
             fork_request: None,
             child: None,
+            traceme: false,
         }
     }
 }
@@ -181,7 +182,7 @@ impl ProcessState {
 
     /// The process that runs becomes another program. A traced one stops for its tracer first.
     pub(crate) fn child_execs(&mut self) -> bool {
-        let traced = self.child.as_ref().is_some_and(|c| c.traced);
+        let traced = self.traceme;
         self.end_child(if traced { vec![stopped_by(SIGTRAP), 0] } else { vec![0] })
     }
 
@@ -191,7 +192,7 @@ impl ProcessState {
         if IGNORED.contains(&signo) {
             return false;
         }
-        let traced = self.child.as_ref().is_some_and(|c| c.traced);
+        let traced = self.traceme;
         self.end_child(if (traced && signo != 9) || STOPS.contains(&signo) {
             vec![stopped_by(signo), 0]
         } else {

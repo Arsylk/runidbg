@@ -398,6 +398,10 @@ fn forked_children_run_and_leave_the_parent_alone() {
             assert_eq!(g.bytes(b + 0x40, 10), b"from child");
             assert_eq!((g.libc("close", &[r]), g.libc("close", &[w])), (0, 0));
         }
+        // A process can be traced once, whatever its children did.
+        assert_eq!(g.both("ptrace", nr::SYS_PTRACE, &[1, 0, 0, 0]), 0);
+        assert_eq!(g.libc("ptrace", &[0, 0, 0, 0]), 0);
+        assert_eq!(g.both("ptrace", nr::SYS_PTRACE, &[0, 0, 0, 0]), -1);
         // The stopped children still have to end.
         assert!(g.libc("waitpid", &[u64::MAX, b, 0]) > 0);
         assert_eq!(g.i32(b), 0);

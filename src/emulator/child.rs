@@ -41,6 +41,7 @@ impl AndroidEmulator {
         (vfs.pid, vfs.ppid, vfs.tid) = (fork.pid, ids.0, fork.pid);
         vfs.process.children.clear();
         vfs.process.child = Some(ChildRun::default());
+        vfs.process.traceme = false;
 
         let mut child = parent.clone();
         child.x[0] = 0;
@@ -53,6 +54,7 @@ impl AndroidEmulator {
 
         let state = self.engine.get_data_mut();
         let run = state.vfs.process.child.take().unwrap_or_default();
+        let traced = state.vfs.process.traceme;
         let statuses = match (run.ended, &ran) {
             (Some(statuses), _) => statuses,
             (None, Err(_)) => vec![SIGSEGV],
@@ -80,7 +82,7 @@ impl AndroidEmulator {
         state.vfs.breadcrumbs().push(format!("[fork] child {} gives {statuses:x?}", fork.pid));
         if let Some(c) = state.vfs.process.children.iter_mut().find(|c| c.pid == fork.pid) {
             c.statuses = statuses;
-            c.traced = run.traced;
+            c.traced = traced;
         }
         self.cpu = cpu;
         self.last_crash = last_crash;
