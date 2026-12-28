@@ -541,6 +541,26 @@ where
     }
 }
 
+/// Why the kernel does not map the generated files of procfs and sysfs. Files of a process, of
+/// `/proc/sys` and of sysfs have no `mmap` operation; the other files of `/proc` share one that
+/// fails. `path` is the opened file, so `/proc/self/exe` is already the program.
+fn unmappable(path: &str) -> Option<i64> {
+    use super::procfs::{is_below, EIO};
+    // selinuxfs lets libselinux map its status page.
+    if is_below(path, "/sys") && !is_below(path, "/sys/fs/selinux") {
+        return Some(ENODEV);
+    }
+    let rest = path.strip_prefix("/proc/")?;
+    let (first, inner) = rest.split_once('/').unwrap_or((rest, ""));
+    let of_process = matches!(first, "self" | "thread-self") || first.parse::<u32>().is_ok();
+    let inner = match inner.strip_prefix("task/").and_then(|t| t.split_once('/')) {
+        Some((_, inner)) => inner,
+        None => inner,
+    };
+    let net = first == "net" || (of_process && is_below(inner, "net"));
+    Some(if (of_process || first == "sys") && !net { ENODEV } else { EIO })
+}
+
 /// `mmap(addr, length, prot, flags, fd, offset)`.
 fn map_memory<B, D, F>(uc: &mut B, get_state: &mut F, args: [u64; 6]) -> Result<i64, i64>
 where
@@ -585,6 +605,9 @@ where
             .collect();
         for (addr, b) in shared {
             write_back(uc, get_state, addr, &b, b.len);
+        }
+        if let Some(e) = unmappable(path) {
+            return Err(e);
         }
         let (_, vfs) = get_state(uc.get_data_mut());
         // Directories and the like cannot be mapped.

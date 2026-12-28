@@ -291,3 +291,36 @@ fn local_time_is_the_one_of_the_device() {
         assert_eq!((g.i32(tm + 8), g.string(g.u64(tm + 48))), (0, "UTC".into()));
     }
 }
+
+/// Generated files cannot be mapped, whatever a caller put into them. Regular files can.
+#[test]
+fn procfs_and_sysfs_files_cannot_be_mapped() {
+    const ENODEV: i64 = -19;
+    const EIO: i64 = -5;
+    for mut g in guests() {
+        for path in ["/proc/self/status", "/proc/cpuinfo", "/data/local/tmp/plain"] {
+            g.emu.vfs_mut().add_overlay_file(path, b"mine\n".to_vec());
+        }
+        let name = g.buf + 0x800;
+        for (path, error) in [
+            ("/proc/self/status", Some(ENODEV)),
+            ("/proc/self/maps", Some(ENODEV)),
+            ("/proc/self/task/10420/stat", Some(ENODEV)),
+            ("/sys/devices/system/cpu/possible", Some(ENODEV)),
+            ("/proc/cpuinfo", Some(EIO)),
+            ("/data/local/tmp/plain", None),
+        ] {
+            g.put(name, format!("{path}\0").as_bytes());
+            let fd = g.libc("open", &[name, 0, 0]);
+            assert!(fd >= 0, "{path}: {fd}");
+            let args = [0, 0x1000, 1, 2, fd as u64, 0];
+            match error {
+                Some(e) => assert_eq!(g.both("mmap", nr::SYS_MMAP, &args), e, "{path}"),
+                None => {
+                    let at = g.libc("mmap", &args);
+                    assert_eq!(g.bytes(at as u64, 5), b"mine\n", "{path}");
+                }
+            }
+        }
+    }
+}
