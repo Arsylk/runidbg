@@ -898,6 +898,13 @@ fn debug_gdb_command(args: &[String]) -> Result<()> {
         "[runidbg-gdb] 已加载 {} (base=0x{:016x}, size=0x{:x})",
         module.name, module.base_addr, module.image_size
     );
+    let host_path = so_path.canonicalize().unwrap_or(so_path);
+    eprintln!(
+        "[runidbg-gdb] 符号: gdb -iex 'set solib-search-path {}' -ex 'target extended-remote {listen_addr}'，或连接后执行: add-symbol-file \"{}\" -o 0x{:x}",
+        host_path.parent().unwrap_or(&host_path).display(),
+        host_path.display(),
+        module.base_addr
+    );
     let java_vm = [emu.jni().java_vm_ptr(), 0];
     let args: &[u64] = if target == "JNI_OnLoad" { &java_vm } else { &[] };
     runidbg_arm64_emu_tracer::debug::GdbServer::serve(&mut emu, &listen_addr, start_pc, args)

@@ -6,11 +6,13 @@ use std::sync::{Arc, Mutex};
 use anyhow::{anyhow, Context, Result};
 use unicorn_engine::RegisterARM64;
 
+use super::live::library_list;
 use crate::cpu::RET_MAGIC_ADDR;
 use crate::emulator::AndroidEmulator;
+use crate::snapshot::EmuSnapshot;
 use crate::timetravel::{TimeTravelPlayer, TimeTravelStop, WatchKind, Watchpoint};
 
-pub(super) const AARCH64_TARGET_XML: &str = r#"<?xml version="1.0"?>
+const AARCH64_TARGET_XML: &str = r#"<?xml version="1.0"?>
 <!DOCTYPE target SYSTEM "gdb-target.dtd">
 <target version="1.0">
   <architecture>aarch64</architecture>
@@ -97,10 +99,53 @@ const CORE_REGS: [RegisterARM64; 34] = [
 /// - Guest 内存读写 (`m`/`M`)
 /// - 软件/硬件断点 (`Z0`/`z0`/`Z1`/`z1`)
 /// - 单步执行 (`s`) 与继续执行 (`c`)
+/// - 函数返回后重新运行 (`vRun`，即 `extended-remote` 下的 gdb `run`；或 `monitor restart`)
+/// - 已加载模块列表 (`qXfer:libraries`)，gdb 据此自动重定位符号
 pub struct GdbServer;
 
+/// 一次调试目标的状态，跨多个客户端连接保留
+struct Target {
+    /// 入口处的完整快照；捕获失败时为 `None`，此时不支持重新运行
+    entry: Option<EmuSnapshot>,
+    /// 函数已返回，gdb 眼中进程已退出
+    exited: bool,
+}
+
+impl Target {
+    fn new(emu: &AndroidEmulator) -> Self {
+        Self {
+            entry: emu.capture_snapshot().ok(),
+            exited: false,
+        }
+    }
+
+    /// 回到入口状态（寄存器、可写内存、堆、JNI 引用与 FD 表）
+    fn restart(&mut self, emu: &mut AndroidEmulator) -> bool {
+        let restored = self
+            .entry
+            .as_ref()
+            .is_some_and(|entry| emu.restore_snapshot(entry).is_ok());
+        self.exited &= !restored;
+        restored
+    }
+
+    fn stop_reply(&mut self, reply: String) -> String {
+        self.exited |= reply == "W00";
+        reply
+    }
+}
+
+/// 客户端连接如何结束
+#[derive(PartialEq, Eq)]
+enum SessionEnd {
+    /// 断开或 detach：目标保留，可再次连接
+    Detached,
+    /// gdb `kill`：结束服务
+    Killed,
+}
+
 impl GdbServer {
-    /// 绑定指定 TCP 地址，等待首个调试器连入并进入交互调试循环
+    /// 绑定指定 TCP 地址并服务调试器：断开后保留现场等待下一个连接，直到 gdb `kill`
     pub fn serve(
         emu: &mut AndroidEmulator,
         listen_addr: &str,
@@ -122,7 +167,27 @@ impl GdbServer {
             pc = format_args!("0x{start_pc:016x}"),
             "等待 GDB/IDA 调试器连入"
         );
-        Self::serve_listener(emu, listener, start_pc, args)
+        prepare_call(emu, start_pc, args)?;
+        Self::serve_clients(emu, &listener)
+    }
+
+    fn serve_clients(emu: &mut AndroidEmulator, listener: &TcpListener) -> Result<()> {
+        let mut target = Target::new(emu);
+        loop {
+            let (stream, peer) = listener.accept().context("接收 GDB 客户端连接失败")?;
+            // 上一个客户端已跑到函数返回：新连接从入口重新开始
+            if target.exited {
+                target.restart(emu);
+            }
+            match Self::handle_client(emu, &mut target, stream) {
+                Ok(SessionEnd::Killed) => return Ok(()),
+                Ok(SessionEnd::Detached) => {}
+                Err(e) => {
+                    tracing::warn!(target: "runidbg::gdb", %peer, error = %e, "GDB 连接异常断开");
+                }
+            }
+            tracing::info!(target: "runidbg::gdb", %peer, "GDB 已断开，等待重新连接");
+        }
     }
 
     /// 使用已绑定的 `TcpListener` 启动单次 GDB RSP 调试会话（重置调用帧 `X0..X7` / `LR=RET_MAGIC_ADDR` / `PC=start_pc`）
@@ -139,15 +204,8 @@ impl GdbServer {
             ))
             .into());
         }
-        // 准备调用寄存器（X0..X7, LR=RET_MAGIC_ADDR, PC=start_pc）
-        for (idx, &val) in args.iter().take(8).enumerate() {
-            emu.uc_mut().reg_write(CORE_REGS[idx], val)?;
-        }
-        emu.uc_mut().reg_write(RegisterARM64::LR, RET_MAGIC_ADDR)?;
-        emu.uc_mut().reg_write(RegisterARM64::PC, start_pc)?;
-
-        let (stream, _peer) = listener.accept().context("接收 GDB 客户端连接失败")?;
-        Self::handle_client(emu, stream)
+        prepare_call(emu, start_pc, args)?;
+        Self::serve_listener_resume(emu, listener)
     }
 
     /// 绑定并启动“无损恢复” GDB RSP 会话（不改写已保存的 `PC`/`LR`/`SP`/`X0..X7`，适用于 `.rtape` 断点/函数体中段恢复调试）
@@ -168,10 +226,10 @@ impl GdbServer {
             pc = format_args!("0x{pc:016x}"),
             "等待 GDB/IDA 调试器连入（无损恢复模式）"
         );
-        Self::serve_listener_resume(emu, listener)
+        Self::serve_clients(emu, &listener)
     }
 
-    /// 使用已绑定的 `TcpListener` 启动无损恢复 GDB RSP 调试会话（保留当前所有寄存器，便于测试 `127.0.0.1:0`）
+    /// 使用已绑定的 `TcpListener` 启动单次无损恢复 GDB RSP 调试会话（保留当前所有寄存器，便于测试 `127.0.0.1:0`）
     pub fn serve_listener_resume(
         emu: &mut AndroidEmulator,
         listener: TcpListener,
@@ -183,8 +241,9 @@ impl GdbServer {
             ))
             .into());
         }
+        let mut target = Target::new(emu);
         let (stream, _peer) = listener.accept().context("接收 GDB 客户端连接失败")?;
-        Self::handle_client(emu, stream)
+        Self::handle_client(emu, &mut target, stream).map(|_| ())
     }
 
     /// 绑定并启动二期时间旅行 GDB RSP 调试会话（支持 `bs` 反向单步、`bc` 反向继续、`Z2/Z3/Z4` 反向观察点与 `monitor seek/info/rw`）
@@ -204,7 +263,17 @@ impl GdbServer {
             pc = format_args!("0x{pc:016x}"),
             "等待 GDB/IDA 调试器连入（时间旅行模式: 支持 rs/rc/watch/monitor seek）"
         );
-        Self::serve_listener_time_travel(player, listener)
+        loop {
+            let (stream, peer) = listener.accept().context("接收时间旅行 GDB 客户端连接失败")?;
+            match Self::handle_time_travel_client(player, stream) {
+                Ok(SessionEnd::Killed) => return Ok(()),
+                Ok(SessionEnd::Detached) => {}
+                Err(e) => {
+                    tracing::warn!(target: "runidbg::gdb", %peer, error = %e, "GDB 连接异常断开");
+                }
+            }
+            tracing::info!(target: "runidbg::gdb", %peer, "GDB 已断开，等待重新连接");
+        }
     }
 
     /// 使用已绑定的 `TcpListener` 启动时间旅行 GDB RSP 会话（便于测试 `127.0.0.1:0`）
@@ -213,13 +282,13 @@ impl GdbServer {
         listener: TcpListener,
     ) -> Result<()> {
         let (stream, _peer) = listener.accept().context("接收时间旅行 GDB 客户端连接失败")?;
-        Self::handle_time_travel_client(player, stream)
+        Self::handle_time_travel_client(player, stream).map(|_| ())
     }
 
     fn handle_time_travel_client(
         player: &mut TimeTravelPlayer,
         mut stream: TcpStream,
-    ) -> Result<()> {
+    ) -> Result<SessionEnd> {
         let mut reader = BufReader::new(stream.try_clone()?);
         let mut no_ack = false;
         let mut sw_breakpoints: HashSet<u64> = HashSet::new();
@@ -277,7 +346,7 @@ impl GdbServer {
                     r
                 }
                 p if p.starts_with("Z0,") => {
-                    if let Some(addr) = parse_bp_addr(&p[3..]) {
+                    if let Some(addr) = parse_mapped_bp(player.emu(), &p[3..]) {
                         sw_breakpoints.insert(addr);
                         "OK".to_string()
                     } else {
@@ -285,7 +354,7 @@ impl GdbServer {
                     }
                 }
                 p if p.starts_with("Z1,") => {
-                    if let Some(addr) = parse_bp_addr(&p[3..]) {
+                    if let Some(addr) = parse_mapped_bp(player.emu(), &p[3..]) {
                         hw_breakpoints.insert(addr);
                         "OK".to_string()
                     } else {
@@ -394,17 +463,21 @@ impl GdbServer {
                     send_rsp_packet(&mut stream, "OK")?;
                     break;
                 }
-                "k" => break,
+                "k" => return Ok(SessionEnd::Killed),
                 _ => String::new(),
             };
 
             send_rsp_packet(&mut stream, &resp)?;
         }
 
-        Ok(())
+        Ok(SessionEnd::Detached)
     }
 
-    fn handle_client(emu: &mut AndroidEmulator, mut stream: TcpStream) -> Result<()> {
+    fn handle_client(
+        emu: &mut AndroidEmulator,
+        target: &mut Target,
+        mut stream: TcpStream,
+    ) -> Result<SessionEnd> {
         let mut reader = BufReader::new(stream.try_clone()?);
         let mut no_ack = false;
         let breakpoints: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(HashSet::new()));
@@ -416,16 +489,35 @@ impl GdbServer {
             }
 
             let resp = match pkt.as_str() {
+                "?" if target.exited => "W00".to_string(),
                 "?" => "S05".to_string(),
+                "!" => "OK".to_string(),
                 "QStartNoAckMode" => {
                     no_ack = true;
                     "OK".to_string()
                 }
                 p if p.starts_with("qSupported") => {
-                    "PacketSize=1000;QStartNoAckMode+;qXfer:features:read+".to_string()
+                    "PacketSize=1000;QStartNoAckMode+;qXfer:features:read+;qXfer:libraries:read+"
+                        .to_string()
                 }
                 p if p.starts_with("qXfer:features:read:target.xml:") => {
-                    handle_xfer_xml(&p["qXfer:features:read:target.xml:".len()..])
+                    xfer_part(&bare_target_xml(), &p["qXfer:features:read:target.xml:".len()..])
+                }
+                p if p.starts_with("qXfer:libraries:read::") => {
+                    xfer_part(&library_list(emu), &p["qXfer:libraries:read::".len()..])
+                }
+                p if p.starts_with("qRcmd,") => handle_monitor_cmd(emu, target, &p["qRcmd,".len()..]),
+                // 程序名与参数固定，忽略 gdb 给出的内容
+                p if p.starts_with("vRun;") => {
+                    if target.restart(emu) { "S05" } else { "E01" }.to_string()
+                }
+                p if p.starts_with("vKill;") => {
+                    target.exited = true;
+                    "OK".to_string()
+                }
+                p if p.starts_with("qAttached") => "1".to_string(),
+                "qC" | "qfThreadInfo" if target.exited => {
+                    if pkt == "qC" { "" } else { "l" }.to_string()
                 }
                 "qC" => "QC1".to_string(),
                 "qfThreadInfo" => "m1".to_string(),
@@ -441,7 +533,7 @@ impl GdbServer {
                 p if p.starts_with('m') => read_mem_hex(emu, &p[1..]),
                 p if p.starts_with('M') => write_mem_hex(emu, &p[1..]),
                 p if p.starts_with("Z0,") || p.starts_with("Z1,") => {
-                    if let Some(addr) = parse_bp_addr(&p[3..]) {
+                    if let Some(addr) = parse_mapped_bp(emu, &p[3..]) {
                         if let Ok(mut bps) = breakpoints.lock() {
                             bps.insert(addr);
                         }
@@ -460,21 +552,63 @@ impl GdbServer {
                         "E01".to_string()
                     }
                 }
-                "s" => step_once(emu),
-                "c" => continue_exec(emu, &breakpoints),
+                "s" => target.stop_reply(step_once(emu)),
+                "c" => target.stop_reply(continue_exec(emu, &breakpoints)),
                 "D" => {
                     send_rsp_packet(&mut stream, "OK")?;
                     break;
                 }
-                "k" => break,
+                "k" => return Ok(SessionEnd::Killed),
                 _ => String::new(),
             };
 
             send_rsp_packet(&mut stream, &resp)?;
         }
 
-        Ok(())
+        Ok(SessionEnd::Detached)
     }
+}
+
+/// 准备调用寄存器（X0..X7, LR=RET_MAGIC_ADDR, PC=start_pc）
+fn prepare_call(emu: &mut AndroidEmulator, start_pc: u64, args: &[u64]) -> Result<()> {
+    for (idx, &val) in args.iter().take(8).enumerate() {
+        emu.uc_mut().reg_write(CORE_REGS[idx], val)?;
+    }
+    emu.uc_mut().reg_write(RegisterARM64::LR, RET_MAGIC_ADDR)?;
+    emu.uc_mut().reg_write(RegisterARM64::PC, start_pc)?;
+    Ok(())
+}
+
+fn handle_monitor_cmd(emu: &mut AndroidEmulator, target: &mut Target, hex_cmd: &str) -> String {
+    let Ok(bytes) = decode_hex(hex_cmd) else {
+        return "E01".to_string();
+    };
+    let msg = match String::from_utf8_lossy(&bytes).trim() {
+        "info" => {
+            let reg = |r| emu.uc().reg_read(r).unwrap_or(0);
+            let mut out = format!(
+                "{} pc=0x{:x} x0=0x{:x}\n",
+                if target.exited { "returned" } else { "stopped" },
+                reg(RegisterARM64::PC),
+                reg(RegisterARM64::X0)
+            );
+            for m in emu.linker().all_modules() {
+                out.push_str(&format!("0x{:x} {}\n", m.base_addr, m.name));
+            }
+            out
+        }
+        "restart" if target.restart(emu) => {
+            "Back at the entry point. Run `maintenance flush register-cache` to see it.\n".to_string()
+        }
+        "restart" => "Restart is not available for this target\n".to_string(),
+        _ => "Usage: monitor info | monitor restart\n".to_string(),
+    };
+    encode_hex(msg.as_bytes())
+}
+
+/// 无操作系统的目标描述：gdb 改用 `qXfer:libraries` 而非 Linux `link_map` 获取模块
+pub(super) fn bare_target_xml() -> String {
+    AARCH64_TARGET_XML.replace("</architecture>", "</architecture><osabi>none</osabi>")
 }
 
 fn read_rsp_packet(reader: &mut BufReader<TcpStream>) -> Result<Option<String>> {
@@ -593,7 +727,7 @@ pub(super) fn read_single_reg_hex(emu: &AndroidEmulator, idx_hex: &str) -> Strin
         return "E01".to_string();
     };
     let Some(&reg) = CORE_REGS.get(idx) else {
-        return "0000000000000000".to_string();
+        return "E01".to_string();
     };
     let Ok(val) = emu.uc().reg_read(reg) else {
         return "E02".to_string();
@@ -674,6 +808,11 @@ pub(super) fn write_mem_hex(emu: &mut AndroidEmulator, spec: &str) -> String {
 pub(super) fn parse_bp_addr(spec: &str) -> Option<u64> {
     let addr_hex = spec.split(',').next()?;
     u64::from_str_radix(addr_hex, 16).ok()
+}
+
+/// 断点地址；所在内存未映射时为 `None`，由 gdb 报告插入失败而不是静默错过断点
+pub(super) fn parse_mapped_bp(emu: &AndroidEmulator, spec: &str) -> Option<u64> {
+    parse_bp_addr(spec).filter(|&addr| emu.uc().mem_read(addr, &mut [0u8; 4]).is_ok())
 }
 
 fn parse_wp_spec(spec: &str) -> Option<(u64, u64)> {

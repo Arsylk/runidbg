@@ -289,6 +289,14 @@ emu.load("./libs/libfoo.so"); // 到达断点后打印可直接粘贴的 gdb 连
 
 支持标准 ARM64 GDB Remote Serial Protocol，可直接用 `gdb-multiarch` / `pwndbg` / IDA Pro / Binary Ninja 连接：`target remote 127.0.0.1:1234`。
 
+`runidbg-cli debug` 会话：
+
+- 调试器断开或 `detach` 后现场保留，可再次连接；`kill`（或 Ctrl-C）结束进程。`--tape` 时间旅行模式同样可重连。
+- 函数返回后，用 `target extended-remote` 连接时可直接 `run` 从入口重新执行；重新连接也会回到入口。寄存器、可写内存、堆、JNI 引用与 FD 表恢复到入口快照，之后新建的映射和文件内容保留。
+- `monitor info` 显示 PC、`x0`（返回值）与各模块基址；`monitor restart` 随时回到入口，之后需执行 `maintenance flush register-cache`。
+- 设置 `solib-search-path` 后 gdb 会按模块基址自动加载符号；也可按启动日志提示执行 `add-symbol-file <lib.so> -o <base>`。
+- 在未映射地址下断点会报错（`E01`），不再静默接受。
+
 ---
 
 ## 7. Rust 库嵌入用法

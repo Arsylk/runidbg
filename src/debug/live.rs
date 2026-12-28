@@ -17,8 +17,8 @@ use anyhow::{Context, Result};
 use unicorn_engine::{uc_error, RegisterARM64, UcHookId};
 
 use super::gdbstub::{
-    parse_bp_addr, read_all_regs_hex, read_mem_hex, read_single_reg_hex, send_rsp_packet,
-    write_all_regs_hex, write_mem_hex, write_single_reg_hex, xfer_part, AARCH64_TARGET_XML,
+    bare_target_xml, parse_bp_addr, parse_mapped_bp, read_all_regs_hex, read_mem_hex, read_single_reg_hex, send_rsp_packet,
+    write_all_regs_hex, write_mem_hex, write_single_reg_hex, xfer_part,
 };
 use crate::cpu::RET_MAGIC_ADDR;
 use crate::emulator::AndroidEmulator;
@@ -288,7 +288,10 @@ impl LiveGdb {
 
     fn answer(&mut self, emu: &mut AndroidEmulator, packet: &str) -> String {
         let done = |ok: bool| if ok { "OK" } else { "E01" }.to_string();
-        if let Some(at) = strip_any(packet, &["Z0,", "Z1,"]).and_then(parse_bp_addr) {
+        if let Some(spec) = strip_any(packet, &["Z0,", "Z1,"]) {
+            let Some(at) = parse_mapped_bp(emu, spec) else {
+                return done(false);
+            };
             self.insert(emu, at);
             return done(at == RET_MAGIC_ADDR || self.hooks.contains_key(&at));
         }
@@ -297,9 +300,7 @@ impl LiveGdb {
             return done(true);
         }
         if let Some(part) = packet.strip_prefix("qXfer:features:read:target.xml:") {
-            // Without an OS, gdb asks the target for its libraries instead of a Linux `link_map`.
-            let xml = AARCH64_TARGET_XML.replace("</architecture>", "</architecture><osabi>none</osabi>");
-            return xfer_part(&xml, part);
+            return xfer_part(&bare_target_xml(), part);
         }
         if let Some(part) = packet.strip_prefix("qXfer:libraries:read::") {
             return xfer_part(&library_list(emu), part);
@@ -457,7 +458,7 @@ fn locate(emu: &AndroidEmulator, pc: u64) -> String {
         )
 }
 
-fn library_list(emu: &AndroidEmulator) -> String {
+pub(super) fn library_list(emu: &AndroidEmulator) -> String {
     let escape = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
     let mut names = HashSet::new();
     let mut out = String::from("<library-list>");
