@@ -196,6 +196,7 @@ pub enum HleBuiltin {
     PthreadSelf,
     PthreadOnce,
     PthreadKeyCreate,
+    PthreadKeyDelete,
     PthreadSetSpecific,
     PthreadGetSpecific,
     PthreadCreate,
@@ -209,6 +210,38 @@ pub enum HleBuiltin {
     PthreadGetname,
     PthreadGetattr,
     PthreadAttr(PthreadAttrOp),
+    PthreadMutexInit,
+    PthreadMutexLock,
+    PthreadMutexTrylock,
+    PthreadMutexUnlock,
+    PthreadMutexDestroy,
+    PthreadMutexattrInit,
+    PthreadMutexattrSettype,
+    PthreadMutexattrDestroy,
+    PthreadCondInit,
+    PthreadCondWait,
+    PthreadCondTimedwait,
+    PthreadCondSignal,
+    PthreadCondBroadcast,
+    PthreadCondDestroy,
+    PthreadCondattrInit,
+    PthreadCondattrSetclock,
+    PthreadCondattrGetclock,
+    PthreadCondattrDestroy,
+    PthreadRwlockInit,
+    PthreadRwlockRdlock,
+    PthreadRwlockTryrdlock,
+    PthreadRwlockWrlock,
+    PthreadRwlockTrywrlock,
+    PthreadRwlockUnlock,
+    PthreadRwlockDestroy,
+    SemInit,
+    SemDestroy,
+    SemWait,
+    SemTrywait,
+    SemTimedwait,
+    SemPost,
+    SemGetvalue,
     // 非局部跳转与信号处理
     Setjmp,
     Longjmp,
@@ -630,12 +663,45 @@ impl HleBuiltin {
             "get_avphys_pages" => Some(Self::SysconfValue(0x63)),
             "pthread_once" => Some(Self::PthreadOnce),
             "pthread_key_create" => Some(Self::PthreadKeyCreate),
+            "pthread_key_delete" => Some(Self::PthreadKeyDelete),
             "pthread_setspecific" => Some(Self::PthreadSetSpecific),
             "pthread_getspecific" => Some(Self::PthreadGetSpecific),
             "pthread_create" => Some(Self::PthreadCreate),
             "pthread_join" => Some(Self::PthreadJoin),
             "pthread_detach" => Some(Self::PthreadDetach),
             "pthread_exit" => Some(Self::PthreadExit),
+            "pthread_mutex_init" => Some(Self::PthreadMutexInit),
+            "pthread_mutex_lock" => Some(Self::PthreadMutexLock),
+            "pthread_mutex_trylock" => Some(Self::PthreadMutexTrylock),
+            "pthread_mutex_unlock" => Some(Self::PthreadMutexUnlock),
+            "pthread_mutex_destroy" => Some(Self::PthreadMutexDestroy),
+            "pthread_mutexattr_init" => Some(Self::PthreadMutexattrInit),
+            "pthread_mutexattr_settype" => Some(Self::PthreadMutexattrSettype),
+            "pthread_mutexattr_destroy" => Some(Self::PthreadMutexattrDestroy),
+            "pthread_cond_init" => Some(Self::PthreadCondInit),
+            "pthread_cond_wait" => Some(Self::PthreadCondWait),
+            "pthread_cond_timedwait" => Some(Self::PthreadCondTimedwait),
+            "pthread_cond_signal" => Some(Self::PthreadCondSignal),
+            "pthread_cond_broadcast" => Some(Self::PthreadCondBroadcast),
+            "pthread_cond_destroy" => Some(Self::PthreadCondDestroy),
+            "pthread_condattr_init" => Some(Self::PthreadCondattrInit),
+            "pthread_condattr_setclock" => Some(Self::PthreadCondattrSetclock),
+            "pthread_condattr_getclock" => Some(Self::PthreadCondattrGetclock),
+            "pthread_condattr_destroy" => Some(Self::PthreadCondattrDestroy),
+            "pthread_rwlock_init" => Some(Self::PthreadRwlockInit),
+            "pthread_rwlock_rdlock" => Some(Self::PthreadRwlockRdlock),
+            "pthread_rwlock_tryrdlock" => Some(Self::PthreadRwlockTryrdlock),
+            "pthread_rwlock_wrlock" => Some(Self::PthreadRwlockWrlock),
+            "pthread_rwlock_trywrlock" => Some(Self::PthreadRwlockTrywrlock),
+            "pthread_rwlock_unlock" => Some(Self::PthreadRwlockUnlock),
+            "pthread_rwlock_destroy" => Some(Self::PthreadRwlockDestroy),
+            "sem_init" => Some(Self::SemInit),
+            "sem_destroy" => Some(Self::SemDestroy),
+            "sem_wait" => Some(Self::SemWait),
+            "sem_trywait" => Some(Self::SemTrywait),
+            "sem_timedwait" => Some(Self::SemTimedwait),
+            "sem_post" => Some(Self::SemPost),
+            "sem_getvalue" => Some(Self::SemGetvalue),
             "setjmp" | "_setjmp" | "sigsetjmp" => Some(Self::Setjmp),
             "longjmp" | "_longjmp" | "siglongjmp" => Some(Self::Longjmp),
             "sigaction" | "sigaction64" => Some(Self::Sigaction),
@@ -767,31 +833,7 @@ impl HleBuiltin {
             | "__android_log_assert"
             | "openlog"
             | "closelog"
-            | "syslog"
-            | "pthread_mutex_init"
-            | "pthread_mutex_lock"
-            | "pthread_mutex_trylock"
-            | "pthread_mutex_unlock"
-            | "pthread_mutex_destroy"
-            | "pthread_mutexattr_init"
-            | "pthread_mutexattr_settype"
-            | "pthread_mutexattr_destroy"
-            | "pthread_rwlock_init"
-            | "pthread_rwlock_rdlock"
-            | "pthread_rwlock_wrlock"
-            | "pthread_rwlock_unlock"
-            | "pthread_rwlock_destroy"
-            | "pthread_cond_init"
-            | "pthread_cond_wait"
-            | "pthread_cond_timedwait"
-            | "pthread_cond_signal"
-            | "pthread_cond_broadcast"
-            | "pthread_cond_destroy"
-            | "pthread_condattr_init"
-            | "pthread_condattr_setclock"
-            | "pthread_condattr_getclock"
-            | "pthread_condattr_destroy"
-            | "pthread_key_delete" => Some(Self::NoopZero),
+            | "syslog" => Some(Self::NoopZero),
             "eglGetDisplay" | "eglGetPlatformDisplay" | "eglGetPlatformDisplayEXT" => {
                 Some(Self::EglGetDisplay)
             }
@@ -1138,6 +1180,8 @@ pub struct TrampolineTable {
     next_data_addr: u64,
     data_mapped_end: u64,
     pthread_keys: HashMap<u32, u64>,
+    /// Per-thread `pthread_setspecific` values keyed by `(tid, key)`.
+    pthread_key_values: HashMap<(u32, u32), u64>,
     next_pthread_key: u32,
     next_pthread_tid: u64,
     /// Created threads that have not run yet, by `pthread_t`.
@@ -1312,6 +1356,7 @@ impl TrampolineTable {
             next_data_addr: HLE_DATA_BASE,
             data_mapped_end: HLE_DATA_BASE,
             pthread_keys: HashMap::new(),
+            pthread_key_values: HashMap::new(),
             next_pthread_key: 1,
             next_pthread_tid: 0x1001,
             pending_threads: HashMap::new(),
@@ -1438,6 +1483,7 @@ impl TrampolineTable {
     pub(crate) fn capture_snapshot(&self) -> TrampolineSnapshot {
         TrampolineSnapshot {
             pthread_keys: self.pthread_keys.clone(),
+            pthread_key_values: self.pthread_key_values.clone(),
             next_pthread_key: self.next_pthread_key,
             next_pthread_tid: self.next_pthread_tid,
             pending_threads: self.pending_threads.clone(),
@@ -1459,6 +1505,7 @@ impl TrampolineTable {
     /// 恢复 HLE 运行时句柄/状态快照，并清理不可克隆的宿主机流与瞬态 Guest 指针缓存
     pub(crate) fn restore_snapshot(&mut self, snap: &TrampolineSnapshot) {
         self.pthread_keys = snap.pthread_keys.clone();
+        self.pthread_key_values = snap.pthread_key_values.clone();
         self.next_pthread_key = snap.next_pthread_key;
         self.next_pthread_tid = snap.next_pthread_tid;
         self.pending_threads = snap.pending_threads.clone();
@@ -2425,6 +2472,8 @@ impl TrampolineTable {
 #[derive(Debug, Clone)]
 pub(crate) struct TrampolineSnapshot {
     pthread_keys: HashMap<u32, u64>,
+    /// Per-thread `pthread_setspecific` values keyed by `(tid, key)`.
+    pthread_key_values: HashMap<(u32, u32), u64>,
     next_pthread_key: u32,
     next_pthread_tid: u64,
     /// Created threads that have not run yet, by `pthread_t`.
@@ -3505,7 +3554,12 @@ where
     let Some(builtin) = action else {
         return false;
     };
+    let pc_before = uc.reg_read(RegisterARM64::PC).unwrap_or(0);
     execute_hle_builtin(uc, builtin, get_state);
+    let pc_after = uc.reg_read(RegisterARM64::PC).unwrap_or(0);
+    if pc_after == pc_before && get_state(uc.get_data_mut()).2.coop.maybe_request_reslice(true) {
+        let _ = uc.stop();
+    }
     true
 }
 
@@ -3529,7 +3583,12 @@ where
     let Some(builtin) = action else {
         return false;
     };
+    let pc_before = uc.reg_read(RegisterARM64::PC).unwrap_or(0);
     execute_hle_builtin(uc, builtin, get_state);
+    let pc_after = uc.reg_read(RegisterARM64::PC).unwrap_or(0);
+    if pc_after == pc_before && get_state(uc.get_data_mut()).2.coop.maybe_request_reslice(true) {
+        let _ = uc.stop();
+    }
     true
 }
 
@@ -3662,6 +3721,9 @@ where
         let (_, mem, vfs) = get_state(d);
         (mem, vfs)
     });
+    if let Some(req) = get_state(uc.get_data_mut()).2.coop.yield_req.as_mut() {
+        req.resume_at_lr = true;
+    }
     c_errno_ret(uc, errno_addr, res)
 }
 
@@ -5787,14 +5849,52 @@ where
         }
         HleBuiltin::Sleep => {
             let secs = u64::from(x0 as u32);
-            let (_, _, vfs) = get_state(uc.get_data_mut());
-            vfs.advance_clock_nanos(secs.saturating_mul(1_000_000_000));
+            let delta_ns = secs.saturating_mul(1_000_000_000);
+            let park = {
+                let (_, _, vfs) = get_state(uc.get_data_mut());
+                if vfs.coop.should_park_sleep() && delta_ns > 0 {
+                    let wake_ns = vfs.clock_nanos().saturating_add(delta_ns);
+                    vfs.coop.request_yield(
+                        crate::os::coop::CoopYieldKind::Sleep {
+                            wake_ns,
+                            rem_addr: 0,
+                        },
+                        true,
+                    );
+                    true
+                } else {
+                    vfs.advance_clock_nanos(delta_ns);
+                    false
+                }
+            };
+            if park {
+                let _ = uc.stop();
+            }
             0
         }
         HleBuiltin::Usleep => {
             let usecs = u64::from(x0 as u32);
-            let (_, _, vfs) = get_state(uc.get_data_mut());
-            vfs.advance_clock_nanos(usecs.saturating_mul(1_000));
+            let delta_ns = usecs.saturating_mul(1_000);
+            let park = {
+                let (_, _, vfs) = get_state(uc.get_data_mut());
+                if vfs.coop.should_park_sleep() && delta_ns > 0 {
+                    let wake_ns = vfs.clock_nanos().saturating_add(delta_ns);
+                    vfs.coop.request_yield(
+                        crate::os::coop::CoopYieldKind::Sleep {
+                            wake_ns,
+                            rem_addr: 0,
+                        },
+                        true,
+                    );
+                    true
+                } else {
+                    vfs.advance_clock_nanos(delta_ns);
+                    false
+                }
+            };
+            if park {
+                let _ = uc.stop();
+            }
             0
         }
         HleBuiltin::Nanosleep => {
@@ -5812,12 +5912,28 @@ where
                     let delta_ns = (sec as u64)
                         .saturating_mul(1_000_000_000)
                         .saturating_add(nsec as u64);
-                    {
+                    let park = {
                         let (_, _, vfs) = get_state(uc.get_data_mut());
-                        vfs.advance_clock_nanos(delta_ns);
-                    }
+                        if vfs.coop.should_park_sleep() && delta_ns > 0 {
+                            let wake_ns = vfs.clock_nanos().saturating_add(delta_ns);
+                            vfs.coop.request_yield(
+                                crate::os::coop::CoopYieldKind::Sleep {
+                                    wake_ns,
+                                    rem_addr: x1,
+                                },
+                                true,
+                            );
+                            true
+                        } else {
+                            vfs.advance_clock_nanos(delta_ns);
+                            false
+                        }
+                    };
                     if x1 != 0 && x1 != x0 {
                         let _ = uc.mem_write(x1, &[0u8; 16]);
+                    }
+                    if park {
+                        let _ = uc.stop();
                     }
                     0
                 }
@@ -6026,14 +6142,34 @@ where
             }
             0
         }
-        HleBuiltin::PthreadSetSpecific => {
+        HleBuiltin::PthreadKeyDelete => {
+            let key = x0 as u32;
             let (table, _, _) = get_state(uc.get_data_mut());
-            table.pthread_keys.insert(x0 as u32, x1);
+            table.pthread_keys.remove(&key);
+            table.pthread_key_values.retain(|&(_, k), _| k != key);
+            0
+        }
+        HleBuiltin::PthreadSetSpecific => {
+            let (table, _, vfs) = get_state(uc.get_data_mut());
+            let tid = vfs.tid;
+            let key = x0 as u32;
+            table.pthread_key_values.insert((tid, key), x1);
+            if tid == vfs.pid {
+                table.pthread_keys.insert(key, x1);
+            }
             0
         }
         HleBuiltin::PthreadGetSpecific => {
-            let (table, _, _) = get_state(uc.get_data_mut());
-            table.pthread_keys.get(&(x0 as u32)).copied().unwrap_or(0)
+            let (table, _, vfs) = get_state(uc.get_data_mut());
+            let tid = vfs.tid;
+            let key = x0 as u32;
+            if let Some(&v) = table.pthread_key_values.get(&(tid, key)) {
+                v
+            } else if tid == vfs.pid {
+                table.pthread_keys.get(&key).copied().unwrap_or(0)
+            } else {
+                0
+            }
         }
         HleBuiltin::Socket => {
             let (_, _, vfs) = get_state(uc.get_data_mut());
@@ -7374,34 +7510,100 @@ where
         }
         HleBuiltin::PthreadCreate => {
             // int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start)(void *), void *arg)
-            // The thread runs at a safe point, or when somebody joins it.
             let mut attr = pthread::ATTR_DEFAULT;
             if x1 != 0 && uc.mem_read(x1, &mut attr).is_err() {
                 attr = pthread::ATTR_DEFAULT;
             }
-            let (table, mem, vfs) = get_state(uc.get_data_mut());
-            let tid = vfs.pid + (table.next_pthread_tid - 0x1000) as u32;
-            table.next_pthread_tid += 1;
-            let pid = vfs.pid;
-            let mut mem = std::mem::replace(mem, MemoryManager::new(0, 0));
-            let handle = pthread::create(uc, &mut mem, (pid, tid), &attr);
-            let (table, mem_slot, vfs) = get_state(uc.get_data_mut());
-            *mem_slot = mem;
-            match handle {
-                Some(handle) => {
-                    vfs.inherit_thread_state(vfs.tid, tid);
-                    if x2 != 0 {
-                        table.pending_threads.insert(handle, PendingThread { start: x2, arg: x3, tid });
+            let detached = (u32::from(attr[0]) & pthread::FLAG_DETACHED) != 0;
+            let coop_enabled = get_state(uc.get_data_mut()).2.coop.enabled;
+            if coop_enabled {
+                let (pid, tid, parent_tid) = {
+                    let (_, _, vfs) = get_state(uc.get_data_mut());
+                    let tid = vfs.coop.alloc_tid(vfs.pid);
+                    (vfs.pid, tid, vfs.tid)
+                };
+                let mem = std::mem::replace(get_state(uc.get_data_mut()).1, MemoryManager::new(0, 0));
+                let mut mem = mem;
+                let handle = pthread::create(uc, &mut mem, (pid, tid), &attr);
+                *get_state(uc.get_data_mut()).1 = mem;
+                match handle {
+                    Some(handle) => {
+                        let from_tls = match uc.reg_read(RegisterARM64::TPIDR_EL0).unwrap_or(0) {
+                            0 => crate::cpu::TLS_BASE,
+                            v => v,
+                        };
+                        let stack_top = pthread::activate(uc, handle, from_tls);
+                        let stack_base = read_guest_u64(uc, handle + pthread::PTHREAD_ATTR + 8);
+                        let tls = pthread::tls_of(handle);
+                        let errno_addr = tls + 0x2000;
+                        let retval_slot = stack_top + 0x10;
+                        let _ = uc.mem_write(retval_slot, &0u64.to_le_bytes());
+                        let stub_frame = (stack_top - PTHREAD_CREATE_FRAME_SIZE, retval_slot);
+                        let mut ctx = crate::backend::GenericCpuContext {
+                            x: [0; 31],
+                            sp: stack_top,
+                            pc: PTHREAD_CREATE_STUB_ADDR,
+                            pstate: 0,
+                            tpidr_el0: tls,
+                            q: [0; 32],
+                            fpcr: 0,
+                            fpsr: 0,
+                        };
+                        ctx.x[0] = x3; // arg
+                        ctx.x[1] = x2; // start_routine
+                        ctx.x[2] = retval_slot;
+                        ctx.x[30] = crate::cpu::RET_MAGIC_ADDR;
+                        {
+                            let (_, _, vfs) = get_state(uc.get_data_mut());
+                            vfs.inherit_thread_state(parent_tid, tid);
+                            vfs.coop.spawn_pthread(
+                                tid,
+                                handle,
+                                x2,
+                                x3,
+                                stack_base,
+                                stack_top,
+                                tls,
+                                errno_addr,
+                                retval_slot,
+                                stub_frame,
+                                detached,
+                                ctx,
+                            );
+                        }
+                        if x0 != 0 {
+                            let _ = uc.mem_write(x0, &handle.to_le_bytes());
+                        }
+                        0
                     }
-                    if u32::from(attr[0]) & pthread::FLAG_DETACHED != 0 {
-                        table.threads.detached.insert(handle);
-                    }
-                    if x0 != 0 {
-                        let _ = uc.mem_write(x0, &handle.to_le_bytes());
-                    }
-                    0
+                    None => 11, // EAGAIN
                 }
-                None => 11, // EAGAIN
+            } else {
+                // The thread runs at a safe point, or when somebody joins it.
+                let (table, mem, vfs) = get_state(uc.get_data_mut());
+                let tid = vfs.pid + (table.next_pthread_tid - 0x1000) as u32;
+                table.next_pthread_tid += 1;
+                let pid = vfs.pid;
+                let mut mem = std::mem::replace(mem, MemoryManager::new(0, 0));
+                let handle = pthread::create(uc, &mut mem, (pid, tid), &attr);
+                let (table, mem_slot, vfs) = get_state(uc.get_data_mut());
+                *mem_slot = mem;
+                match handle {
+                    Some(handle) => {
+                        vfs.inherit_thread_state(vfs.tid, tid);
+                        if x2 != 0 {
+                            table.pending_threads.insert(handle, PendingThread { start: x2, arg: x3, tid });
+                        }
+                        if detached {
+                            table.threads.detached.insert(handle);
+                        }
+                        if x0 != 0 {
+                            let _ = uc.mem_write(x0, &handle.to_le_bytes());
+                        }
+                        0
+                    }
+                    None => 11, // EAGAIN
+                }
             }
         }
         HleBuiltin::PthreadEqual => u64::from(x0 == x1),
@@ -7466,6 +7668,82 @@ where
         }
         HleBuiltin::PthreadJoin => {
             // int pthread_join(pthread_t thread, void **retval)
+            if get_state(uc.get_data_mut()).2.coop.enabled {
+                enum CoopJoinOutcome {
+                    Block,
+                    Finished(u64, bool),
+                    Error(u64),
+                    Unknown,
+                }
+                let outcome = {
+                    let (_, _, vfs) = get_state(uc.get_data_mut());
+                    if let Some(&target_tid) = vfs.coop.handle_to_tid.get(&x0) {
+                        if target_tid == vfs.tid {
+                            CoopJoinOutcome::Error(35) // EDEADLK
+                        } else if let Some(t) = vfs.coop.threads.get_mut(&target_tid) {
+                            if t.detached || t.joined {
+                                CoopJoinOutcome::Error(22) // EINVAL
+                            } else {
+                                match &t.state {
+                                    crate::os::coop::CoopThreadState::Exited { retval } => {
+                                        let rv = *retval;
+                                        let is_main = t.is_main;
+                                        t.joined = true;
+                                        CoopJoinOutcome::Finished(rv, !is_main)
+                                    }
+                                    crate::os::coop::CoopThreadState::Abandoned { .. } => {
+                                        let is_main = t.is_main;
+                                        t.joined = true;
+                                        CoopJoinOutcome::Finished(0, !is_main)
+                                    }
+                                    _ => {
+                                        vfs.coop.request_yield(
+                                            crate::os::coop::CoopYieldKind::BlockJoin {
+                                                target_handle: x0,
+                                                retval_out: x1,
+                                            },
+                                            true,
+                                        );
+                                        CoopJoinOutcome::Block
+                                    }
+                                }
+                            }
+                        } else {
+                            CoopJoinOutcome::Unknown
+                        }
+                    } else {
+                        CoopJoinOutcome::Unknown
+                    }
+                };
+                match outcome {
+                    CoopJoinOutcome::Block => {
+                        let _ = uc.stop();
+                        0
+                    }
+                    CoopJoinOutcome::Finished(retval, release) => {
+                        if release {
+                            let mem = std::mem::replace(
+                                get_state(uc.get_data_mut()).1,
+                                MemoryManager::new(0, 0),
+                            );
+                            let mut mem = mem;
+                            pthread::release(uc, &mut mem, x0);
+                            *get_state(uc.get_data_mut()).1 = mem;
+                        }
+                        if x1 != 0 {
+                            let _ = uc.mem_write(x1, &retval.to_le_bytes());
+                        }
+                        0
+                    }
+                    CoopJoinOutcome::Error(e) => e,
+                    CoopJoinOutcome::Unknown => {
+                        if x1 != 0 {
+                            let _ = uc.mem_write(x1, &0u64.to_le_bytes());
+                        }
+                        0
+                    }
+                }
+            } else {
             enum JoinAction {
                 /// Run the still-pending thread now on the caller's stack (join-on-demand).
                 RunNow(PendingThread),
@@ -7549,10 +7827,13 @@ where
                     0
                 }
             }
+            }
         }
         HleBuiltin::PthreadDetach => {
-            let (table, _, _) = get_state(uc.get_data_mut());
-            if table.threads.auto_run {
+            let (table, _, vfs) = get_state(uc.get_data_mut());
+            if vfs.coop.enabled {
+                vfs.coop.detach_handle(x0)
+            } else if table.threads.auto_run {
                 // POSIX: the thread still runs; it just can no longer be joined.
                 if table.pending_threads.contains_key(&x0) || table.threads.running == Some(x0) {
                     table.threads.detached.insert(x0);
@@ -7569,6 +7850,396 @@ where
                 table.pending_threads.remove(&x0);
                 0
             }
+        }
+        HleBuiltin::PthreadMutexattrInit => {
+            if x0 != 0 {
+                let _ = uc.mem_write(x0, &0i32.to_le_bytes());
+            }
+            0
+        }
+        HleBuiltin::PthreadMutexattrSettype => {
+            if x0 == 0 || crate::os::coop::MutexKind::from_bionic(x1 as i32).is_none() {
+                22 // EINVAL
+            } else {
+                let _ = uc.mem_write(x0, &(x1 as i32).to_le_bytes());
+                0
+            }
+        }
+        HleBuiltin::PthreadMutexattrDestroy => 0,
+        HleBuiltin::PthreadMutexInit => {
+            let kind = if x1 != 0 {
+                let mut raw = [0u8; 4];
+                if uc.mem_read(x1, &mut raw).is_ok() {
+                    crate::os::coop::MutexKind::from_bionic(i32::from_le_bytes(raw))
+                        .unwrap_or_default()
+                } else {
+                    Default::default()
+                }
+            } else {
+                Default::default()
+            };
+            let (_, _, vfs) = get_state(uc.get_data_mut());
+            if vfs.coop.enabled && x0 != 0 {
+                vfs.coop.mutex_init(x0, kind);
+            }
+            0
+        }
+        HleBuiltin::PthreadMutexLock => {
+            let mut block = false;
+            let ret = {
+                let (_, _, vfs) = get_state(uc.get_data_mut());
+                if !vfs.coop.enabled || x0 == 0 {
+                    0
+                } else {
+                    let tid = vfs.tid;
+                    match vfs.coop.mutex_lock(x0, tid) {
+                        crate::os::coop::LockResult::Acquired => 0,
+                        crate::os::coop::LockResult::WouldBlock => {
+                            vfs.coop.request_yield(
+                                crate::os::coop::CoopYieldKind::BlockMutex { mutex_addr: x0 },
+                                true,
+                            );
+                            block = true;
+                            0
+                        }
+                        crate::os::coop::LockResult::Error(e) => e,
+                    }
+                }
+            };
+            if block {
+                let _ = uc.stop();
+            }
+            ret
+        }
+        HleBuiltin::PthreadMutexTrylock => {
+            let (_, _, vfs) = get_state(uc.get_data_mut());
+            if !vfs.coop.enabled || x0 == 0 {
+                0
+            } else {
+                let tid = vfs.tid;
+                vfs.coop.mutex_trylock(x0, tid)
+            }
+        }
+        HleBuiltin::PthreadMutexUnlock => {
+            let (_, _, vfs) = get_state(uc.get_data_mut());
+            if !vfs.coop.enabled || x0 == 0 {
+                0
+            } else {
+                let tid = vfs.tid;
+                vfs.coop.mutex_unlock(x0, tid)
+            }
+        }
+        HleBuiltin::PthreadMutexDestroy => {
+            let (_, _, vfs) = get_state(uc.get_data_mut());
+            if !vfs.coop.enabled || x0 == 0 {
+                0
+            } else {
+                vfs.coop.mutex_destroy(x0)
+            }
+        }
+        HleBuiltin::PthreadCondattrInit => {
+            if x0 != 0 {
+                let _ = uc.mem_write(x0, &0i32.to_le_bytes()); // CLOCK_REALTIME
+            }
+            0
+        }
+        HleBuiltin::PthreadCondattrSetclock => {
+            let clk = x1 as i32;
+            if x0 == 0 || !matches!(clk, 0 | 1) {
+                22 // EINVAL
+            } else {
+                let _ = uc.mem_write(x0, &clk.to_le_bytes());
+                0
+            }
+        }
+        HleBuiltin::PthreadCondattrGetclock => {
+            if x0 == 0 || x1 == 0 {
+                22
+            } else {
+                let mut raw = [0u8; 4];
+                let clk = if uc.mem_read(x0, &mut raw).is_ok() {
+                    i32::from_le_bytes(raw)
+                } else {
+                    0
+                };
+                let _ = uc.mem_write(x1, &clk.to_le_bytes());
+                0
+            }
+        }
+        HleBuiltin::PthreadCondattrDestroy => 0,
+        HleBuiltin::PthreadCondInit => {
+            let clk = if x1 != 0 {
+                let mut raw = [0u8; 4];
+                if uc.mem_read(x1, &mut raw).is_ok() {
+                    i32::from_le_bytes(raw)
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            let (_, _, vfs) = get_state(uc.get_data_mut());
+            if vfs.coop.enabled && x0 != 0 {
+                vfs.coop.cond_init(x0, clk);
+            }
+            0
+        }
+        which @ (HleBuiltin::PthreadCondWait | HleBuiltin::PthreadCondTimedwait) => {
+            let is_timed = matches!(which, HleBuiltin::PthreadCondTimedwait);
+            let coop_enabled = get_state(uc.get_data_mut()).2.coop.enabled;
+            if !coop_enabled || x0 == 0 || x1 == 0 {
+                0
+            } else {
+                let mut deadline_ns = None;
+                let mut immediate_timeout = false;
+                if is_timed {
+                    let mut ts = [0u8; 16];
+                    if x2 == 0 || uc.mem_read(x2, &mut ts).is_err() {
+                        return {
+                            let _ = uc.reg_write(RegisterARM64::X0, 22);
+                        };
+                    }
+                    let sec = i64::from_le_bytes(ts[0..8].try_into().unwrap_or([0; 8]));
+                    let nsec = i64::from_le_bytes(ts[8..16].try_into().unwrap_or([0; 8]));
+                    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+                        let _ = uc.reg_write(RegisterARM64::X0, 22);
+                        return;
+                    }
+                    let abs_ns = (sec as u64)
+                        .saturating_mul(1_000_000_000)
+                        .saturating_add(nsec as u64);
+                    let (_, _, vfs) = get_state(uc.get_data_mut());
+                    let clk = vfs.coop.cond_clock_id(x0);
+                    let now_clk = vfs.current_clock_ns_for_id(clk).unwrap_or_else(|_| vfs.clock_nanos());
+                    let delta = abs_ns.saturating_sub(now_clk);
+                    if delta == 0 {
+                        immediate_timeout = true;
+                    } else {
+                        deadline_ns = Some(vfs.clock_nanos().saturating_add(delta));
+                    }
+                }
+                if immediate_timeout {
+                    110 // ETIMEDOUT
+                } else {
+                    {
+                        let (_, _, vfs) = get_state(uc.get_data_mut());
+                        let tid = vfs.tid;
+                        vfs.coop.cond_wait(x0, x1, tid, deadline_ns);
+                    }
+                    let _ = uc.stop();
+                    0
+                }
+            }
+        }
+        HleBuiltin::PthreadCondSignal => {
+            let (_, _, vfs) = get_state(uc.get_data_mut());
+            if vfs.coop.enabled && x0 != 0 {
+                vfs.coop.cond_signal(x0, false);
+            }
+            0
+        }
+        HleBuiltin::PthreadCondBroadcast => {
+            let (_, _, vfs) = get_state(uc.get_data_mut());
+            if vfs.coop.enabled && x0 != 0 {
+                vfs.coop.cond_signal(x0, true);
+            }
+            0
+        }
+        HleBuiltin::PthreadCondDestroy => {
+            let (_, _, vfs) = get_state(uc.get_data_mut());
+            if vfs.coop.enabled && x0 != 0 {
+                vfs.coop.cond_destroy(x0)
+            } else {
+                0
+            }
+        }
+        HleBuiltin::PthreadRwlockInit => {
+            let (_, _, vfs) = get_state(uc.get_data_mut());
+            if vfs.coop.enabled && x0 != 0 {
+                vfs.coop.rwlock_init(x0);
+            }
+            0
+        }
+        HleBuiltin::PthreadRwlockRdlock => {
+            let mut block = false;
+            {
+                let (_, _, vfs) = get_state(uc.get_data_mut());
+                if vfs.coop.enabled && x0 != 0 {
+                    let tid = vfs.tid;
+                    if vfs.coop.rwlock_rdlock(x0, tid) == crate::os::coop::LockResult::WouldBlock {
+                        vfs.coop.request_yield(
+                            crate::os::coop::CoopYieldKind::BlockRwLock {
+                                rwlock_addr: x0,
+                                writer: false,
+                            },
+                            true,
+                        );
+                        block = true;
+                    }
+                }
+            }
+            if block {
+                let _ = uc.stop();
+            }
+            0
+        }
+        HleBuiltin::PthreadRwlockTryrdlock => {
+            let (_, _, vfs) = get_state(uc.get_data_mut());
+            if vfs.coop.enabled && x0 != 0 {
+                vfs.coop.rwlock_tryrdlock(x0)
+            } else {
+                0
+            }
+        }
+        HleBuiltin::PthreadRwlockWrlock => {
+            let mut block = false;
+            {
+                let (_, _, vfs) = get_state(uc.get_data_mut());
+                if vfs.coop.enabled && x0 != 0 {
+                    let tid = vfs.tid;
+                    if vfs.coop.rwlock_wrlock(x0, tid) == crate::os::coop::LockResult::WouldBlock {
+                        vfs.coop.request_yield(
+                            crate::os::coop::CoopYieldKind::BlockRwLock {
+                                rwlock_addr: x0,
+                                writer: true,
+                            },
+                            true,
+                        );
+                        block = true;
+                    }
+                }
+            }
+            if block {
+                let _ = uc.stop();
+            }
+            0
+        }
+        HleBuiltin::PthreadRwlockTrywrlock => {
+            let (_, _, vfs) = get_state(uc.get_data_mut());
+            if vfs.coop.enabled && x0 != 0 {
+                let tid = vfs.tid;
+                vfs.coop.rwlock_trywrlock(x0, tid)
+            } else {
+                0
+            }
+        }
+        HleBuiltin::PthreadRwlockUnlock => {
+            let (_, _, vfs) = get_state(uc.get_data_mut());
+            if vfs.coop.enabled && x0 != 0 {
+                let tid = vfs.tid;
+                vfs.coop.rwlock_unlock(x0, tid)
+            } else {
+                0
+            }
+        }
+        HleBuiltin::PthreadRwlockDestroy => {
+            let (_, _, vfs) = get_state(uc.get_data_mut());
+            if vfs.coop.enabled && x0 != 0 {
+                vfs.coop.rwlock_destroy(x0)
+            } else {
+                0
+            }
+        }
+        HleBuiltin::SemInit => {
+            // int sem_init(sem_t *sem, int pshared, unsigned int value)
+            let (_, _, vfs) = get_state(uc.get_data_mut());
+            if x0 != 0 {
+                vfs.coop.sem_init(x0, x2 as u32);
+            }
+            0
+        }
+        HleBuiltin::SemDestroy => {
+            let (_, _, vfs) = get_state(uc.get_data_mut());
+            if x0 != 0 {
+                vfs.coop.sem_destroy(x0)
+            } else {
+                0
+            }
+        }
+        which @ (HleBuiltin::SemWait | HleBuiltin::SemTimedwait) => {
+            let is_timed = matches!(which, HleBuiltin::SemTimedwait);
+            let (errno_addr, coop_enabled) = {
+                let (table, _, vfs) = get_state(uc.get_data_mut());
+                (table.errno_addr, vfs.coop.enabled)
+            };
+            if x0 == 0 {
+                c_errno_ret(uc, errno_addr, -22)
+            } else if !coop_enabled {
+                let (_, _, vfs) = get_state(uc.get_data_mut());
+                let _ = vfs.coop.sem_trywait(x0);
+                0
+            } else {
+                let mut deadline_ns = None;
+                if is_timed {
+                    let mut ts = [0u8; 16];
+                    if x1 == 0 || uc.mem_read(x1, &mut ts).is_err() {
+                        return {
+                            let r = c_errno_ret(uc, errno_addr, -22);
+                            let _ = uc.reg_write(RegisterARM64::X0, r);
+                        };
+                    }
+                    let sec = i64::from_le_bytes(ts[0..8].try_into().unwrap_or([0; 8]));
+                    let nsec = i64::from_le_bytes(ts[8..16].try_into().unwrap_or([0; 8]));
+                    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+                        let r = c_errno_ret(uc, errno_addr, -22);
+                        let _ = uc.reg_write(RegisterARM64::X0, r);
+                        return;
+                    }
+                    let abs_ns = (sec as u64)
+                        .saturating_mul(1_000_000_000)
+                        .saturating_add(nsec as u64);
+                    let (_, _, vfs) = get_state(uc.get_data_mut());
+                    let rt = vfs.realtime_clock_nanos();
+                    let delta = abs_ns.saturating_sub(rt);
+                    if delta == 0 {
+                        if vfs.coop.sem_trywait(x0) {
+                            let _ = uc.reg_write(RegisterARM64::X0, 0);
+                            return;
+                        }
+                        let r = c_errno_ret(uc, errno_addr, -110); // ETIMEDOUT
+                        let _ = uc.reg_write(RegisterARM64::X0, r);
+                        return;
+                    }
+                    deadline_ns = Some(vfs.clock_nanos().saturating_add(delta));
+                }
+                let acquired = {
+                    let (_, _, vfs) = get_state(uc.get_data_mut());
+                    let tid = vfs.tid;
+                    vfs.coop.sem_wait(x0, tid, deadline_ns)
+                };
+                if !acquired {
+                    let _ = uc.stop();
+                }
+                0
+            }
+        }
+        HleBuiltin::SemTrywait => {
+            let (errno_addr, ok) = {
+                let (table, _, vfs) = get_state(uc.get_data_mut());
+                (table.errno_addr, x0 != 0 && vfs.coop.sem_trywait(x0))
+            };
+            if ok {
+                0
+            } else {
+                c_errno_ret(uc, errno_addr, -11) // EAGAIN
+            }
+        }
+        HleBuiltin::SemPost => {
+            let (_, _, vfs) = get_state(uc.get_data_mut());
+            if x0 != 0 {
+                vfs.coop.sem_post(x0);
+            }
+            0
+        }
+        HleBuiltin::SemGetvalue => {
+            let v = {
+                let (_, _, vfs) = get_state(uc.get_data_mut());
+                if x0 != 0 { vfs.coop.sem_getvalue(x0) } else { 0 }
+            };
+            if x1 != 0 {
+                let _ = uc.mem_write(x1, &v.to_le_bytes());
+            }
+            0
         }
         HleBuiltin::PthreadExit => {
             // void pthread_exit(void *retval)

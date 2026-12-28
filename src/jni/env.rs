@@ -858,6 +858,11 @@ impl JniVm {
         }
     }
 
+    /// Swaps the active thread's pending JNI exception slot without dropping global refs.
+    pub(crate) fn swap_pending_exception(&mut self, next: JObjectRef) -> JObjectRef {
+        std::mem::replace(&mut self.pending_exception, next)
+    }
+
     fn throw_exception_msg(&mut self, cls: &str, msg: &str) {
         let exc = self.objects.add_string(format!("{cls}: {msg}"));
         let old = self.pending_exception;

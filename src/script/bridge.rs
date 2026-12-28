@@ -205,6 +205,100 @@ enum CallLoopError {
     Js(JsError),
 }
 
+/// Dispatch one stopped JNI slot for either a host call or an external worker.
+/// Release the host borrow while JavaScript runs so a Java callback can re-enter.
+fn dispatch_stopped_jni<'js>(
+    ctx: &Ctx<'js>,
+    host: &SharedHost,
+    emu_id: usize,
+    slot_addr: u64,
+) -> rquickjs::Result<(u64, bool)> {
+    let (captured, resume_lr, logged) = {
+        let mut h = host
+            .try_borrow_mut()
+            .map_err(|_| throw_err(ctx, "ScriptHost 借用冲突"))?;
+        let entry = h
+            .emus
+            .get_mut(emu_id)
+            .ok_or_else(|| throw_err(ctx, "无效的 emuId"))?;
+        let mut logged = crate::calllog::begin_jni(entry.emu.cpu_mut(), slot_addr);
+        let (_, cap) = with_defer_js_capture(|| {
+            crate::jni::env::dispatch_jni_slot_with_clock(
+                entry.emu.cpu_mut(),
+                slot_addr,
+                &mut |s| (&mut s.jni, &mut s.mem, &mut s.vfs),
+            )
+        });
+        let lr = entry
+            .emu
+            .cpu()
+            .reg_read(unicorn_engine::RegisterARM64::LR)
+            .unwrap_or(crate::cpu::RET_MAGIC_ADDR);
+        // With a script handler, the call ends once that gave the result.
+        if cap.is_none() {
+            crate::calllog::finish_jni(entry.emu.cpu_mut(), logged.take());
+        }
+        (cap, lr, logged)
+    };
+
+    if let Some(call) = captured {
+        let (cls_name, sig) = match &call.target {
+            DeferredJsTarget::Hook { norm_cls, sig, .. }
+            | DeferredJsTarget::Unhandled { norm_cls, sig, .. } => {
+                (norm_cls.as_str(), sig.as_str())
+            }
+        };
+        let ret_kind = DeferredJniReturn::from_slot(slot_addr, cls_name, sig);
+        // Host borrow is completely released here: JS may freely call `emu.call` / `emu.load` / `emu.jniOnLoad`.
+        let js_ret = execute_deferred_js_call(ctx, &call);
+        // The host was asked first and has no answer: the built-in model gives it.
+        let declined = js_ret.is_none()
+            && matches!(call.target, DeferredJsTarget::Unhandled { first: true, .. });
+
+        let manual_stop = {
+            let mut h = host
+                .try_borrow_mut()
+                .map_err(|_| throw_err(ctx, "ScriptHost 借用冲突"))?;
+            let entry = h
+                .emus
+                .get_mut(emu_id)
+                .ok_or_else(|| throw_err(ctx, "无效的 emuId"))?;
+            let cpu = if declined {
+                with_host_declined(|| {
+                    crate::jni::env::dispatch_jni_slot_with_clock(
+                        entry.emu.cpu_mut(),
+                        slot_addr,
+                        &mut |s| (&mut s.jni, &mut s.mem, &mut s.vfs),
+                    )
+                });
+                entry.emu.cpu_mut()
+            } else {
+                let (x0, fp_opt) = convert_deferred_js_result(
+                    js_ret,
+                    &ret_kind,
+                    &mut entry.emu.jni_mut().objects,
+                    call.pre_next_handle,
+                );
+                let cpu = entry.emu.cpu_mut();
+                let _ = cpu.reg_write(unicorn_engine::RegisterARM64::X0, x0);
+                if let Some((is_double, bits)) = fp_opt {
+                    let reg = if is_double {
+                        unicorn_engine::RegisterARM64::D0
+                    } else {
+                        unicorn_engine::RegisterARM64::S0
+                    };
+                    let _ = cpu.reg_write(reg, bits);
+                }
+                cpu
+            };
+            crate::calllog::finish_jni(cpu, logged);
+            cpu.get_data().manual_stop
+        };
+        return Ok((resume_lr, manual_stop));
+    }
+    Ok((resume_lr, false))
+}
+
 /// Drives a prepared native call (or a safe-point thread run when `thread_run`) until it
 /// returns, dispatching deferred JNI slots to JS with the host borrow released.
 fn drive_emu_call_loop<'js>(
@@ -267,7 +361,9 @@ fn drive_emu_call_loop<'js>(
                         break Err(CallLoopError::Emu(e));
                     }
                 }
-                let (captured, resume_lr, logged) = {
+                let (resume_lr, manual_stop) = dispatch_stopped_jni(ctx, host, emu_id, slot_addr)
+                    .map_err(CallLoopError::Js)?;
+                if manual_stop {
                     let mut h = host
                         .try_borrow_mut()
                         .map_err(|_| CallLoopError::Js(throw_err(ctx, "ScriptHost 借用冲突")))?;
@@ -275,101 +371,17 @@ fn drive_emu_call_loop<'js>(
                         .emus
                         .get_mut(emu_id)
                         .ok_or_else(|| CallLoopError::Js(throw_err(ctx, "无效的 emuId")))?;
-                    let mut logged = crate::calllog::begin_jni(entry.emu.cpu_mut(), slot_addr);
-                    let (_, cap) = with_defer_js_capture(|| {
-                        crate::jni::env::dispatch_jni_slot_with_clock(
-                            entry.emu.cpu_mut(),
-                            slot_addr,
-                            &mut |s| (&mut s.jni, &mut s.mem, &mut s.vfs),
-                        )
-                    });
-                    let lr = entry
+                    let x0 = entry
                         .emu
                         .cpu()
-                        .reg_read(unicorn_engine::RegisterARM64::LR)
-                        .unwrap_or(crate::cpu::RET_MAGIC_ADDR);
-                    // With a script handler, the call ends once that gave the result.
-                    if cap.is_none() {
-                        crate::calllog::finish_jni(entry.emu.cpu_mut(), logged.take());
-                    }
-                    (cap, lr, logged)
-                };
-
-                if let Some(call) = captured {
-                    let (cls_name, sig) = match &call.target {
-                        DeferredJsTarget::Hook { norm_cls, sig, .. } => {
-                            (norm_cls.as_str(), sig.as_str())
-                        }
-                        DeferredJsTarget::Unhandled { norm_cls, sig, .. } => {
-                            (norm_cls.as_str(), sig.as_str())
-                        }
-                    };
-                    let ret_kind = DeferredJniReturn::from_slot(slot_addr, cls_name, sig);
-                    // Host borrow is completely released here: JS may freely call `emu.call` / `emu.load` / `emu.jniOnLoad`.
-                    let js_ret = execute_deferred_js_call(ctx, &call);
-                    // The host was asked first and has no answer: the built-in model gives it.
-                    let declined = js_ret.is_none()
-                        && matches!(call.target, DeferredJsTarget::Unhandled { first: true, .. });
-
-                    let manual_stop = {
-                        let mut h = host
-                            .try_borrow_mut()
-                            .map_err(|_| CallLoopError::Js(throw_err(ctx, "ScriptHost 借用冲突")))?;
-                        let entry = h
-                            .emus
-                            .get_mut(emu_id)
-                            .ok_or_else(|| CallLoopError::Js(throw_err(ctx, "无效的 emuId")))?;
-                        let cpu = if declined {
-                            with_host_declined(|| {
-                                crate::jni::env::dispatch_jni_slot_with_clock(
-                                    entry.emu.cpu_mut(),
-                                    slot_addr,
-                                    &mut |s| (&mut s.jni, &mut s.mem, &mut s.vfs),
-                                )
-                            });
-                            entry.emu.cpu_mut()
-                        } else {
-                            let (x0, fp_opt) = convert_deferred_js_result(
-                                js_ret,
-                                &ret_kind,
-                                &mut entry.emu.jni_mut().objects,
-                                call.pre_next_handle,
-                            );
-                            let cpu = entry.emu.cpu_mut();
-                            let _ = cpu.reg_write(unicorn_engine::RegisterARM64::X0, x0);
-                            if let Some((is_double, bits)) = fp_opt {
-                                let reg = if is_double {
-                                    unicorn_engine::RegisterARM64::D0
-                                } else {
-                                    unicorn_engine::RegisterARM64::S0
-                                };
-                                let _ = cpu.reg_write(reg, bits);
-                            }
-                            cpu
-                        };
-                        crate::calllog::finish_jni(cpu, logged);
-                        cpu.get_data().manual_stop
-                    };
-                    if manual_stop {
-                        let mut h = host
-                            .try_borrow_mut()
-                            .map_err(|_| CallLoopError::Js(throw_err(ctx, "ScriptHost 借用冲突")))?;
-                        let entry = h
-                            .emus
-                            .get_mut(emu_id)
-                            .ok_or_else(|| CallLoopError::Js(throw_err(ctx, "无效的 emuId")))?;
-                        let x0 = entry
-                            .emu
-                            .cpu()
-                            .reg_read(unicorn_engine::RegisterARM64::X0)
-                            .unwrap_or(0);
-                        let d0 = entry
-                            .emu
-                            .cpu()
-                            .reg_read(unicorn_engine::RegisterARM64::D0)
-                            .unwrap_or(0);
-                        break Ok((x0, d0));
-                    }
+                        .reg_read(unicorn_engine::RegisterARM64::X0)
+                        .unwrap_or(0);
+                    let d0 = entry
+                        .emu
+                        .cpu()
+                        .reg_read(unicorn_engine::RegisterARM64::D0)
+                        .unwrap_or(0);
+                    break Ok((x0, d0));
                 }
                 start_pc = resume_lr;
             }
@@ -6455,6 +6467,7 @@ pub(super) fn register_native_bridge<'js>(
                     bo.set("maxSegments", b.max_segments as f64)?;
                     bo.set("maxThreadsPerSafePoint", b.max_threads_per_safe_point as f64)?;
                     bo.set("maxTotalRuns", b.max_total_runs as f64)?;
+                    bo.set("quantumInstructions", b.quantum_instructions as f64)?;
                     obj.set("budget", bo)?;
                     let arr = Array::new(ctx.clone())?;
                     for (i, r) in entry.emu.thread_reports().iter().enumerate() {
@@ -6558,6 +6571,199 @@ pub(super) fn register_native_bridge<'js>(
                         .map_err(|_| throw_err(&ctx, "ScriptHost 借用冲突"))?;
                     let after = h.emus.get(emu_id).map(|e| e.emu.thread_reports().len()).unwrap_or(before);
                     Ok((after - before) as f64)
+                },
+            )?,
+        )?;
+    }
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "emuThreadSetExternalCoSched",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, emu_id: usize, enabled: bool| -> rquickjs::Result<()> {
+                    let mut h = host
+                        .try_borrow_mut()
+                        .map_err(|_| throw_err(&ctx, "ScriptHost 借用冲突"))?;
+                    let entry = h
+                        .emus
+                        .get_mut(emu_id)
+                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                    entry.emu.set_external_co_sched(enabled);
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "emuThreadCurrentTid",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, emu_id: usize| -> rquickjs::Result<f64> {
+                    let h = host
+                        .try_borrow()
+                        .map_err(|_| throw_err(&ctx, "ScriptHost 借用冲突"))?;
+                    let entry = h
+                        .emus
+                        .get(emu_id)
+                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                    Ok(entry.emu.vfs().tid as f64)
+                },
+            )?,
+        )?;
+    }
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "emuThreadStatus",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, emu_id: usize| -> rquickjs::Result<Object<'js>> {
+                    let h = host
+                        .try_borrow()
+                        .map_err(|_| throw_err(&ctx, "ScriptHost 借用冲突"))?;
+                    let entry = h
+                        .emus
+                        .get(emu_id)
+                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                    let st = entry.emu.coop_status();
+                    let obj = Object::new(ctx.clone())?;
+                    obj.set("activeTid", st.active_tid as f64)?;
+                    let arr = Array::new(ctx.clone())?;
+                    for (i, tid) in st.runnable_tids.iter().enumerate() {
+                        arr.set(i, *tid as f64)?;
+                    }
+                    obj.set("runnableTids", arr)?;
+                    obj.set("liveWorkers", st.live_worker_count as f64)?;
+                    obj.set("blockedCount", st.blocked_count as f64)?;
+                    match st.earliest_deadline_ns {
+                        Some(dl) => obj.set("earliestDeadlineNs", dl.to_string())?,
+                        None => obj.set("earliestDeadlineNs", Value::new_null(ctx.clone()))?,
+                    }
+                    Ok(obj)
+                },
+            )?,
+        )?;
+    }
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "emuThreadDump",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, emu_id: usize| -> rquickjs::Result<String> {
+                    let h = host
+                        .try_borrow()
+                        .map_err(|_| throw_err(&ctx, "ScriptHost 借用冲突"))?;
+                    let entry = h
+                        .emus
+                        .get(emu_id)
+                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                    Ok(entry.emu.dump_coop_threads())
+                },
+            )?,
+        )?;
+    }
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "emuThreadStep",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, emu_id: usize, max_insns: f64| -> rquickjs::Result<Object<'js>> {
+                    let _guard = JsCtxGuard::enter(&ctx);
+                    let max_insns = if max_insns > 0.0 { max_insns as usize } else { 50_000 };
+                    let mut outcome = {
+                        let mut h = host
+                            .try_borrow_mut()
+                            .map_err(|_| throw_err(&ctx, "ScriptHost 借用冲突"))?;
+                        let entry = h
+                            .emus
+                            .get_mut(emu_id)
+                            .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                        if entry.call_depth > 0 {
+                            return Err(throw_err(
+                                &ctx,
+                                "emu.threads.step() must be called at top level",
+                            ));
+                        }
+                        entry
+                            .emu
+                            .step_coop_worker_quantum(max_insns)
+                            .map_err(|e| throw_err(&ctx, e))?
+                    };
+
+                    if let crate::os::CoopStepOutcome::PendingJni { slot_addr, .. } = outcome {
+                        {
+                            let mut h = host.try_borrow_mut().map_err(|_| throw_err(&ctx, "ScriptHost 借用冲突"))?;
+                            let entry = h.emus.get_mut(emu_id).ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                            entry.call_depth += 1;
+                        }
+                        let dispatched = dispatch_stopped_jni(&ctx, &host, emu_id, slot_addr);
+                        outcome = {
+                            let mut h = host
+                                .try_borrow_mut()
+                                .map_err(|_| throw_err(&ctx, "ScriptHost 借用冲突"))?;
+                            let entry = h
+                                .emus
+                                .get_mut(emu_id)
+                                .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                            entry.call_depth = entry.call_depth.saturating_sub(1);
+                            let (resume_lr, stopped) = dispatched?;
+                            entry
+                                .emu
+                                .resume_coop_worker_after_jni(resume_lr, stopped)
+                                .map_err(|e| throw_err(&ctx, e))?
+                        };
+                    }
+
+                    let obj = Object::new(ctx.clone())?;
+                    match outcome {
+                        crate::os::CoopStepOutcome::MainReturned { x0, d0 } => {
+                            obj.set("kind", "returned")?;
+                            obj.set("x0", x0.to_string())?;
+                            obj.set("d0", d0.to_string())?;
+                        }
+                        crate::os::CoopStepOutcome::Yielded {
+                            active_tid,
+                            runnable_count,
+                            live_workers,
+                            earliest_deadline_ns,
+                        } => {
+                            obj.set("kind", "yielded")?;
+                            obj.set("activeTid", active_tid as f64)?;
+                            obj.set("runnableCount", runnable_count as f64)?;
+                            obj.set("liveWorkers", live_workers as f64)?;
+                            match earliest_deadline_ns {
+                                Some(dl) => obj.set("earliestDeadlineNs", dl.to_string())?,
+                                None => obj.set("earliestDeadlineNs", Value::new_null(ctx.clone()))?,
+                            }
+                        }
+                        crate::os::CoopStepOutcome::Idle {
+                            live_workers,
+                            blocked_count,
+                            earliest_deadline_ns,
+                            deadlock_report,
+                        } => {
+                            obj.set("kind", "idle")?;
+                            obj.set("liveWorkers", live_workers as f64)?;
+                            obj.set("blockedCount", blocked_count as f64)?;
+                            match earliest_deadline_ns {
+                                Some(dl) => obj.set("earliestDeadlineNs", dl.to_string())?,
+                                None => obj.set("earliestDeadlineNs", Value::new_null(ctx.clone()))?,
+                            }
+                            match deadlock_report {
+                                Some(rep) => obj.set("deadlockReport", rep)?,
+                                None => obj.set("deadlockReport", Value::new_null(ctx.clone()))?,
+                            }
+                        }
+                        crate::os::CoopStepOutcome::PendingJni { .. } => {
+                            obj.set("kind", "idle")?;
+                        }
+                    }
+                    Ok(obj)
                 },
             )?,
         )?;

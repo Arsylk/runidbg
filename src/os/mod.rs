@@ -1,3 +1,4 @@
+pub mod coop;
 pub mod cpu_spec;
 pub mod device;
 pub mod file_calls;
@@ -16,6 +17,7 @@ pub mod tz;
 pub mod usermem;
 pub mod vfs;
 
+pub use coop::{CoopKernel, CoopStatus, CoopStepOutcome, CoopThread, CoopThreadState};
 pub use cpu_spec::{CpuCore, CpuSpec};
 pub use device::{DeviceProfile, MemInfo, ProcessIdentity};
 pub use files::FileStat;

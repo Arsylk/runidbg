@@ -115,7 +115,17 @@ where
         SYS_GETPID => vfs!().pid.into(),
         SYS_GETPPID => vfs!().ppid.into(),
         SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => vfs!().uid.into(),
-        SYS_GETTID | SYS_SET_TID_ADDRESS => vfs!().tid.into(),
+        SYS_GETTID => vfs!().tid.into(),
+        SYS_SET_TID_ADDRESS => {
+            let vfs = vfs!();
+            let tid = vfs.tid;
+            if vfs.coop.enabled {
+                if let Some(t) = vfs.coop.threads.get_mut(&tid) {
+                    t.clear_child_tid = args[0];
+                }
+            }
+            tid.into()
+        }
         SYS_GETRESUID | SYS_GETRESGID => {
             let id = vfs!().uid;
             for ptr in &args[..3] {
@@ -288,7 +298,21 @@ where
             }
             0
         }
-        SYS_SCHED_YIELD => 0,
+        SYS_SCHED_YIELD => {
+            let do_yield = {
+                let vfs = vfs!();
+                if vfs.coop.enabled && vfs.coop.has_other_runnable() {
+                    vfs.coop.request_yield(crate::os::coop::CoopYieldKind::Yield, false);
+                    true
+                } else {
+                    false
+                }
+            };
+            if do_yield {
+                let _ = uc.stop();
+            }
+            0
+        }
         // Every thread of an app starts with SCHED_NORMAL.
         SYS_SCHED_GETSCHEDULER | SYS_SCHED_GETPARAM | SYS_SCHED_SETSCHEDULER
         | SYS_SCHED_SETPARAM => {

@@ -5,7 +5,7 @@ use unicorn_engine::unicorn_const::Prot;
 use unicorn_engine::RegisterARM64;
 
 use crate::backend::CpuBackend;
-use crate::cpu::{TLS_SIZE, TLS_SLOT_SELF, TLS_SLOT_THREAD_ID};
+use crate::cpu::{TLS_SIZE, TLS_SLOT_ERRNO, TLS_SLOT_SELF, TLS_SLOT_THREAD_ID};
 use crate::memory::{align_up, read_guest_u64, MemoryManager, PAGE_SIZE};
 use crate::os::vfs::VirtualFs;
 
@@ -143,6 +143,10 @@ pub(crate) fn activate<B: CpuBackend + ?Sized>(uc: &mut B, handle: u64, from_tls
     }
     let _ = uc.mem_write(tls + TLS_SLOT_SELF * 8, &tls.to_le_bytes());
     let _ = uc.mem_write(tls + TLS_SLOT_THREAD_ID * 8, &handle.to_le_bytes());
+    // Per-thread errno slot at tls + 0x2000 (mirrors CpuContext::init_tls).
+    let errno_addr = tls + 0x2000;
+    let _ = uc.mem_write(tls + TLS_SLOT_ERRNO * 8, &errno_addr.to_le_bytes());
+    let _ = uc.mem_write(errno_addr, &0u32.to_le_bytes());
     let word = |i: usize| {
         let at = PTHREAD_ATTR as usize + i;
         u64::from_le_bytes(own[at..at + 8].try_into().unwrap())

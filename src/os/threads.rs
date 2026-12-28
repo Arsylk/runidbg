@@ -23,6 +23,10 @@ pub enum ThreadMode {
     JoinOnly,
     /// Pending threads also run at safe points (after top-level host calls return).
     SafePoint,
+    /// Deterministic M:1 cooperative scheduler: live threads interleave on blocking sync
+    /// primitives (`futex`, `pthread_mutex`, `pthread_cond`, `pthread_rwlock`, `sem_*`,
+    /// `pthread_join`, `nanosleep`, `sched_yield`) and deterministic instruction quanta.
+    Cooperative,
 }
 
 impl ThreadMode {
@@ -30,6 +34,7 @@ impl ThreadMode {
         match self {
             ThreadMode::JoinOnly => "join",
             ThreadMode::SafePoint => "safepoint",
+            ThreadMode::Cooperative => "cooperative",
         }
     }
 }
@@ -42,8 +47,9 @@ impl std::str::FromStr for ThreadMode {
                 Ok(ThreadMode::JoinOnly)
             }
             "safepoint" | "safe-point" | "on" | "run" | "1" | "true" => Ok(ThreadMode::SafePoint),
+            "coop" | "cooperative" | "sched" | "scheduler" | "2" => Ok(ThreadMode::Cooperative),
             other => Err(format!(
-                "unknown thread mode `{other}` (expected `safepoint` or `join`)"
+                "unknown thread mode `{other}` (expected `cooperative`, `safepoint` or `join`)"
             )),
         }
     }
@@ -58,7 +64,7 @@ pub const THREAD_MODE_ENV: &str = "RUNIDBG_THREADS";
 /// diagnostic line (tid, start routine, outcome) to it.
 pub const THREAD_TRACE_ENV: &str = "RUNIDBG_THREAD_TRACE";
 
-// 0 = unset, 1 = JoinOnly, 2 = SafePoint
+// 0 = unset, 1 = JoinOnly, 2 = SafePoint, 3 = Cooperative
 static DEFAULT_THREAD_MODE: AtomicU8 = AtomicU8::new(0);
 
 /// Sets the process-wide default thread mode used by new emulators (CLI `--threads`).
@@ -66,6 +72,7 @@ pub fn set_default_thread_mode(mode: ThreadMode) {
     let v = match mode {
         ThreadMode::JoinOnly => 1,
         ThreadMode::SafePoint => 2,
+        ThreadMode::Cooperative => 3,
     };
     DEFAULT_THREAD_MODE.store(v, Ordering::Relaxed);
 }
@@ -75,6 +82,7 @@ pub fn configured_thread_mode() -> Option<ThreadMode> {
     match DEFAULT_THREAD_MODE.load(Ordering::Relaxed) {
         1 => return Some(ThreadMode::JoinOnly),
         2 => return Some(ThreadMode::SafePoint),
+        3 => return Some(ThreadMode::Cooperative),
         _ => {}
     }
     if let Ok(v) = std::env::var(THREAD_MODE_ENV) {
@@ -124,6 +132,8 @@ pub struct ThreadBudget {
     /// Maximum safe-point thread runs over the emulator's lifetime (guards against
     /// self-respawning daemon threads); afterwards threads only run on `pthread_join`.
     pub max_total_runs: usize,
+    /// Instruction quantum per context-switch slice in [`ThreadMode::Cooperative`].
+    pub quantum_instructions: usize,
 }
 
 impl Default for ThreadBudget {
@@ -134,6 +144,7 @@ impl Default for ThreadBudget {
             max_segments: 1024,
             max_threads_per_safe_point: 16,
             max_total_runs: 256,
+            quantum_instructions: crate::os::coop::DEFAULT_QUANTUM_INSNS,
         }
     }
 }

@@ -66,6 +66,12 @@ runidbg-cli calls libfoo.so --config clog.json                # libclog's config
 
 In a script: `emu.calls.start({ libname, functions, categories, exclude, dump_bytes, output })` before `emu.load`, then `emu.calls.stop()`. `[anon]` is code outside every library, such as an unpacked second stage.
 
+## Cooperative guest threads
+
+Use `Emu.create({ threads: "cooperative" })` for guest pthreads that share one emulated CPU. Threads switch on blocking operations and instruction quanta. `emu.threads.status()` reports runnable TIDs and the earliest timer, and `emu.threads.dump()` lists wait reasons.
+
+The dexrs bridge (API 4) enables `setExternalCoSched(true)` and calls `emu.threads.step()` between native calls. A worker can sleep and later call back into Java after the initiating method returns. Java callbacks themselves remain synchronous. The standalone default thread mode is unchanged.
+
 ## Quick Start
 
 Download prebuilt binaries from [GitHub Releases](https://github.com/tiwe0/runidbg/releases/latest) (`macOS arm64` / `Linux x86_64 & arm64` / `Windows x86_64`), or build from source:

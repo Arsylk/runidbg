@@ -792,6 +792,21 @@
           runPending() {
             return __native.emuThreadRunPending(emuId);
           },
+          setExternalCoSched(enabled) {
+            __native.emuThreadSetExternalCoSched(emuId, Boolean(enabled));
+          },
+          currentTid() {
+            return __native.emuThreadCurrentTid(emuId);
+          },
+          status() {
+            return __native.emuThreadStatus(emuId);
+          },
+          dump() {
+            return __native.emuThreadDump(emuId);
+          },
+          step(maxInsns = 50000) {
+            return __native.emuThreadStep(emuId, Number(maxInsns));
+          },
         },
         regs: {
           get(name) {
@@ -1966,7 +1981,7 @@
   global.Emu = {
     // The contract with programs that drive runidbg through a script of their own, such as dexrs.
     // Raise it when something such a bridge uses is added, removed or behaves differently.
-    bridgeApi: 3,
+    bridgeApi: 4,
     backends() {
       return __native.emuCompiledBackends();
     },

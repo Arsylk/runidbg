@@ -95,6 +95,14 @@ impl EmuState {
     }
 }
 
+/// Outcome of one bounded CPU execution slice (shared by single-thread and cooperative modes).
+pub(super) enum SliceStop {
+    Returned(u64),
+    PendingJniSlot(u64),
+    CoopYield(crate::os::coop::CoopYield),
+    QuantumExpired(u64),
+}
+
 /// 单步推进 `AndroidEmulator::step_call_until_stop` 的返回状态
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallStep {
@@ -1086,6 +1094,7 @@ impl AndroidEmulator {
                 "可重入调用栈空间不足（嵌套深度过大或 SP 异常）".to_string(),
             ));
         }
+        self.threads.host_call_nesting += 1;
         self.cpu.stack_top = new_top;
         Ok((snap, saved_cpu, saved_timeout, saved_max_insns))
     }
@@ -1098,6 +1107,7 @@ impl AndroidEmulator {
         saved_timeout: u64,
         saved_max_insns: usize,
     ) -> EmuResult<()> {
+        self.threads.host_call_nesting = self.threads.host_call_nesting.saturating_sub(1);
         self.cpu = saved_cpu;
         self.exec_timeout_us = saved_timeout;
         self.max_instructions = saved_max_insns;
@@ -1125,6 +1135,20 @@ impl AndroidEmulator {
             st.tt_stopped_at_pc = false;
             st.pending_jni_slot = None;
             st.calls.entry = pc;
+            if self.threads.mode == ThreadMode::Cooperative && self.threads.host_call_nesting == 0 {
+                let pid = st.vfs.pid;
+                let errno_addr = st.trampolines.errno_addr;
+                st.vfs.tid = pid;
+                st.vfs.coop.ensure_main_thread(
+                    pid,
+                    crate::loader::pthread::MAIN,
+                    self.cpu.stack_base,
+                    self.cpu.stack_top,
+                    self.cpu.tls_base,
+                    errno_addr,
+                );
+                st.vfs.coop.yield_req = None;
+            }
         }
         self.last_crash = None;
 
@@ -1139,28 +1163,59 @@ impl AndroidEmulator {
     }
 
     /// 推进当前已准备好的调用直到到达 `RET_MAGIC_ADDR`、`manual_stop` 或触发延迟 JNI 处理器跳板。
-    pub fn step_call_until_stop(&mut self, mut start_pc: u64) -> EmuResult<CallStep> {
+    pub fn step_call_until_stop(&mut self, start_pc: u64) -> EmuResult<CallStep> {
+        if self.threads.mode == ThreadMode::Cooperative
+            && self.threads.active.is_none()
+            && self.threads.host_call_nesting == 0
+        {
+            return self.step_coop_until_stop(start_pc);
+        }
+        match self.run_one_slice(
+            start_pc,
+            self.max_instructions,
+            self.exec_timeout_us,
+            false,
+        )? {
+            SliceStop::Returned(x0) => Ok(CallStep::Returned(x0)),
+            SliceStop::PendingJniSlot(slot) => Ok(CallStep::PendingJniSlot(slot)),
+            SliceStop::CoopYield(_) | SliceStop::QuantumExpired(_) => {
+                Ok(CallStep::Returned(self.engine.reg_read(RegisterARM64::X0)?))
+            }
+        }
+    }
+
+    /// Executes one bounded slice on the active CPU backend (Unicorn or Dynarmic/KVM/HVF, with
+    /// live `auto` handover).
+    pub(super) fn run_one_slice(
+        &mut self,
+        mut start_pc: u64,
+        slice_insns: usize,
+        slice_timeout_us: u64,
+        slice_is_quantum: bool,
+    ) -> EmuResult<SliceStop> {
         if self.engine.uses_svc_trampolines() {
-            match self.run_external_trap_loop(start_pc)? {
+            match self.run_external_trap_loop(
+                start_pc,
+                slice_insns,
+                slice_timeout_us,
+                slice_is_quantum,
+            )? {
                 Some(step) => return Ok(step),
                 None => start_pc = self.engine.reg_read(RegisterARM64::PC)?,
             }
         }
 
+        let slice_deadline =
+            (slice_timeout_us > 0).then(|| Instant::now() + Duration::from_micros(slice_timeout_us));
+
         let exec_res = loop {
             let res = if let Some(mut gdb) = self.gdb.take() {
-                let (timeout, max) = (self.exec_timeout_us, self.max_instructions);
-                let res = gdb.run(self, start_pc, timeout, max);
+                let res = gdb.run(self, start_pc, slice_timeout_us, slice_insns);
                 self.gdb = Some(gdb);
                 res
             } else {
                 let uc = self.engine.as_unicorn_mut().expect("Unicorn backend");
-                uc.emu_start(
-                    start_pc,
-                    RET_MAGIC_ADDR,
-                    self.exec_timeout_us,
-                    self.max_instructions,
-                )
+                uc.emu_start(start_pc, RET_MAGIC_ADDR, slice_timeout_us, slice_insns)
             };
             // A guest `dlopen` of a library not loaded yet stopped the run: load it here (outside the
             // hook, with this call's registers saved), then resume the caller with the handle.
@@ -1171,9 +1226,14 @@ impl AndroidEmulator {
             }
             let pending_jni = self.engine.get_data_mut().pending_jni_slot.take();
             if let (Ok(()), Some(slot_addr)) = (&res, pending_jni) {
-                return Ok(CallStep::PendingJniSlot(slot_addr));
+                return Ok(SliceStop::PendingJniSlot(slot_addr));
             }
             self.check_killed()?;
+            if let Ok(()) = &res {
+                if let Some(y) = self.engine.get_data_mut().vfs.coop.yield_req.take() {
+                    return Ok(SliceStop::CoopYield(y));
+                }
+            }
             break res;
         };
         if let Err(uc_err) = exec_res {
@@ -1187,7 +1247,10 @@ impl AndroidEmulator {
                 self.engine.get_data().vfs.breadcrumbs(),
                 format!("Unicorn({uc_err:?})"),
             );
-            if self.threads.active.is_none() {
+            if self.threads.active.is_none()
+                && (self.threads.mode != ThreadMode::Cooperative
+                    || self.engine.get_data().vfs.tid == self.engine.get_data().vfs.pid)
+            {
                 tracing::error!(
                     target: "runidbg::crash",
                     pc = format_args!("0x{:016x}", report.pc),
@@ -1202,10 +1265,11 @@ impl AndroidEmulator {
 
         let end_pc = self.engine.reg_read(RegisterARM64::PC)?;
         let manual_stop = self.engine.get_data().manual_stop;
-        if (self.exec_timeout_us > 0 || self.max_instructions > 0)
-            && !manual_stop
-            && end_pc != RET_MAGIC_ADDR
-        {
+        if (slice_timeout_us > 0 || slice_insns > 0) && !manual_stop && end_pc != RET_MAGIC_ADDR {
+            let timed_out_wall = slice_deadline.is_some_and(|dl| Instant::now() >= dl);
+            if slice_is_quantum && slice_insns > 0 && !timed_out_wall {
+                return Ok(SliceStop::QuantumExpired(end_pc));
+            }
             let report = CrashReport::capture(
                 &self.engine,
                 &self.linker,
@@ -1213,10 +1277,13 @@ impl AndroidEmulator {
                 self.engine.get_data().vfs.breadcrumbs(),
                 format!(
                     "ExecutionTimeout(timeout_us={}, max_instructions={})",
-                    self.exec_timeout_us, self.max_instructions
+                    slice_timeout_us, slice_insns
                 ),
             );
-            if self.threads.active.is_none() {
+            if self.threads.active.is_none()
+                && (self.threads.mode != ThreadMode::Cooperative
+                    || self.engine.get_data().vfs.tid == self.engine.get_data().vfs.pid)
+            {
                 tracing::warn!(
                     target: "runidbg::crash",
                     pc = format_args!("0x{:016x}", report.pc),
@@ -1228,11 +1295,11 @@ impl AndroidEmulator {
             self.last_crash = Some(report);
             return Err(EmuError::ExecutionTimeout {
                 pc: end_pc,
-                timeout_us: self.exec_timeout_us,
-                max_instructions: self.max_instructions,
+                timeout_us: slice_timeout_us,
+                max_instructions: slice_insns,
             });
         }
-        Ok(CallStep::Returned(self.engine.reg_read(RegisterARM64::X0)?))
+        Ok(SliceStop::Returned(self.engine.reg_read(RegisterARM64::X0)?))
     }
 
     /// Reports the end of the process by the kernel, if a signal killed it.
@@ -1288,11 +1355,17 @@ impl AndroidEmulator {
     /// 非 Unicorn 后端（Dynarmic / KVM / Hypervisor）统一的 `SVC #imm16` 外部调度循环
     ///
     /// `None`: the call goes on at `PC` with Unicorn.
-    fn run_external_trap_loop(&mut self, start_pc: u64) -> EmuResult<Option<CallStep>> {
+    fn run_external_trap_loop(
+        &mut self,
+        start_pc: u64,
+        slice_insns: usize,
+        slice_timeout_us: u64,
+        slice_is_quantum: bool,
+    ) -> EmuResult<Option<SliceStop>> {
         let mut cur_pc = start_pc;
-        let mut instructions = self.max_instructions;
-        let deadline = if self.exec_timeout_us > 0 {
-            Some(Instant::now() + Duration::from_micros(self.exec_timeout_us))
+        let mut instructions = slice_insns;
+        let deadline = if slice_timeout_us > 0 {
+            Some(Instant::now() + Duration::from_micros(slice_timeout_us))
         } else {
             None
         };
@@ -1310,14 +1383,14 @@ impl AndroidEmulator {
                             self.engine.get_data().vfs.breadcrumbs(),
                             format!(
                                 "ExecutionTimeout(timeout_us={}, max_instructions={})",
-                                self.exec_timeout_us, self.max_instructions
+                                slice_timeout_us, slice_insns
                             ),
                         );
                         self.last_crash = Some(report);
                         return Err(EmuError::ExecutionTimeout {
                             pc,
-                            timeout_us: self.exec_timeout_us,
-                            max_instructions: self.max_instructions,
+                            timeout_us: slice_timeout_us,
+                            max_instructions: slice_insns,
                         });
                     }
                     dl.duration_since(now).as_micros().max(1) as u64
@@ -1338,7 +1411,7 @@ impl AndroidEmulator {
                     SVC_IMM_RET_MAGIC => {
                         // Where a call that returned ends on Unicorn; an abandoned one ends elsewhere.
                         self.engine.reg_write(RegisterARM64::PC, RET_MAGIC_ADDR)?;
-                        return Ok(Some(CallStep::Returned(self.engine.reg_read(RegisterARM64::X0)?)));
+                        return Ok(Some(SliceStop::Returned(self.engine.reg_read(RegisterARM64::X0)?)));
                     }
                     SVC_IMM_HLE_BY_INDEX => {
                         // Synthetic system-library function body: continue at the HLE trampoline
@@ -1373,8 +1446,11 @@ impl AndroidEmulator {
                         });
                         self.engine.reg_write(RegisterARM64::X0, ret)?;
                         self.check_killed()?;
+                        if let Some(y) = self.engine.get_data_mut().vfs.coop.yield_req.take() {
+                            return Ok(Some(SliceStop::CoopYield(y)));
+                        }
                         if self.engine.get_data().manual_stop || self.engine.is_stop_requested() {
-                            return Ok(Some(CallStep::Returned(self.engine.reg_read(RegisterARM64::X0)?)));
+                            return Ok(Some(SliceStop::Returned(self.engine.reg_read(RegisterARM64::X0)?)));
                         }
                         // A signal, or the return from one, goes on elsewhere.
                         cur_pc = self.engine.reg_read(RegisterARM64::PC)?;
@@ -1400,8 +1476,11 @@ impl AndroidEmulator {
                             cur_pc = self.service_pending_dlopen(&wanted)?;
                             continue;
                         }
+                        if let Some(y) = self.engine.get_data_mut().vfs.coop.yield_req.take() {
+                            return Ok(Some(SliceStop::CoopYield(y)));
+                        }
                         if self.engine.get_data().manual_stop || self.engine.is_stop_requested() {
-                            return Ok(Some(CallStep::Returned(self.engine.reg_read(RegisterARM64::X0)?)));
+                            return Ok(Some(SliceStop::Returned(self.engine.reg_read(RegisterARM64::X0)?)));
                         }
                         let pc_after = self.engine.reg_read(RegisterARM64::PC)?;
                         cur_pc = if pc_after != slot_addr && pc_after != next_pc {
@@ -1416,11 +1495,11 @@ impl AndroidEmulator {
                             && crate::jni::env::is_handler_jni_slot(slot_addr)
                         {
                             self.engine.reg_write(RegisterARM64::PC, slot_addr)?;
-                            return Ok(Some(CallStep::PendingJniSlot(slot_addr)));
+                            return Ok(Some(SliceStop::PendingJniSlot(slot_addr)));
                         }
                         calllog::dispatch_jni(&mut self.engine, slot_addr);
                         if self.engine.get_data().manual_stop || self.engine.is_stop_requested() {
-                            return Ok(Some(CallStep::Returned(self.engine.reg_read(RegisterARM64::X0)?)));
+                            return Ok(Some(SliceStop::Returned(self.engine.reg_read(RegisterARM64::X0)?)));
                         }
                         cur_pc = self.engine.reg_read(RegisterARM64::LR)?;
                     }
@@ -1459,18 +1538,27 @@ impl AndroidEmulator {
                         self.engine.get_data().vfs.breadcrumbs(),
                         detail,
                     );
-                    tracing::error!(
-                        target: "runidbg::crash",
-                        pc = format_args!("0x{:016x}", report.pc),
-                        location = %report.pc_location,
-                        reason = %report.reason,
-                        "\n{report}"
-                    );
+                    if self.threads.active.is_none()
+                        && (self.threads.mode != ThreadMode::Cooperative
+                            || self.engine.get_data().vfs.tid == self.engine.get_data().vfs.pid)
+                    {
+                        tracing::error!(
+                            target: "runidbg::crash",
+                            pc = format_args!("0x{:016x}", report.pc),
+                            location = %report.pc_location,
+                            reason = %report.reason,
+                            "\n{report}"
+                        );
+                    }
                     self.last_crash = Some(report.clone());
                     return Err(EmuError::GuestCrash(Box::new(report)));
                 }
                 RunStopReason::Timeout { pc } => {
                     let _ = self.engine.reg_write(RegisterARM64::PC, pc);
+                    let timed_out_wall = deadline.is_some_and(|dl| Instant::now() >= dl);
+                    if slice_is_quantum && slice_insns > 0 && !timed_out_wall {
+                        return Ok(Some(SliceStop::QuantumExpired(pc)));
+                    }
                     let report = CrashReport::capture(
                         &self.engine,
                         &self.linker,
@@ -1478,14 +1566,14 @@ impl AndroidEmulator {
                         self.engine.get_data().vfs.breadcrumbs(),
                         format!(
                             "ExecutionTimeout(timeout_us={}, max_instructions={})",
-                            self.exec_timeout_us, self.max_instructions
+                            slice_timeout_us, slice_insns
                         ),
                     );
                     self.last_crash = Some(report);
                     return Err(EmuError::ExecutionTimeout {
                         pc,
-                        timeout_us: self.exec_timeout_us,
-                        max_instructions: self.max_instructions,
+                        timeout_us: slice_timeout_us,
+                        max_instructions: slice_insns,
                     });
                 }
                 RunStopReason::HandOver { pc } => {
@@ -1494,7 +1582,10 @@ impl AndroidEmulator {
                     return Ok(None);
                 }
                 RunStopReason::Stopped => {
-                    return Ok(Some(CallStep::Returned(self.engine.reg_read(RegisterARM64::X0)?)));
+                    if let Some(y) = self.engine.get_data_mut().vfs.coop.yield_req.take() {
+                        return Ok(Some(SliceStop::CoopYield(y)));
+                    }
+                    return Ok(Some(SliceStop::Returned(self.engine.reg_read(RegisterARM64::X0)?)));
                 }
             }
         }

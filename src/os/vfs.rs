@@ -207,6 +207,8 @@ pub struct VirtualFs {
     pub(crate) replay_host_files: HashMap<String, Vec<u8>>,
     /// Thread names, limits, affinity and signal state.
     pub process: super::process::ProcessState,
+    /// Deterministic M:1 cooperative thread scheduler state (active under `ThreadMode::Cooperative`).
+    pub coop: super::coop::CoopKernel,
 }
 
 impl Default for VirtualFs {
@@ -298,6 +300,7 @@ impl VirtualFs {
             tt_bus: None,
             replay_host_files: HashMap::new(),
             process: Default::default(),
+            coop: Default::default(),
         }
     }
 
@@ -548,6 +551,7 @@ impl VirtualFs {
             state.sigmask,
             state.mmap_backings,
         );
+        self.coop = Default::default();
     }
 
     pub fn breadcrumbs(&self) -> &BreadcrumbRing {

@@ -104,8 +104,8 @@ interface EmuOptions {
   packageName?: string;
   searchPaths?: string[];
   hleAccel?: boolean;
-  /** Guest pthread model: "safepoint" (default; never-joined threads run after top-level calls) or "join". */
-  threads?: "safepoint" | "join";
+  /** Cooperative mode interleaves guest threads at blocking operations and instruction boundaries. */
+  threads?: "safepoint" | "join" | "cooperative";
   /** Per-thread budget for safe-point thread runs. */
   threadBudget?: ThreadBudget;
   heapSize?: number;
@@ -1790,12 +1790,22 @@ interface ThreadRunReport {
 }
 
 interface ThreadsNamespace {
-  mode(): "safepoint" | "join";
-  setMode(mode: "safepoint" | "join"): void;
-  info(): { mode: string; pending: number; budget: Required<ThreadBudget>; runs: ThreadRunReport[] };
+  mode(): "safepoint" | "join" | "cooperative";
+  setMode(mode: "safepoint" | "join" | "cooperative"): void;
+  info(): { mode: string; pending: number; budget: Required<ThreadBudget> & { quantumInstructions: number }; runs: ThreadRunReport[] };
   list(): ThreadRunReport[];
   pendingCount(): number;
   setBudget(budget: ThreadBudget): void;
   /** Runs pending threads now (top level only); returns the number of threads run. */
   runPending(): number;
+  /** Let the caller advance virtual time and step workers between host calls. */
+  setExternalCoSched(enabled: boolean): void;
+  currentTid(): number;
+  status(): { activeTid: number; runnableTids: number[]; liveWorkers: number; blockedCount: number; earliestDeadlineNs: string | null };
+  dump(): string;
+  /** Execute one worker slice at top level. Absolute deadlines use the unixNs clock. */
+  step(maxInsns?: number):
+    | { kind: "yielded"; activeTid: number; runnableCount: number; liveWorkers: number; earliestDeadlineNs: string | null }
+    | { kind: "idle"; blockedCount: number; liveWorkers: number; earliestDeadlineNs: string | null; deadlockReport: string | null }
+    | { kind: "returned"; x0: string; d0: string };
 }

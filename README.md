@@ -60,6 +60,12 @@ runidbg-cli calls libfoo.so --config clog.json                # 直接使用 lib
 
 每个 libc / JNI / 裸 `svc` 调用一行，含参数、返回值、`errno` 与调用位置（`库名!0x偏移`）。脚本中使用 `emu.calls.start({ libname, functions, categories, exclude, dump_bytes, output })`（在 `emu.load` 之前）与 `emu.calls.stop()`。`[anon]` 表示不属于任何库的代码（如解包出的第二阶段）。默认已过滤高频噪声；显式列出函数名即可恢复显示。
 
+## 协作式线程调度
+
+使用 `Emu.create({ threads: "cooperative" })` 在一个模拟 CPU 上交替运行多个 pthread。线程在阻塞或用完指令时间片时切换。用 `emu.threads.status()` 查看可运行线程与最近的定时器，用 `emu.threads.dump()` 查看各线程的等待原因。
+
+dexrs 桥接 API 4 启用 `setExternalCoSched(true)`，在两次原生调用之间通过 `emu.threads.step()` 调度工作线程。发起调用的方法返回后，工作线程仍可被唤醒并回调 Java。回调本身仍是同步的。独立运行时的默认线程模式保持不变。
+
 ## Quick Start
 
 直接下载 [GitHub Releases](https://github.com/tiwe0/runidbg/releases/latest) 预编译二进制（`macOS arm64` / `Linux x86_64 & arm64` / `Windows x86_64`），或从源码构建：

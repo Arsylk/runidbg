@@ -1,11 +1,15 @@
 use unicorn_engine::unicorn_const::Prot;
 use unicorn_engine::{RegisterARM64, UcHookId, Unicorn};
 
-use crate::backend::{decode_arm64_svc_imm, BackendWithData, CpuBackend, SVC_IMM_HLE_BY_INDEX, SVC_IMM_THREAD_END};
+use crate::backend::{
+    capture_generic_context, decode_arm64_svc_imm, BackendWithData, CpuBackend, SVC_IMM_HLE_BY_INDEX,
+    SVC_IMM_THREAD_END,
+};
 use crate::loader::trampoline::TRAMPOLINE_BASE;
 
 use crate::error::EmuResult;
 use crate::memory::{read_guest_cstr as read_guest_c_string, MemoryManager};
+use crate::os::coop::CoopYieldKind;
 use crate::os::net::{
     parse_sockaddr, serialize_sockaddr, AF_INET, FIONBIO, O_NONBLOCK, SIOCGIFADDR, SIOCGIFCONF,
     SIOCGIFFLAGS, SIOCGIFHWADDR, SIOCGIFNETMASK,
@@ -144,6 +148,7 @@ pub const SYS_UMASK: u64 = 166;
 pub const SYS_GETCPU: u64 = 168;
 pub const SYS_MREMAP: u64 = 216;
 pub const SYS_CLONE: u64 = 220;
+pub const SYS_CLONE3: u64 = 435;
 pub const SYS_MLOCK: u64 = 228;
 pub const SYS_MUNLOCK: u64 = 229;
 pub const SYS_PERF_EVENT_OPEN: u64 = 241;
@@ -400,6 +405,9 @@ where
     } else {
         dispatch_syscall(uc, nr, args, get_state)
     };
+    if get_state(uc.get_data_mut()).1.coop.maybe_request_reslice(false) {
+        let _ = CpuBackend::stop(uc);
+    }
     if get_state(uc.get_data_mut()).1.process.pending_signals.is_empty() {
         return ret;
     }
@@ -1224,7 +1232,8 @@ where
         }
         // 反调试对抗：`ptrace(PTRACE_TRACEME, ...)` 伪装未被任何调试器附加，直接返回 0
         SYS_PTRACE => 0,
-        // 虚拟时钟加速：`nanosleep(req, rem)` 不做真实宿主睡眠，直接将虚拟单调时钟快进对应纳秒
+        // 虚拟时钟加速：`nanosleep(req, rem)` 不做真实宿主睡眠，直接将虚拟单调时钟快进对应纳秒；
+        // 在协作式多线程模式下存在其他活跃线程时挂起当前线程，让其他线程先运行。
         SYS_NANOSLEEP => {
             let req_addr = args[0];
             let rem_addr = args[1];
@@ -1240,36 +1249,146 @@ where
             let delta_ns = (sec as u64)
                 .saturating_mul(1_000_000_000)
                 .saturating_add(nsec as u64);
-            {
+            let park = {
                 let (_, vfs) = get_state(uc.get_data_mut());
-                vfs.advance_clock_nanos(delta_ns);
-            }
+                if vfs.coop.should_park_sleep() {
+                    let wake_ns = vfs.clock_nanos().saturating_add(delta_ns);
+                    vfs.coop
+                        .request_yield(CoopYieldKind::Sleep { wake_ns, rem_addr }, false);
+                    true
+                } else {
+                    vfs.advance_clock_nanos(delta_ns);
+                    false
+                }
+            };
             if rem_addr != 0 && rem_addr != req_addr {
                 let _ = uc.mem_write(rem_addr, &[0u8; 16]);
             }
+            if park {
+                let _ = CpuBackend::stop(uc);
+            }
             0
         }
-        // 单线程/协作式 futex：防止 Bionic pthread_mutex / pthread_once 在模拟环境中死锁
+        // 单线程/协作式 futex
         SYS_FUTEX => {
-            // futex(uaddr, op, val, ...)
+            // futex(uaddr, op, val, timeout/val2, uaddr2, val3)
             let uaddr = args[0];
-            let op = (args[1] as u32) & 0x7F; // 去除 FUTEX_PRIVATE_FLAG (128)
+            let raw_op = args[1] as u32;
+            let op = raw_op & 0x7F; // 去除 FUTEX_PRIVATE_FLAG (128) 与 FUTEX_CLOCK_REALTIME (256)
+            let clock_realtime = (raw_op & 256) != 0;
             let val = args[2] as u32;
-            match op {
-                // FUTEX_WAIT (0) / FUTEX_WAIT_BITSET (9)
-                0 | 9 => {
-                    let mut cur = [0u8; 4];
-                    if uc.mem_read(uaddr, &mut cur).is_err() {
-                        return EFAULT;
+            let coop_enabled = get_state(uc.get_data_mut()).1.coop.enabled;
+            if !coop_enabled {
+                match op {
+                    // FUTEX_WAIT (0) / FUTEX_WAIT_BITSET (9)
+                    0 | 9 => {
+                        let mut cur = [0u8; 4];
+                        if uc.mem_read(uaddr, &mut cur).is_err() {
+                            return EFAULT;
+                        }
+                        if u32::from_le_bytes(cur) != val {
+                            return -11; // -EAGAIN
+                        }
+                        0
                     }
-                    if u32::from_le_bytes(cur) != val {
-                        return -11; // -EAGAIN
-                    }
-                    0
+                    // FUTEX_WAKE (1) / FUTEX_WAKE_BITSET (10)
+                    1 | 10 => 1,
+                    _ => 0,
                 }
-                // FUTEX_WAKE (1) / FUTEX_WAKE_BITSET (10)
-                1 | 10 => 1,
-                _ => 0,
+            } else {
+                match op {
+                    // FUTEX_WAIT (0) / FUTEX_WAIT_BITSET (9)
+                    0 | 9 => {
+                        let mut cur = [0u8; 4];
+                        if uc.mem_read(uaddr, &mut cur).is_err() {
+                            return EFAULT;
+                        }
+                        if u32::from_le_bytes(cur) != val {
+                            return -11; // -EAGAIN
+                        }
+                        let bitset = if op == 9 { args[5] as u32 } else { u32::MAX };
+                        if bitset == 0 {
+                            return EINVAL;
+                        }
+                        let timeout_ptr = args[3];
+                        let deadline_ns = if timeout_ptr != 0 {
+                            let mut ts = [0u8; 16];
+                            if uc.mem_read(timeout_ptr, &mut ts).is_err() {
+                                return EFAULT;
+                            }
+                            let sec = i64::from_le_bytes(ts[0..8].try_into().unwrap_or([0; 8]));
+                            let nsec = i64::from_le_bytes(ts[8..16].try_into().unwrap_or([0; 8]));
+                            if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+                                return EINVAL;
+                            }
+                            let ts_ns = (sec as u64)
+                                .saturating_mul(1_000_000_000)
+                                .saturating_add(nsec as u64);
+                            let (_, vfs) = get_state(uc.get_data_mut());
+                            let mono = vfs.clock_nanos();
+                            let dl = if op == 0 {
+                                mono.saturating_add(ts_ns)
+                            } else if clock_realtime {
+                                let rt = vfs.realtime_clock_nanos();
+                                mono.saturating_add(ts_ns.saturating_sub(rt))
+                            } else {
+                                ts_ns
+                            };
+                            if dl <= mono {
+                                return -110; // -ETIMEDOUT
+                            }
+                            Some(dl)
+                        } else {
+                            None
+                        };
+                        {
+                            let (_, vfs) = get_state(uc.get_data_mut());
+                            let tid = vfs.tid;
+                            vfs.coop.futex_enqueue(uaddr, tid, bitset);
+                            vfs.coop.request_yield(
+                                CoopYieldKind::BlockFutex {
+                                    uaddr,
+                                    bitset,
+                                    deadline_ns,
+                                },
+                                false,
+                            );
+                        }
+                        let _ = CpuBackend::stop(uc);
+                        0
+                    }
+                    // FUTEX_WAKE (1) / FUTEX_WAKE_BITSET (10)
+                    1 | 10 => {
+                        let bitset = if op == 10 { args[5] as u32 } else { u32::MAX };
+                        if bitset == 0 {
+                            return EINVAL;
+                        }
+                        let (_, vfs) = get_state(uc.get_data_mut());
+                        vfs.coop.futex_wake(uaddr, val as usize, bitset) as i64
+                    }
+                    // FUTEX_REQUEUE (3) / FUTEX_CMP_REQUEUE (4)
+                    3 | 4 => {
+                        if op == 4 {
+                            let mut cur = [0u8; 4];
+                            if uc.mem_read(uaddr, &mut cur).is_err() {
+                                return EFAULT;
+                            }
+                            if u32::from_le_bytes(cur) != args[5] as u32 {
+                                return -11; // -EAGAIN
+                            }
+                        }
+                        let (_, vfs) = get_state(uc.get_data_mut());
+                        let (woken, requeued) =
+                            vfs.coop
+                                .futex_requeue(uaddr, args[4], val as usize, args[3] as usize);
+                        if op == 4 {
+                            (woken + requeued) as i64
+                        } else {
+                            woken as i64
+                        }
+                    }
+                    _ => 0,
+                }
             }
         }
         SYS_SYSINFO => {
@@ -1363,14 +1482,38 @@ where
                 .saturating_mul(1_000_000_000)
                 .saturating_add(nsec as u64);
             let abs_time = (flags & 1) != 0;
-            {
+            let park = {
                 let (_, vfs) = get_state(uc.get_data_mut());
-                if let Err(e) = vfs.clock_nanosleep(clk_id, abs_time, req_ns) {
-                    return e;
+                if vfs.coop.should_park_sleep() {
+                    let now_clk = match vfs.current_clock_ns_for_id(clk_id) {
+                        Ok(v) => v,
+                        Err(e) => return e,
+                    };
+                    let delta = if abs_time {
+                        req_ns.saturating_sub(now_clk)
+                    } else {
+                        req_ns
+                    };
+                    if delta > 0 {
+                        let wake_ns = vfs.clock_nanos().saturating_add(delta);
+                        vfs.coop
+                            .request_yield(CoopYieldKind::Sleep { wake_ns, rem_addr }, false);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    if let Err(e) = vfs.clock_nanosleep(clk_id, abs_time, req_ns) {
+                        return e;
+                    }
+                    false
                 }
-            }
+            };
             if !abs_time && rem_addr != 0 && rem_addr != req_addr {
                 let _ = uc.mem_write(rem_addr, &[0u8; 16]);
+            }
+            if park {
+                let _ = CpuBackend::stop(uc);
             }
             0
         }
@@ -1434,7 +1577,169 @@ where
             }
             0
         }
-        SYS_EXIT | SYS_EXIT_GROUP => {
+        SYS_CLONE if (args[0] & 0x100 != 0) && (args[0] & 0x4000 == 0) => {
+            // Raw thread creation: clone(flags, child_stack, ptid, tls, ctid) with CLONE_VM.
+            let coop_enabled = get_state(uc.get_data_mut()).1.coop.enabled;
+            if !coop_enabled {
+                return ENOSYS;
+            }
+            const CLONE_SETTLS: u64 = 0x0008_0000;
+            const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+            const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+            const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+            let (flags, child_stack, ptid_ptr, tls, ctid_ptr) =
+                (args[0], args[1], args[2], args[3], args[4]);
+            let Ok(mut child_ctx) = capture_generic_context(uc) else {
+                return EINVAL;
+            };
+            let (tid, parent_errno_addr) = {
+                let (_, vfs) = get_state(uc.get_data_mut());
+                let tid = vfs.coop.alloc_tid(vfs.pid);
+                vfs.inherit_thread_state(vfs.tid, tid);
+                let eaddr = vfs
+                    .coop
+                    .threads
+                    .get(&vfs.tid)
+                    .map_or(crate::cpu::TLS_BASE + 0x2000, |t| t.errno_addr);
+                (tid, eaddr)
+            };
+            if (flags & CLONE_PARENT_SETTID) != 0 && ptid_ptr != 0 {
+                let _ = uc.mem_write(ptid_ptr, &tid.to_le_bytes());
+            }
+            if (flags & CLONE_CHILD_SETTID) != 0 && ctid_ptr != 0 {
+                let _ = uc.mem_write(ctid_ptr, &tid.to_le_bytes());
+            }
+            child_ctx.x[0] = 0; // Child sees return value 0.
+            if child_stack != 0 {
+                child_ctx.sp = child_stack;
+            }
+            if (flags & CLONE_SETTLS) != 0 {
+                child_ctx.tpidr_el0 = tls;
+            }
+            let clear_child_tid = if (flags & CLONE_CHILD_CLEARTID) != 0 {
+                ctid_ptr
+            } else {
+                0
+            };
+            let child_tls = child_ctx.tpidr_el0;
+            let child_sp = child_ctx.sp;
+            {
+                let (_, vfs) = get_state(uc.get_data_mut());
+                vfs.coop.spawn_raw_clone(
+                    tid,
+                    child_ctx,
+                    clear_child_tid,
+                    child_sp,
+                    child_tls,
+                    parent_errno_addr,
+                );
+            }
+            tid as i64
+        }
+        SYS_CLONE3 => {
+            // clone3(struct clone_args *cl_args, size_t size)
+            let coop_enabled = get_state(uc.get_data_mut()).1.coop.enabled;
+            let (cl_args_ptr, size) = (args[0], args[1] as usize);
+            if cl_args_ptr == 0 || size < 64 {
+                return EINVAL;
+            }
+            let mut raw = [0u8; 64];
+            if uc.mem_read(cl_args_ptr, &mut raw).is_err() {
+                return EFAULT;
+            }
+            let u64_at = |off: usize| u64::from_le_bytes(raw[off..off + 8].try_into().unwrap());
+            let flags = u64_at(0);
+            let child_tid_ptr = u64_at(16);
+            let parent_tid_ptr = u64_at(24);
+            let stack = u64_at(40);
+            let stack_size = u64_at(48);
+            let tls = u64_at(56);
+            if (flags & 0x100) == 0 || (flags & 0x4000) != 0 {
+                // Fork-style clone3
+                return i64::from(get_state(uc.get_data_mut()).1.pid) + 1;
+            }
+            if !coop_enabled {
+                return ENOSYS;
+            }
+            const CLONE_SETTLS: u64 = 0x0008_0000;
+            const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+            const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+            const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+            let Ok(mut child_ctx) = capture_generic_context(uc) else {
+                return EINVAL;
+            };
+            let (tid, parent_errno_addr) = {
+                let (_, vfs) = get_state(uc.get_data_mut());
+                let tid = vfs.coop.alloc_tid(vfs.pid);
+                vfs.inherit_thread_state(vfs.tid, tid);
+                let eaddr = vfs
+                    .coop
+                    .threads
+                    .get(&vfs.tid)
+                    .map_or(crate::cpu::TLS_BASE + 0x2000, |t| t.errno_addr);
+                (tid, eaddr)
+            };
+            if (flags & CLONE_PARENT_SETTID) != 0 && parent_tid_ptr != 0 {
+                let _ = uc.mem_write(parent_tid_ptr, &tid.to_le_bytes());
+            }
+            if (flags & CLONE_CHILD_SETTID) != 0 && child_tid_ptr != 0 {
+                let _ = uc.mem_write(child_tid_ptr, &tid.to_le_bytes());
+            }
+            child_ctx.x[0] = 0;
+            if stack != 0 {
+                child_ctx.sp = stack.wrapping_add(stack_size) & !0xf;
+            }
+            if (flags & CLONE_SETTLS) != 0 {
+                child_ctx.tpidr_el0 = tls;
+            }
+            let clear_child_tid = if (flags & CLONE_CHILD_CLEARTID) != 0 {
+                child_tid_ptr
+            } else {
+                0
+            };
+            let child_tls = child_ctx.tpidr_el0;
+            let child_sp = child_ctx.sp;
+            {
+                let (_, vfs) = get_state(uc.get_data_mut());
+                vfs.coop.spawn_raw_clone(
+                    tid,
+                    child_ctx,
+                    clear_child_tid,
+                    child_sp,
+                    child_tls,
+                    parent_errno_addr,
+                );
+            }
+            tid as i64
+        }
+        SYS_EXIT => {
+            let thread_exit = {
+                let (_, vfs) = get_state(uc.get_data_mut());
+                if vfs.coop.enabled {
+                    let is_worker = vfs.coop.threads.get(&vfs.tid).is_some_and(|t| !t.is_main);
+                    if is_worker || vfs.coop.has_other_live_threads() {
+                        vfs.coop.request_yield(
+                            CoopYieldKind::ThreadExit {
+                                retval: args[0],
+                                is_raw_exit: true,
+                            },
+                            false,
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            let _ = CpuBackend::stop(uc);
+            if thread_exit {
+                return 0;
+            }
+            0
+        }
+        SYS_EXIT_GROUP => {
             let _ = CpuBackend::stop(uc);
             0
         }
