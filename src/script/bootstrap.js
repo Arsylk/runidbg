@@ -788,6 +788,7 @@
               n(o.maxThreadsPerSafePoint),
               n(o.maxTotalRuns)
             );
+            __native.emuThreadSetChildInstructions(emuId, n(o.childInstructions));
           },
           runPending() {
             return __native.emuThreadRunPending(emuId);

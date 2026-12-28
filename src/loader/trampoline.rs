@@ -180,7 +180,9 @@ pub enum HleBuiltin {
     // Process-control libc calls. A single-process deterministic emulator cannot
     // fork/exec/wait; these model the device-faithful benign outcome so packer
     // anti-debug/launcher code takes the normal (undebugged, parent) branch.
-    ForkParent,
+    Fork,
+    /// libc's `clone`, whose child calls a function: only the parent goes on.
+    CloneParent,
     WaitpidStub,
     ExecFail,
     // Integer absolute value (pure).
@@ -558,11 +560,13 @@ impl HleBuiltin {
             "preadv" | "preadv64" => Some(Self::Sys(sys::SYS_PREADV)),
             "pwritev" | "pwritev64" => Some(Self::Sys(sys::SYS_PWRITEV)),
             // Process control — faithful benign outcomes (no real child/exec).
-            "fork" | "vfork" | "__fork" | "clone" => Some(Self::ForkParent),
+            "fork" | "vfork" | "__fork" => Some(Self::Fork),
+            "clone" => Some(Self::CloneParent),
             "waitpid" | "wait4" => Some(Self::WaitpidStub),
             "execve" | "execv" | "execvp" | "execvpe" | "execl" | "execlp" | "execle"
             | "fexecve" => Some(Self::ExecFail),
-            "ptrace" | "flockfile" | "funlockfile" | "ftrylockfile" | "vsyslog" => {
+            "ptrace" => Some(Self::Sys(sys::SYS_PTRACE)),
+            "flockfile" | "funlockfile" | "ftrylockfile" | "vsyslog" => {
                 Some(Self::NoopZero)
             }
             "remove" => Some(Self::Unlink),
@@ -899,7 +903,7 @@ pub(crate) struct AssetDirStream {
 /// 基于随仓静态编译标准 C `zlib 1.4`（`-DZ_PREFIX`）的流式 `z_stream` RAII 封装，
 /// 保证 `deflate*`/`inflate*` 全平台（含 macOS/Windows/Linux）与 Android 标准 `libz` 字节级一致、
 /// 零 `crc32` 符号冲突且自动释放底层状态。
-struct ZlibStreamState {
+pub(crate) struct ZlibStreamState {
     raw: Box<crate::loader::stock_zlib::z_stream>,
     /// gzip 模式（`window_bits > 15`）下显式绑定 `os = 3` (Unix/Linux/Android)，
     /// 避免 macOS (`0x13`) / Windows (`0x0a`) 宿主机 `OS_CODE` 泄漏到模拟输出。
@@ -1525,6 +1529,14 @@ impl TrampolineTable {
         self.next_data_addr = snap.next_data_addr;
         self.strtok_cursor = snap.strtok_cursor;
         self.clear_transient_caches();
+    }
+
+    /// The open streams, which no snapshot keeps.
+    pub(crate) fn swap_zlib_streams(
+        &mut self,
+        streams: HashMap<u64, ZlibStreamState>,
+    ) -> HashMap<u64, ZlibStreamState> {
+        std::mem::replace(&mut self.zlib_streams, streams)
     }
 
     pub(crate) fn clear_zlib_streams(&mut self) {
@@ -3723,6 +3735,9 @@ where
     });
     if let Some(req) = get_state(uc.get_data_mut()).2.coop.yield_req.as_mut() {
         req.resume_at_lr = true;
+    }
+    if let Some(req) = &mut get_state(uc.get_data_mut()).2.process.fork_request {
+        req.at_lr = true;
     }
     c_errno_ret(uc, errno_addr, res)
 }
@@ -5977,32 +5992,45 @@ where
         }
         HleBuiltin::Abort => {
             let (_, _, vfs) = get_state(uc.get_data_mut());
-            vfs.breadcrumbs().push("[HLE FATAL] abort()");
-            tracing::error!(target: "runidbg::hle", "Guest 调用 abort()，终止仿真");
-            get_state(uc.get_data_mut()).0.threads.stop_request = Some("abort()".to_string());
+            if !vfs.process.child_gets_signal(6) {
+                vfs.breadcrumbs().push("[HLE FATAL] abort()");
+                tracing::error!(target: "runidbg::hle", "Guest 调用 abort()，终止仿真");
+                get_state(uc.get_data_mut()).0.threads.stop_request = Some("abort()".to_string());
+            }
             let _ = CpuBackend::stop(uc);
             0
         }
         HleBuiltin::Exit => {
-            get_state(uc.get_data_mut()).0.threads.stop_request =
-                Some(format!("exit({})", x0 as i32));
+            let (table, _, vfs) = get_state(uc.get_data_mut());
+            if !vfs.process.child_exits(x0 as i32) {
+                table.threads.stop_request = Some(format!("exit({})", x0 as i32));
+            }
             let _ = CpuBackend::stop(uc);
             x0
         }
-        HleBuiltin::ForkParent => {
-            // fork/vfork/clone: the parent's branch, with the id of a child (SIGCHLD).
+        HleBuiltin::CloneParent => {
+            crate::os::process_calls::add_child(get_state(uc.get_data_mut()).2).into()
+        }
+        HleBuiltin::Fork => {
+            // SIGCHLD
             libc_syscall(uc, get_state, sys::SYS_CLONE, [17, 0, 0, 0, 0, 0])
         }
         HleBuiltin::WaitpidStub => {
-            // The child of `fork` has ended with status 0.
             libc_syscall(uc, get_state, sys::SYS_WAIT4, [x0, x1, x2, 0, 0, 0])
         }
         HleBuiltin::ExecFail => {
             // execve/execl*: cannot replace the process image; behave as a failed
             // exec (returns -1, errno=ENOENT) so the guest follows its error path
             // rather than vanishing into an un-emulated new program.
-            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
-            c_errno_ret(uc, errno_addr, -2)
+            if crate::os::process_calls::exec_child(uc, x0, &mut |d| {
+                let (_, mem, vfs) = get_state(d);
+                (mem, vfs)
+            }) {
+                0
+            } else {
+                let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
+                c_errno_ret(uc, errno_addr, -2)
+            }
         }
         HleBuiltin::Abs => (x0 as i32).unsigned_abs() as u64,
         HleBuiltin::Llabs => (x0 as i64).unsigned_abs(),

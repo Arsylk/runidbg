@@ -297,6 +297,15 @@ emu.load("./libs/libfoo.so"); // 到达断点后打印可直接粘贴的 gdb 连
 - 设置 `solib-search-path` 后 gdb 会按模块基址自动加载符号；也可按启动日志提示执行 `add-symbol-file <lib.so> -o <base>`。
 - 在未映射地址下断点会报错（`E01`），不再静默接受。
 
+### `fork` 子进程
+
+`fork` / `vfork` / `clone`（系统调用，不带 `CLONE_VM`）的子进程会先于父进程执行：在父进程状态的完整副本上运行，直到退出、调用 `exec`、或被信号终止/停止，随后父进程恢复原状继续，`waitpid` 返回真实状态（含 `PTRACE_TRACEME` 后 `exec` 触发的 `SIGTRAP` 停止 `0x57f`）。
+
+- 子进程写入的文件、管道与 `MAP_SHARED` 内存会保留；其余内存、FD 表与 JNI 状态不影响父进程。
+- `exec` 指定的程序本身不会运行，因此没有输出。
+- 超过 2000 万条指令仍未结束的子进程（如常驻看门狗）视为正常退出；上限可用 `emu.threads.setBudget({ childInstructions })` 调整。
+- Trace、时间旅行录制与 gdb 会话中不执行子进程；libc `clone(fn, …)` 的子函数同样不执行。
+
 ---
 
 ## 7. Rust 库嵌入用法

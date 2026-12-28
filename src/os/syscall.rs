@@ -148,6 +148,8 @@ pub const SYS_UMASK: u64 = 166;
 pub const SYS_GETCPU: u64 = 168;
 pub const SYS_MREMAP: u64 = 216;
 pub const SYS_CLONE: u64 = 220;
+pub const SYS_EXECVE: u64 = 221;
+pub const SYS_EXECVEAT: u64 = 281;
 pub const SYS_CLONE3: u64 = 435;
 pub const SYS_MLOCK: u64 = 228;
 pub const SYS_MUNLOCK: u64 = 229;
@@ -1254,7 +1256,14 @@ where
             get_state(uc.get_data_mut()).1.net.shutdown(fd, how)
         }
         // 反调试对抗：`ptrace(PTRACE_TRACEME, ...)` 伪装未被任何调试器附加，直接返回 0
-        SYS_PTRACE => 0,
+        SYS_PTRACE => {
+            if let (0, Some(child)) =
+                (args[0], &mut get_state(uc.get_data_mut()).1.process.child)
+            {
+                child.traced = true;
+            }
+            0
+        }
         // 虚拟时钟加速：`nanosleep(req, rem)` 不做真实宿主睡眠，直接将虚拟单调时钟快进对应纳秒；
         // 在协作式多线程模式下存在其他活跃线程时挂起当前线程，让其他线程先运行。
         SYS_NANOSLEEP => {
@@ -1756,13 +1765,14 @@ where
                     false
                 }
             };
-            let _ = CpuBackend::stop(uc);
-            if thread_exit {
-                return 0;
+            if !thread_exit {
+                get_state(uc.get_data_mut()).1.process.child_exits(args[0] as i32);
             }
+            let _ = CpuBackend::stop(uc);
             0
         }
         SYS_EXIT_GROUP => {
+            get_state(uc.get_data_mut()).1.process.child_exits(args[0] as i32);
             let _ = CpuBackend::stop(uc);
             0
         }

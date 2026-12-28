@@ -55,6 +55,8 @@ pub fn deliver_pending<B: CpuBackend + ?Sized>(
             state.fatal = Some(format!(
                 "SIGSYS (SYS_SECCOMP): system call {nr} is not allowed for apps and there is no handler"
             ));
+        } else if action.handler == 0 && state.child_gets_signal(sig.signo) {
+            tracing::debug!(target: "runidbg::signal", signo = sig.signo, "ends the forked child");
         } else {
             tracing::debug!(target: "runidbg::signal", signo = sig.signo, "dropped: no handler");
             continue;

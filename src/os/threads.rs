@@ -134,6 +134,9 @@ pub struct ThreadBudget {
     pub max_total_runs: usize,
     /// Instruction quantum per context-switch slice in [`ThreadMode::Cooperative`].
     pub quantum_instructions: usize,
+    /// Instructions a forked child may run (0 = no limit). One that has not ended by then works
+    /// beside its parent, which goes on as if the child had ended well.
+    pub child_instructions: usize,
 }
 
 impl Default for ThreadBudget {
@@ -145,6 +148,7 @@ impl Default for ThreadBudget {
             max_threads_per_safe_point: 16,
             max_total_runs: 256,
             quantum_instructions: crate::os::coop::DEFAULT_QUANTUM_INSNS,
+            child_instructions: 20_000_000,
         }
     }
 }

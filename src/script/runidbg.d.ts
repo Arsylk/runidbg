@@ -1774,6 +1774,8 @@ interface ThreadBudget {
   maxSegments?: number;
   maxThreadsPerSafePoint?: number;
   maxTotalRuns?: number;
+  /** `fork` 子进程最多执行的指令数（0 = 不限），超出后父进程视其已正常退出。 */
+  childInstructions?: number;
 }
 
 interface ThreadRunReport {

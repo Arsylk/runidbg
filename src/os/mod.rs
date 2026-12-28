@@ -5,7 +5,7 @@ pub mod file_calls;
 pub mod files;
 pub mod net;
 pub mod process;
-mod process_calls;
+pub(crate) mod process_calls;
 pub mod procfs;
 pub mod seccomp;
 pub mod signal;

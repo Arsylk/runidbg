@@ -215,6 +215,14 @@ pub struct CoopThread {
     pub segments: usize,
 }
 
+impl CoopThread {
+    /// The thread ran a whole slice of `insns` without yielding.
+    pub(crate) fn use_up_slice(&mut self, insns: usize) {
+        self.insns_executed = self.insns_executed.saturating_add(insns as u64);
+        self.segments = self.segments.saturating_sub(1);
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MutexState {
     pub kind: MutexKind,

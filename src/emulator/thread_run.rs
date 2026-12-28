@@ -705,7 +705,8 @@ impl AndroidEmulator {
     }
 
     /// A worker may repeatedly yield before exhausting a single instruction
-    /// quantum. Bound resumptions independently of full-quantum accounting.
+    /// quantum. Bound those resumptions; `CoopThread::use_up_slice` takes back full quanta,
+    /// which the instruction limit counts.
     fn worker_segment_exhausted(&mut self, tid: u32) -> bool {
         let limit = self.threads.budget.max_segments;
         let Some(t) = self.engine.get_data_mut().vfs.coop.threads.get_mut(&tid) else {
@@ -935,7 +936,7 @@ impl AndroidEmulator {
                         .threads
                         .get_mut(&cur_tid)
                     {
-                        t.insns_executed = t.insns_executed.saturating_add(slice_insns as u64);
+                        t.use_up_slice(slice_insns);
                     }
                     if !is_main
                         && worker_budget > 0
@@ -1133,7 +1134,7 @@ impl AndroidEmulator {
                             .threads
                             .get_mut(&next_tid)
                         {
-                            t.insns_executed = t.insns_executed.saturating_add(slice_insns as u64);
+                            t.use_up_slice(slice_insns);
                         }
                         if worker_budget > 0
                             && self
@@ -1381,7 +1382,7 @@ impl AndroidEmulator {
             }
             Ok(SliceStop::QuantumExpired(pc)) => {
                 if let Some(t) = self.engine.get_data_mut().vfs.coop.threads.get_mut(&tid) {
-                    t.insns_executed = t.insns_executed.saturating_add(slice_insns as u64);
+                    t.use_up_slice(slice_insns);
                 }
                 if worker_budget > 0
                     && self

@@ -456,6 +456,30 @@ pub struct HeapSnapshot {
     pub next_alloc_seq: u64,
 }
 
+/// All memory of the guest with its layout, for `fork`.
+pub(crate) struct MemoryImage {
+    /// Consecutive mapped pages with their bytes.
+    runs: Vec<(u64, Vec<u8>)>,
+    mapped_pages: BTreeSet<u64>,
+    regions: BTreeMap<u64, VmaRegion>,
+    sparse: BTreeMap<u64, SparseRegion>,
+    shared: BTreeMap<u64, u64>,
+    heap: HeapSnapshot,
+    active_heap_allocs: HashMap<u64, u64>,
+}
+
+/// Consecutive pages as `(start, end)`.
+fn page_runs<'a>(pages: impl IntoIterator<Item = &'a u64>) -> Vec<(u64, u64)> {
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    for &page in pages {
+        match runs.last_mut() {
+            Some((_, end)) if *end == page => *end += PAGE_SIZE,
+            _ => runs.push((page, page + PAGE_SIZE)),
+        }
+    }
+    runs
+}
+
 /// 模拟器 MMU 内存管理器
 /// 负责 4KB 页对齐映射、区间表维护、mmap/munmap/mprotect/brk、安全读写以及模拟堆管理
 pub struct MemoryManager {
@@ -1551,6 +1575,71 @@ impl MemoryManager {
     #[inline]
     pub fn is_page_mapped(&self, addr: u64) -> bool {
         self.mapped_pages.contains(&align_down(addr, PAGE_SIZE))
+    }
+
+    pub(crate) fn capture_image<B: CpuBackend + ?Sized>(&self, uc: &B) -> EmuResult<MemoryImage> {
+        let mut runs = Vec::new();
+        for (start, end) in page_runs(&self.mapped_pages) {
+            let mut bytes = vec![0u8; (end - start) as usize];
+            uc.mem_read(start, &mut bytes)?;
+            runs.push((start, bytes));
+        }
+        Ok(MemoryImage {
+            runs,
+            mapped_pages: self.mapped_pages.clone(),
+            regions: self.regions.clone(),
+            sparse: self.sparse.clone(),
+            shared: self.shared.clone(),
+            heap: self.heap_snapshot(),
+            active_heap_allocs: self.active_heap_allocs.clone(),
+        })
+    }
+
+    /// Back to `image`. What was written to its `MAP_SHARED` mappings stays.
+    pub(crate) fn restore_image<B: CpuBackend + ?Sized>(
+        &mut self,
+        uc: &mut B,
+        image: MemoryImage,
+    ) -> EmuResult<()> {
+        let layout = |regions: &BTreeMap<u64, VmaRegion>| -> Vec<(u64, u64, u32)> {
+            regions.values().map(|r| (r.start, r.end, r.perms.0)).collect()
+        };
+        let changed = self.mapped_pages != image.mapped_pages
+            || layout(&self.regions) != layout(&image.regions);
+        for (start, end) in page_runs(self.mapped_pages.difference(&image.mapped_pages)) {
+            let _ = uc.flush_cache(start, end);
+            uc.mem_unmap(start, end - start)?;
+        }
+        let lost: BTreeSet<u64> = image.mapped_pages.difference(&self.mapped_pages).copied().collect();
+        for (start, end) in page_runs(&lost) {
+            uc.mem_map(start, end - start, Prot::ALL)?;
+        }
+        let page_len = PAGE_SIZE as usize;
+        for (start, bytes) in &image.runs {
+            let mut now = vec![0u8; bytes.len()];
+            uc.mem_read(*start, &mut now)?;
+            for (i, page) in bytes.chunks_exact(page_len).enumerate() {
+                let at = start + i as u64 * PAGE_SIZE;
+                let shared = image.shared.range(..=at).next_back().is_some_and(|(_, &end)| at < end);
+                if page != &now[i * page_len..][..page_len] && (!shared || lost.contains(&at)) {
+                    uc.mem_write(at, page)?;
+                    let _ = uc.flush_cache(at, at + PAGE_SIZE);
+                }
+            }
+        }
+        if changed {
+            for r in image.regions.values() {
+                uc.mem_protect(r.start, r.end - r.start, r.perms)?;
+            }
+            self.layout_epoch += 1;
+        }
+        self.mapped_pages = image.mapped_pages;
+        self.regions = image.regions;
+        self.sparse = image.sparse;
+        self.shared = image.shared;
+        self.restore_heap_snapshot(&image.heap);
+        self.active_heap_allocs = image.active_heap_allocs;
+        Ok(())
     }
 
     pub(crate) fn mapped_pages(&self) -> &BTreeSet<u64> {

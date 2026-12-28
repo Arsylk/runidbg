@@ -6468,6 +6468,7 @@ pub(super) fn register_native_bridge<'js>(
                     bo.set("maxThreadsPerSafePoint", b.max_threads_per_safe_point as f64)?;
                     bo.set("maxTotalRuns", b.max_total_runs as f64)?;
                     bo.set("quantumInstructions", b.quantum_instructions as f64)?;
+                    bo.set("childInstructions", b.child_instructions as f64)?;
                     obj.set("budget", bo)?;
                     let arr = Array::new(ctx.clone())?;
                     for (i, r) in entry.emu.thread_reports().iter().enumerate() {
@@ -6495,6 +6496,30 @@ pub(super) fn register_native_bridge<'js>(
                     }
                     obj.set("runs", arr)?;
                     Ok(obj)
+                },
+            )?,
+        )?;
+    }
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "emuThreadSetChildInstructions",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, emu_id: usize, max_insns: f64| -> rquickjs::Result<()> {
+                    let mut h = host
+                        .try_borrow_mut()
+                        .map_err(|_| throw_err(&ctx, "ScriptHost 借用冲突"))?;
+                    let entry = h
+                        .emus
+                        .get_mut(emu_id)
+                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                    if max_insns >= 0.0 {
+                        let mut b = entry.emu.thread_budget();
+                        b.child_instructions = max_insns as usize;
+                        entry.emu.set_thread_budget(b);
+                    }
+                    Ok(())
                 },
             )?,
         )?;

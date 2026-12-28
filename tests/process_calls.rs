@@ -324,3 +324,82 @@ fn procfs_and_sysfs_files_cannot_be_mapped() {
         }
     }
 }
+
+/// `fork` runs the child on its own copy of the process, and `waitpid` tells how it ended.
+#[test]
+fn forked_children_run_and_leave_the_parent_alone() {
+    const ECHILD: i64 = -10;
+    for mut g in guests() {
+        let [fork, waitpid, dup2, close, write, exit, ptrace, execl, raise, getpid, sleep] = [
+            "fork", "waitpid", "dup2", "close", "write", "_exit", "ptrace", "execl",
+            "raise", "getpid", "sleep",
+        ]
+        .map(|name| g.function(name));
+        let b = g.buf;
+        // buf: status, pipe ends, a value the child overwrites, its pid, strings.
+        g.put(b + 0x100, b"/system/bin/sh\0");
+        g.put(b + 0x140, b"from child\0");
+        g.put(b + 0x180, b"/no/such/program\0");
+        assert_eq!(g.libc("waitpid", &[u64::MAX, b, 0]), ECHILD);
+
+        let set = |r: &str, v: u64| {
+            let part = |i: u64| (v >> (16 * i)) & 0xffff;
+            let rest: String =
+                (1..4).map(|i| format!("movk {r}, #{}, lsl #{}\n", part(i), 16 * i)).collect();
+            format!("movz {r}, #{}\n{rest}", part(0))
+        };
+        let call = |f: u64, args: &[u64]| {
+            let args: String =
+                args.iter().enumerate().map(|(i, &v)| set(&format!("x{i}"), v)).collect();
+            format!("{args}{}blr x16\n", set("x16", f))
+        };
+        // The child's code, and what `waitpid` gives for it.
+        let cases = [
+            (call(exit, &[3]), 3 << 8),
+            (call(ptrace, &[0, 0, 0, 0]) + &call(execl, &[b + 0x100, b + 0x100, 0]), 0x57f),
+            (call(execl, &[b + 0x100, b + 0x100, 0]), 0),
+            (call(execl, &[b + 0x180, b + 0x180, 0]) + &call(exit, &[127]), 127 << 8),
+            (call(raise, &[9]), 9),
+            (call(ptrace, &[0, 0, 0, 0]) + &call(raise, &[19]), 0x137f),
+            ("mov x0, #0\nldr x0, [x0]\n".to_string(), 11),
+            // A watchdog that never ends counts as one that ended well.
+            (format!("again:\n{}b again\n", call(sleep, &[1])), 0),
+        ];
+        for (child, want) in cases {
+            g.put(b + 0x20, &7u64.to_le_bytes());
+            assert_eq!(g.libc("pipe", &[b + 8]), 0);
+            let (r, w) = (g.i32(b + 8) as u64, g.i32(b + 12) as u64);
+            let source = [
+                "stp x29, x30, [sp, #-32]!\nstp x19, x20, [sp, #16]\nmov x19, #5\n".to_string(),
+                call(fork, &[]),
+                "mov x20, x0\ncbnz x0, parent\n".to_string(),
+                call(getpid, &[]),
+                set("x9", b + 0x20),
+                "str x0, [x9]\nmov x19, #6\n".to_string(),
+                call(close, &[r]),
+                call(dup2, &[w, 1]),
+                call(close, &[w]),
+                call(write, &[1, b + 0x140, 10]),
+                child.clone(),
+                "parent:\nmov x0, x20\n".to_string(),
+                set("x1", b),
+                "mov x2, #0\n".to_string(),
+                set("x16", waitpid),
+                "blr x16\ncmp x0, x20\ncset x0, eq\nadd x0, x0, x19\n".to_string(),
+                "ldp x19, x20, [sp, #16]\nldp x29, x30, [sp], #32\nret\n".to_string(),
+            ]
+            .concat();
+            let at = g.code(&source);
+            assert_eq!(g.emu.call_address(at, &[]).unwrap(), 6, "x19 and the pid, {child}");
+            assert_eq!(g.i32(b), want, "{child}");
+            assert_eq!(g.u64(b + 0x20), 7, "the child writes to its own memory");
+            // Its output is in the pipe, whose ends are still open here.
+            assert_eq!(g.libc("read", &[r, b + 0x40, 64]), 10, "{child}");
+            assert_eq!(g.bytes(b + 0x40, 10), b"from child");
+            assert_eq!((g.libc("close", &[r]), g.libc("close", &[w])), (0, 0));
+        }
+        // The stopped children still have to end.
+        assert!(g.libc("waitpid", &[u64::MAX, b, 0]) > 0);
+        assert_eq!(g.i32(b), 0);
+    }
+}

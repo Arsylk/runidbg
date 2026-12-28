@@ -44,6 +44,7 @@ use crate::tape::{
 use crate::tracer::{BinaryTracer, TraceLevel};
 use crate::os::threads::{default_thread_mode_for, ThreadBudget, ThreadMode};
 
+mod child;
 mod thread_run;
 
 /// 默认模拟堆基址与大小（32MB）
@@ -1017,6 +1018,16 @@ impl AndroidEmulator {
     /// interrupted registers, and returns the caller's resume PC with the handle in `X0`
     /// (`0` and `dlerror` set when the load fails).
     fn service_pending_dlopen(&mut self, wanted: &PendingDlopen) -> EmuResult<u64> {
+        if self.in_forked_child() {
+            // The list of libraries is the parent's.
+            self.engine
+                .get_data_mut()
+                .trampolines
+                .set_last_dlerror("dlopen failed: not in a forked child".to_string());
+            self.engine.reg_write(RegisterARM64::X0, 0)?;
+            calllog::finish_dlopen(&mut self.engine);
+            return self.engine.reg_read(RegisterARM64::LR);
+        }
         let snap = CpuSnapshot::capture(&self.engine)?;
         let saved_cpu = self.cpu;
         let saved_timeout = (self.exec_timeout_us, self.max_instructions);
@@ -1224,6 +1235,12 @@ impl AndroidEmulator {
                 start_pc = self.service_pending_dlopen(&wanted)?;
                 continue;
             }
+            if res.is_ok() {
+                if let Some(pc) = self.after_fork()? {
+                    start_pc = pc;
+                    continue;
+                }
+            }
             let pending_jni = self.engine.get_data_mut().pending_jni_slot.take();
             if let (Ok(()), Some(slot_addr)) = (&res, pending_jni) {
                 return Ok(SliceStop::PendingJniSlot(slot_addr));
@@ -1248,6 +1265,7 @@ impl AndroidEmulator {
                 format!("Unicorn({uc_err:?})"),
             );
             if self.threads.active.is_none()
+                && !self.in_forked_child()
                 && (self.threads.mode != ThreadMode::Cooperative
                     || self.engine.get_data().vfs.tid == self.engine.get_data().vfs.pid)
             {
@@ -1281,6 +1299,7 @@ impl AndroidEmulator {
                 ),
             );
             if self.threads.active.is_none()
+                && !self.in_forked_child()
                 && (self.threads.mode != ThreadMode::Cooperative
                     || self.engine.get_data().vfs.tid == self.engine.get_data().vfs.pid)
             {
@@ -1446,6 +1465,14 @@ impl AndroidEmulator {
                         });
                         self.engine.reg_write(RegisterARM64::X0, ret)?;
                         self.check_killed()?;
+                        if let Some(pc) = self.after_fork()? {
+                            if !self.engine.uses_svc_trampolines() {
+                                // The child needed Unicorn.
+                                return Ok(None);
+                            }
+                            cur_pc = pc;
+                            continue;
+                        }
                         if let Some(y) = self.engine.get_data_mut().vfs.coop.yield_req.take() {
                             return Ok(Some(SliceStop::CoopYield(y)));
                         }
@@ -1470,6 +1497,14 @@ impl AndroidEmulator {
                         // 非 Unicorn 后端无 Trace Hook，立即清空 pending_hle_events 防止槽位累积
                         let _ = self.engine.get_data_mut().trampolines.drain_hle_events();
                         self.check_killed()?;
+                        if let Some(pc) = self.after_fork()? {
+                            if !self.engine.uses_svc_trampolines() {
+                                // The child needed Unicorn.
+                                return Ok(None);
+                            }
+                            cur_pc = pc;
+                            continue;
+                        }
                         if let Some(wanted) =
                             self.engine.get_data_mut().trampolines.pending_dlopen.take()
                         {

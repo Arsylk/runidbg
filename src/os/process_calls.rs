@@ -3,15 +3,16 @@
 
 use unicorn_engine::unicorn_const::Prot;
 
-use super::process::{SigAction, SignalCause, RLIM_INFINITY};
+use super::process::{Child, ForkRequest, SigAction, SignalCause, RLIM_INFINITY};
 use super::syscall::*;
 use super::usermem::{accessible, read_prefix, read_user, read_user_str, write_user};
-use super::vfs::{VirtualFs, EBADF, EINVAL, ENOMEM};
+use super::vfs::{VirtualFs, EBADF, EINVAL, ENOENT, ENOMEM};
 use crate::backend::BackendWithData;
 use crate::memory::{align_up_checked, MemoryManager, PAGE_SIZE};
 
 const PR_SET_VMA: u64 = 0x5356_4d41;
 const NSIG: i32 = 64;
+const ECHILD: i64 = -10;
 
 /// Changes the disposition of `signum` and returns the old one.
 pub fn set_sigaction(
@@ -42,6 +43,9 @@ fn send_signal(vfs: &mut VirtualFs, target: i64, own: bool, signum: i32, code: i
         return EINVAL;
     }
     if !own {
+        if vfs.process.signal_child(target, signum).is_some() {
+            return 0;
+        }
         return if foreign_process(vfs, target) || target == -1 { EPERM } else { ESRCH };
     }
     // Without a handler the signal is dropped, also where it would end the process: what a
@@ -51,6 +55,35 @@ fn send_signal(vfs: &mut VirtualFs, target: i64, own: bool, signum: i32, code: i
         vfs.process.send(signum, code, cause);
     }
     0
+}
+
+/// Registers a new child. Until it has run it counts as one that ended well.
+pub(crate) fn add_child(vfs: &mut VirtualFs) -> u32 {
+    let pid = vfs.coop.alloc_tid(vfs.pid);
+    vfs.process.children.push(Child { pid, statuses: vec![0], traced: false });
+    pid
+}
+
+/// `exec` in a forked child: `path` is a string, or a descriptor for `fexecve`. The program itself
+/// does not run. False if there is none.
+pub(crate) fn exec_child<B, D, F>(uc: &mut B, path: u64, get_state: &mut F) -> bool
+where
+    B: BackendWithData<D> + ?Sized,
+    F: FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs),
+{
+    let name = read_user_str(uc, |d| get_state(d).0, path, 4096, EINVAL).ok();
+    let name = name.map(|n| String::from_utf8_lossy(&n).into_owned());
+    let vfs = get_state(uc.get_data_mut()).1;
+    let found = match name {
+        Some(name) if name.contains('/') => vfs.stat(&name, true).is_ok(),
+        Some(name) => vfs.stat(&format!("/system/bin/{name}"), true).is_ok(),
+        None => vfs.fd_path(path as i32).is_some(),
+    };
+    if found && vfs.process.child_execs() {
+        let _ = uc.stop();
+        return true;
+    }
+    false
 }
 
 /// `struct timeval` of `ns`.
@@ -648,16 +681,32 @@ where
         }
 
         // ---- children ----
-        // There is one process: `fork` answers as in the parent, and the child has ended well.
-        SYS_CLONE if args[0] & 0x100 == 0 || args[0] & 0x4000 != 0 => i64::from(vfs!().pid) + 1,
+        // `emulator::child` runs the child as soon as the guest stops, then goes on here.
+        SYS_CLONE if args[0] & 0x100 == 0 || args[0] & 0x4000 != 0 => {
+            let vfs = vfs!();
+            let pid = add_child(vfs);
+            if vfs.process.child.is_none() {
+                vfs.process.fork_request =
+                    Some(ForkRequest { pid, stack: args[1], at_lr: false });
+                let _ = uc.stop();
+            }
+            pid.into()
+        }
         SYS_WAIT4 => {
+            let untraced = args[2] & 2 != 0;
+            let (pid, status) =
+                vfs!().process.wait_child(args[0] as i32, untraced).ok_or(ECHILD)?;
             if args[1] != 0 {
-                put!(args[1], &[0u8; 4])?;
+                put!(args[1], &status.to_le_bytes())?;
             }
-            match args[0] as i32 {
-                pid if pid > 0 => pid.into(),
-                _ => i64::from(vfs!().pid) + 1,
+            pid.into()
+        }
+        SYS_EXECVE | SYS_EXECVEAT if vfs!().process.child.is_some() => {
+            let path = if nr == SYS_EXECVE { args[0] } else { args[1] };
+            if !exec_child(uc, path, get_state) {
+                return Err(ENOENT);
             }
+            0
         }
 
         // ---- closed to apps ----

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
@@ -210,6 +210,8 @@ pub struct NetManager {
     packets: Vec<PacketRecord>,
     on_send: Option<PacketInterceptor>,
     on_recv: Option<PacketInterceptor>,
+    /// While a forked child runs: the parent's descriptors, and those the child closed.
+    child: Option<(BTreeSet<i32>, Vec<(i32, NetFd)>)>,
 }
 
 impl Default for NetManager {
@@ -228,6 +230,7 @@ impl NetManager {
             packets: Vec::new(),
             on_send: None,
             on_recv: None,
+            child: None,
         }
     }
 
@@ -503,17 +506,50 @@ impl NetManager {
         0
     }
 
+    /// A forked child gets copies of the descriptors: closing one leaves the parent's open.
+    pub(crate) fn begin_child(&mut self) {
+        self.child = Some((self.fds.keys().copied().collect(), Vec::new()));
+    }
+
+    pub(crate) fn end_child(&mut self) {
+        if let Some((parents, closed)) = self.child.take() {
+            self.fds.retain(|fd, _| parents.contains(fd));
+            self.fds.extend(closed);
+        }
+    }
+
+    pub(crate) fn is_pipe(&self, fd: i32) -> bool {
+        matches!(self.fds.get(&fd), Some(NetFd::Pipe { .. }))
+    }
+
+    /// Makes the free descriptor `target` another one of the pipe end `fd`.
+    pub(crate) fn dup_pipe(&mut self, fd: i32, target: i32) {
+        if let Some(&NetFd::Pipe { pipe_id, is_read_end, nonblocking }) = self.fds.get(&fd) {
+            self.fds.insert(target, NetFd::Pipe { pipe_id, is_read_end, nonblocking });
+        }
+    }
+
     pub fn close_fd(&mut self, fd: i32) -> bool {
         let Some(entry) = self.fds.remove(&fd) else {
             return false;
         };
+        if let Some((parents, closed)) = &mut self.child {
+            if parents.contains(&fd) && closed.iter().all(|(c, _)| *c != fd) {
+                closed.push((fd, entry));
+            }
+            return true;
+        }
         if let NetFd::Pipe {
             pipe_id,
             is_read_end,
             ..
         } = entry
         {
-            if let Some(ch) = self.pipes.get_mut(&pipe_id) {
+            let open = self.fds.values().any(|f| {
+                matches!(f, NetFd::Pipe { pipe_id: p, is_read_end: r, .. }
+                    if (*p, *r) == (pipe_id, is_read_end))
+            });
+            if let Some(ch) = self.pipes.get_mut(&pipe_id).filter(|_| !open) {
                 if is_read_end {
                     ch.read_closed = true;
                 } else {

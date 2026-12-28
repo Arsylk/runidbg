@@ -413,6 +413,14 @@ impl VirtualFs {
         self.io = snap.io;
     }
 
+    /// Back to the parent's descriptors after a forked child ran. Its time has passed.
+    pub(crate) fn restore_after_child(&mut self, snap: &VfsFdSnapshot) {
+        let clocks = (self.mono_clock_ns, self.boot_clock_ns, self.real_clock_advance_ns);
+        self.restore_fd_snapshot(snap);
+        (self.mono_clock_ns, self.boot_clock_ns, self.real_clock_advance_ns) = clocks;
+        self.net.end_child();
+    }
+
     pub(crate) fn export_tape_state(&self) -> VfsTapeState {
         VfsTapeState {
             package_name: self.package_name.clone(),
@@ -1828,6 +1836,19 @@ impl VirtualFs {
 
     /// 复制文件描述符（支持 `dup` / `dup2` / `dup3`）
     pub fn dup_fd(&mut self, oldfd: i32, newfd: Option<i32>) -> i64 {
+        if self.net.is_pipe(oldfd) {
+            let target = match newfd {
+                None => self.alloc_raw_fd(),
+                Some(target) if target < 0 => return EBADF,
+                Some(target) => target,
+            };
+            if target != oldfd {
+                self.close(target);
+                self.net.dup_pipe(oldfd, target);
+                self.next_fd = self.next_fd.max(target + 1);
+            }
+            return target.into();
+        }
         let Some(cloned) = self.fds.get(&oldfd).cloned() else {
             return EBADF;
         };
@@ -1840,6 +1861,7 @@ impl VirtualFs {
                 if target == oldfd {
                     return target as i64;
                 }
+                self.net.close_fd(target);
                 self.fds.insert(target, cloned);
                 if target >= self.next_fd {
                     self.next_fd = target + 1;

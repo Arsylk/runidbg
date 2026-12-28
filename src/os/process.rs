@@ -65,6 +65,45 @@ pub(crate) struct JoinedThread {
     pub caller_tls: u64,
 }
 
+/// A process `fork` made, until it is waited for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Child {
+    pub pid: u32,
+    /// The statuses `wait4` gives, in order; the last one is of its end.
+    pub statuses: Vec<i32>,
+    /// Its parent traces it, and so sees every stop.
+    pub traced: bool,
+}
+
+/// `fork` asks the emulator to run the child before the parent goes on.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ForkRequest {
+    pub pid: u32,
+    /// The child's `SP`, or 0 for the one of the parent.
+    pub stack: u64,
+    /// The call came from a libc function and goes on at `LR`.
+    pub at_lr: bool,
+}
+
+/// What the kernel knows of the child while it runs.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ChildRun {
+    /// It called `ptrace(PTRACE_TRACEME)`.
+    pub traced: bool,
+    /// Its statuses, once it has ended or stopped for its tracer.
+    pub ended: Option<Vec<i32>>,
+}
+
+const SIGTRAP: i32 = 5;
+
+/// Signals that by default stop a process, and those that by default do nothing.
+const STOPS: [i32; 4] = [19, 20, 21, 22];
+const IGNORED: [i32; 4] = [17, 18, 23, 28];
+
+const fn stopped_by(signo: i32) -> i32 {
+    signo << 8 | 0x7f
+}
+
 #[derive(Debug, Clone)]
 pub struct ProcessState {
     /// Names given with `prctl(PR_SET_NAME)` or `pthread_setname_np`, by thread id.
@@ -93,6 +132,10 @@ pub struct ProcessState {
     pub(crate) joined_threads: Vec<JoinedThread>,
     /// Why the kernel killed the process. The emulator reports it as a crash.
     pub fatal: Option<String>,
+    pub children: Vec<Child>,
+    pub(crate) fork_request: Option<ForkRequest>,
+    /// Set while the guest code that runs is a forked child.
+    pub(crate) child: Option<ChildRun>,
 }
 
 impl Default for ProcessState {
@@ -115,11 +158,72 @@ impl Default for ProcessState {
             mmap_backings: BTreeMap::new(),
             joined_threads: Vec::new(),
             fatal: None,
+            children: Vec::new(),
+            fork_request: None,
+            child: None,
         }
     }
 }
 
 impl ProcessState {
+    fn end_child(&mut self, statuses: Vec<i32>) -> bool {
+        let Some(child) = &mut self.child else {
+            return false;
+        };
+        child.ended.get_or_insert(statuses);
+        true
+    }
+
+    /// The process that runs calls `_exit`. Whether it is a forked child, which then has ended.
+    pub(crate) fn child_exits(&mut self, code: i32) -> bool {
+        self.end_child(vec![(code & 0xff) << 8])
+    }
+
+    /// The process that runs becomes another program. A traced one stops for its tracer first.
+    pub(crate) fn child_execs(&mut self) -> bool {
+        let traced = self.child.as_ref().is_some_and(|c| c.traced);
+        self.end_child(if traced { vec![stopped_by(SIGTRAP), 0] } else { vec![0] })
+    }
+
+    /// A signal without a handler reaches the process that runs. Whether that ends a forked child.
+    /// What a stopped one would do once it is continued is not run.
+    pub(crate) fn child_gets_signal(&mut self, signo: i32) -> bool {
+        if IGNORED.contains(&signo) {
+            return false;
+        }
+        let traced = self.child.as_ref().is_some_and(|c| c.traced);
+        self.end_child(if (traced && signo != 9) || STOPS.contains(&signo) {
+            vec![stopped_by(signo), 0]
+        } else {
+            vec![signo]
+        })
+    }
+
+    /// `kill` of a child from its parent. `None`: there is no such child.
+    pub(crate) fn signal_child(&mut self, pid: i64, signo: i32) -> Option<()> {
+        let child = self.children.iter_mut().find(|c| i64::from(c.pid) == pid)?;
+        if signo != 0 && !IGNORED.contains(&signo) && !STOPS.contains(&signo) {
+            child.statuses = vec![signo];
+        }
+        Some(())
+    }
+
+    /// The next status of child `pid`, or of any if that is not positive. Stops of a child that is
+    /// not traced count only with `WUNTRACED`. `None`: no such child is left.
+    pub(crate) fn wait_child(&mut self, pid: i32, untraced: bool) -> Option<(u32, i32)> {
+        let at = self.children.iter().position(|c| pid <= 0 || c.pid == pid as u32)?;
+        let child = &mut self.children[at];
+        if !untraced && !child.traced && child.statuses.len() > 1 {
+            child.statuses.remove(0);
+        }
+        let status = child.statuses.remove(0);
+        let pid = child.pid;
+        if child.statuses.is_empty() {
+            self.children.remove(at);
+        }
+        Some((pid, status))
+    }
+
     /// The state a tape keeps; the rest starts anew.
     pub(crate) fn from_tape(
         sigactions: &[(i32, [u8; 32])],

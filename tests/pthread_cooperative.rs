@@ -334,14 +334,16 @@ fn run_quantum_spinlock(backend: BackendKind) {
     let mut e = CoopEnv::new(backend);
     e.emu.set_thread_budget(ThreadBudget {
         quantum_instructions: 2_000,
+        // The worker needs more slices than this, but never yields one.
+        max_segments: 64,
         ..ThreadBudget::default()
     });
     let p_create = e.hle("pthread_create");
     let p_join = e.hle("pthread_join");
 
-    // worker(buf): for (i = 0; i < 25; i++) buf[8]++; buf[0] = 1; ret 0
+    // worker(buf): for (i = 0; i < 60000; i++) buf[8]++; buf[0] = 1; ret 0
     let worker_pc = e.asm(
-        "mov x1, #25\n\
+        "mov x1, #60000\n\
          loop_w:\n\
          ldr x2, [x0, #8]\n\
          add x2, x2, #1\n\
@@ -370,7 +372,7 @@ fn run_quantum_spinlock(backend: BackendKind) {
     let main_pc = e.asm(&main);
 
     let buf = e.alloc(0x40);
-    assert_eq!(e.emu.call_address(main_pc, &[buf]).unwrap(), 25);
+    assert_eq!(e.emu.call_address(main_pc, &[buf]).unwrap(), 60_000);
 }
 
 #[test]
