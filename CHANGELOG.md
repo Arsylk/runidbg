@@ -4,6 +4,24 @@ All notable changes to `runidbg` and `runidbg-zygisk` are documented in this fil
 
 ## [Unreleased]
 
+### Threads take turns (`src/os/coop.rs`, `src/emulator/thread_run.rs`, bridge API 4)
+- **`emu.threads.setMode("cooperative")`** runs guest threads in turns of 50,000 instructions on one host thread, always in the same order. Mutexes, condition variables, read-write locks, semaphores, `futex`, `pthread_join` and sleeps block and wake threads. `clone(CLONE_VM)`, `clone3` and thread-local `errno` and JNI exceptions work. If all threads are blocked, the error lists them.
+- `emu.threads.step()` and `setExternalCoSched(true)` let a host such as dexrs run workers between its calls.
+- `RUNIDBG_THREAD_TRACE=<file>` and crash reports tell how each of these threads ended.
+
+### Children of `fork` (`src/emulator/child.rs`)
+- The child runs first, on its own copy of the process, until it exits, calls `exec` or gets a signal that ends or stops it. `waitpid` gives its status, also `0x57f` for a child that called `PTRACE_TRACEME` before `exec`, and `ECHILD` without a child. Before, `fork` only had a parent and every child had ended well.
+- `emu.threads.setBudget({ childInstructions })` limits it (20 million).
+- `dup` and `dup2` work on pipes.
+
+### What packers check
+- `mmap` of a file in procfs or sysfs fails with `ENODEV` or `EIO`, as in the kernel.
+- `ptrace(PTRACE_TRACEME)` works once, then gives `EPERM`.
+
+### gdb (`src/debug/gdbstub.rs`)
+- `runidbg-cli debug` waits for the next client after a disconnect. gdb's `run` starts the function again, and so does `monitor restart`. `monitor info` shows the state and the modules.
+- The stub lists its modules, so gdb finds symbols by itself with `solib-search-path`. After the function returns it reports the exit instead of a new thread. Unknown registers and breakpoints in unmapped memory are refused.
+
 ### Binder methods by API level (`src/jni/framework.rs`)
 - `GetMethodID` and `GetStaticMethodID` of a Binder interface or its `$Stub$Proxy` throw `NoSuchMethodError` and return 0 when the framework of the device's API level has no such method. `IPackageManager.getPackageInfo(String, int, int)` became `(String, long, int)` in API 33, and native code asks for both. The table has every method of the 1,748 AIDL interfaces of Android 12 to 16; a newer device uses the last one, API 30 and below none.
 - Lookups of all other classes succeed as before, and so does a method a script hooks by its exact signature.
