@@ -1773,7 +1773,10 @@ where
             0
         }
         SYS_EXIT_GROUP => {
-            get_state(uc.get_data_mut()).1.process.child_exits(args[0] as i32);
+            let vfs = get_state(uc.get_data_mut()).1;
+            if !vfs.process.child_exits(args[0] as i32) {
+                vfs.coop.exit_req = Some(format!("exit_group({})", args[0] as i32));
+            }
             let _ = CpuBackend::stop(uc);
             0
         }

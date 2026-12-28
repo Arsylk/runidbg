@@ -3,6 +3,7 @@
 
 use runidbg_arm64_emu_tracer::backend::BackendKind;
 use runidbg_arm64_emu_tracer::emulator::{AndroidEmulator, AndroidEmulatorBuilder};
+use runidbg_arm64_emu_tracer::loader::HleBuiltin;
 use runidbg_arm64_emu_tracer::os::vfs::{O_CREAT, O_TRUNC};
 use runidbg_arm64_emu_tracer::os::{DeviceProfile, ProcessIdentity, VirtualFs};
 use unicorn_engine::unicorn_const::Prot;
@@ -152,6 +153,13 @@ fn identity_reaches_proc_and_clocks_and_survives_a_tape() {
         assert_eq!(emu.vfs().realtime_clock_nanos(), 1_735_689_600_000_000_000);
         assert_eq!(emu.vfs().uptime_nanos(), 120_000_000_000);
         assert_eq!(read(emu, "/proc/self/environ").unwrap(), "ANDROID_DATA=/data\0");
+        // The strings `environ` points to stay on the stack, before the path of the executable.
+        emu.refresh_process_image().unwrap();
+        let getenv = emu.register_hle_builtin("getenv", HleBuiltin::Getenv).unwrap();
+        let name = emu.uc_mut().get_data_mut().mem.alloc_heap(16).unwrap();
+        emu.uc_mut().mem_write(name, b"ANDROID_DATA\0").unwrap();
+        let value = emu.call_address(getenv, &[name]).unwrap();
+        assert_eq!(emu.uc_mut().mem_read_as_vec(value, 32).unwrap(), b"/data\0/system/bin/app_process64\0");
         let status = read(emu, "/proc/self/status").unwrap();
         assert!(status.contains("Uid:\t10200\t"), "{status}");
         let threads = emu.vfs().read_dir("/proc/self/task").unwrap().len() - 2;

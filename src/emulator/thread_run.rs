@@ -841,7 +841,7 @@ impl AndroidEmulator {
             };
 
             self.engine.get_data_mut().vfs.coop.slice_unbounded = !slice_is_quantum;
-            match self.run_one_slice(cur_pc, slice_insns, rem_timeout_us, slice_is_quantum) {
+            match self.run_thread_slice(cur_pc, slice_insns, rem_timeout_us, slice_is_quantum) {
                 Ok(SliceStop::PendingJniSlot(slot_addr)) => {
                     return Ok(CallStep::PendingJniSlot(slot_addr));
                 }
@@ -910,6 +910,26 @@ impl AndroidEmulator {
                         self.save_active_coop_thread(y.resume_at_lr)?;
                         self.apply_yield_state(cur_tid, y.kind);
                     }
+                    match self.switch_to_next_coop_thread(true)? {
+                        Some(next_pc) => cur_pc = next_pc,
+                        None => {
+                            let dump = self.dump_coop_threads();
+                            return Err(EmuError::Backend(format!(
+                                "cooperative thread deadlock:\n{dump}"
+                            )));
+                        }
+                    }
+                }
+                Ok(SliceStop::Exit { pc, request }) => {
+                    self.finish_active_coop_worker(
+                        cur_tid,
+                        0,
+                        ThreadOutcome::Stopped {
+                            pc,
+                            detail: request.clone(),
+                        },
+                        Some(request),
+                    );
                     match self.switch_to_next_coop_thread(true)? {
                         Some(next_pc) => cur_pc = next_pc,
                         None => {
@@ -1075,7 +1095,7 @@ impl AndroidEmulator {
             let slice_is_quantum = rem_worker == 0 || slice_insns < rem_worker;
 
             loop {
-                match self.run_one_slice(
+                match self.run_thread_slice(
                     cur_pc,
                     slice_insns,
                     self.threads.budget.timeout_us,
@@ -1119,6 +1139,18 @@ impl AndroidEmulator {
                             self.save_active_coop_thread(y.resume_at_lr)?;
                             self.apply_yield_state(next_tid, y.kind);
                         }
+                        break;
+                    }
+                    Ok(SliceStop::Exit { pc, request }) => {
+                        self.finish_active_coop_worker(
+                            next_tid,
+                            0,
+                            ThreadOutcome::Stopped {
+                                pc,
+                                detail: request.clone(),
+                            },
+                            Some(request),
+                        );
                         break;
                     }
                     Ok(SliceStop::QuantumExpired(pc)) => {
@@ -1292,6 +1324,28 @@ impl AndroidEmulator {
         }
     }
 
+    /// [`Self::run_one_slice`] for the active cooperative thread. `exit` and the like end a worker
+    /// only; the main thread returns to the host as without threads.
+    fn run_thread_slice(
+        &mut self,
+        pc: u64,
+        insns: usize,
+        timeout_us: u64,
+        is_quantum: bool,
+    ) -> EmuResult<SliceStop> {
+        let result = self.run_one_slice(pc, insns, timeout_us, is_quantum);
+        let vfs = &mut self.engine.get_data_mut().vfs;
+        let is_main = vfs.tid == vfs.pid;
+        match vfs.coop.exit_req.take() {
+            Some(request) if !is_main => {
+                self.last_crash = None;
+                let pc = self.engine.reg_read(RegisterARM64::PC)?;
+                Ok(SliceStop::Exit { pc, request })
+            }
+            _ => result,
+        }
+    }
+
     fn drive_coop_worker_slice(
         &mut self,
         tid: u32,
@@ -1333,7 +1387,7 @@ impl AndroidEmulator {
         let slice_is_quantum = rem_worker == 0 || slice_insns < rem_worker;
 
         self.engine.get_data_mut().vfs.coop.slice_unbounded = !slice_is_quantum;
-        match self.run_one_slice(
+        match self.run_thread_slice(
             cur_pc,
             slice_insns,
             self.threads.budget.timeout_us,
@@ -1375,6 +1429,17 @@ impl AndroidEmulator {
                     self.save_active_coop_thread(y.resume_at_lr)?;
                     self.apply_yield_state(tid, y.kind);
                 }
+            }
+            Ok(SliceStop::Exit { pc, request }) => {
+                self.finish_active_coop_worker(
+                    tid,
+                    0,
+                    ThreadOutcome::Stopped {
+                        pc,
+                        detail: request.clone(),
+                    },
+                    Some(request),
+                );
             }
             Ok(SliceStop::QuantumExpired(pc)) => {
                 if let Some(t) = self.engine.get_data_mut().vfs.coop.threads.get_mut(&tid) {

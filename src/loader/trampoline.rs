@@ -174,6 +174,7 @@ pub enum HleBuiltin {
     CxaGuardRelease,
     CxaGuardAbort,
     NoopZero,
+    Localeconv,
     StackChkFail,
     Abort,
     Exit,
@@ -822,6 +823,7 @@ impl HleBuiltin {
             "__system_property_find" => Some(Self::SystemPropertyFind),
             "__system_property_read" => Some(Self::SystemPropertyRead),
             "__system_property_read_callback" => Some(Self::SystemPropertyReadCallback),
+            "localeconv" => Some(Self::Localeconv),
             "newlocale"
             | "uselocale"
             | "freelocale"
@@ -1985,25 +1987,51 @@ impl TrampolineTable {
             words.push(self.alloc_hle_cstr(uc, mem, entry.as_ref())?);
         }
         words.push(0u64);
+        self.pointer_array(uc, mem, &words)
+    }
+
+    fn pointer_array<B: CpuBackend + ?Sized>(
+        &mut self,
+        uc: &mut B,
+        mem: &mut MemoryManager,
+        words: &[u64],
+    ) -> EmuResult<u64> {
         let at = self.alloc_hle_data(uc, mem, (words.len() as u64) * 8, 16)?;
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         mem.write(uc, at, &bytes)?;
         Ok(at)
     }
 
-    /// Lets `environ` show the environment of the process: the array on the initial stack, or a
-    /// copy if variables were added since.
+    /// Lets `environ` show the environment of the process: the array on the initial stack, or
+    /// another one if variables were added since.
     pub(crate) fn set_environment<B: CpuBackend + ?Sized>(
         &mut self,
         uc: &mut B,
         mem: &mut MemoryManager,
         vfs: &VirtualFs,
     ) -> EmuResult<()> {
-        let env = vfs.environment();
-        let array = if env == vfs.initial_environment() {
-            vfs.initial_stack().envp
+        let (env, initial) = (vfs.environment(), vfs.initial_environment());
+        let stack = vfs.initial_stack();
+        let array = if env == initial {
+            stack.envp
         } else {
-            self.environment_array(uc, mem, &env)?
+            // As `setenv` leaves it: the first variables stay on the stack, where the path of the
+            // executable follows them.
+            let mut on_stack = HashMap::new();
+            let mut at = stack.environment.0;
+            for entry in &initial {
+                on_stack.insert(entry.as_str(), at);
+                at += entry.len() as u64 + 1;
+            }
+            let mut words = Vec::with_capacity(env.len() + 1);
+            for entry in &env {
+                words.push(match on_stack.get(entry.as_str()) {
+                    Some(&at) => at,
+                    None => self.alloc_hle_cstr(uc, mem, entry)?,
+                });
+            }
+            words.push(0);
+            self.pointer_array(uc, mem, &words)?
         };
         let variable = self.libc_object(uc, mem, "environ")?;
         mem.write_u64(uc, variable, array)
@@ -4117,6 +4145,21 @@ where
             0
         }
         HleBuiltin::CxaAtexit | HleBuiltin::NoopZero => 0,
+        HleBuiltin::Localeconv => {
+            // Bionic has the C locale only: `.`, nine empty strings, and `CHAR_MAX` for the rest.
+            let (point, empty) = (
+                static_string(uc, get_state, "."),
+                static_string(uc, get_state, ""),
+            );
+            let lconv = static_buffer(uc, get_state, "lconv", 96);
+            let mut bytes = [0u8; 96];
+            for (i, word) in bytes[..80].chunks_exact_mut(8).enumerate() {
+                word.copy_from_slice(&if i == 0 { point } else { empty }.to_le_bytes());
+            }
+            bytes[80..94].fill(0xff);
+            let _ = uc.mem_write(lconv, &bytes);
+            lconv
+        }
         HleBuiltin::CxaGuardAcquire => {
             // Itanium C++ ABI / ARM64 Bionic: int __cxa_guard_acquire(uint64_t *guard_object)
             // Returns 1 if initialization is needed (low bit == 0), 0 if already initialized.
@@ -5995,7 +6038,9 @@ where
             if !vfs.process.child_gets_signal(6) {
                 vfs.breadcrumbs().push("[HLE FATAL] abort()");
                 tracing::error!(target: "runidbg::hle", "Guest 调用 abort()，终止仿真");
-                get_state(uc.get_data_mut()).0.threads.stop_request = Some("abort()".to_string());
+                let (table, _, vfs) = get_state(uc.get_data_mut());
+                table.threads.stop_request = Some("abort()".to_string());
+                vfs.coop.exit_req = Some("abort()".to_string());
             }
             let _ = CpuBackend::stop(uc);
             0
@@ -6003,7 +6048,9 @@ where
         HleBuiltin::Exit => {
             let (table, _, vfs) = get_state(uc.get_data_mut());
             if !vfs.process.child_exits(x0 as i32) {
-                table.threads.stop_request = Some(format!("exit({})", x0 as i32));
+                let request = format!("exit({})", x0 as i32);
+                table.threads.stop_request = Some(request.clone());
+                vfs.coop.exit_req = Some(request);
             }
             let _ = CpuBackend::stop(uc);
             x0

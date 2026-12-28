@@ -102,6 +102,11 @@ pub(super) enum SliceStop {
     PendingJniSlot(u64),
     CoopYield(crate::os::coop::CoopYield),
     QuantumExpired(u64),
+    /// A worker thread called `exit`, `abort` or the like.
+    Exit {
+        pc: u64,
+        request: String,
+    },
 }
 
 /// 单步推进 `AndroidEmulator::step_call_until_stop` 的返回状态
@@ -1159,6 +1164,7 @@ impl AndroidEmulator {
                     errno_addr,
                 );
                 st.vfs.coop.yield_req = None;
+                st.vfs.coop.exit_req = None;
             }
         }
         self.last_crash = None;
@@ -1189,7 +1195,7 @@ impl AndroidEmulator {
         )? {
             SliceStop::Returned(x0) => Ok(CallStep::Returned(x0)),
             SliceStop::PendingJniSlot(slot) => Ok(CallStep::PendingJniSlot(slot)),
-            SliceStop::CoopYield(_) | SliceStop::QuantumExpired(_) => {
+            SliceStop::CoopYield(_) | SliceStop::QuantumExpired(_) | SliceStop::Exit { .. } => {
                 Ok(CallStep::Returned(self.engine.reg_read(RegisterARM64::X0)?))
             }
         }
@@ -1421,8 +1427,11 @@ impl AndroidEmulator {
             // The limit is for all of the call.
             if let (true, Some(left)) = (instructions > 0, self.engine.instructions_left()) {
                 instructions = left;
-                if left == 0 && matches!(stop, RunStopReason::Svc { imm, .. } if imm != SVC_IMM_RET_MAGIC) {
-                    stop = RunStopReason::Timeout { pc: self.engine.reg_read(RegisterARM64::PC)? };
+                if let (0, RunStopReason::Svc { imm, next_pc }) = (left, &stop) {
+                    if *imm != SVC_IMM_RET_MAGIC {
+                        // The call has not run yet: a thread that goes on later makes it then.
+                        stop = RunStopReason::Timeout { pc: next_pc.wrapping_sub(4) };
+                    }
                 }
             }
             match stop {

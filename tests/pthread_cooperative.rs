@@ -410,3 +410,59 @@ fn deadlock_detection_reports_all_threads() {
         "expected detailed deadlock diagnostic, got: {err}"
     );
 }
+
+/// A worker that calls `exit` ends alone, and its report says so.
+fn run_worker_exit(backend: BackendKind) {
+    let mut e = CoopEnv::new(backend);
+    let (create, exit, sleep) = (e.hle("pthread_create"), e.hle("exit"), e.hle("usleep"));
+    let worker = e.asm(&format!("mov x0, #3\n{}blr x9\nret\n", mov64("x9", exit)));
+    let mut main = String::from("stp x29, x30, [sp, #-32]!\nadd x0, sp, #16\nmov x1, #0\nmov x3, #0\n");
+    main += &mov64("x2", worker);
+    main += &mov64("x9", create);
+    main += "blr x9\nmov x0, #1000\n";
+    main += &mov64("x9", sleep);
+    main += "blr x9\nmov x0, #7\nldp x29, x30, [sp], #32\nret\n";
+    let main = e.asm(&main);
+    assert_eq!(e.emu.call_address(main, &[]).unwrap(), 7);
+    let outcomes: Vec<String> = e.emu.thread_reports().iter().map(|r| format!("{:?}", r.outcome)).collect();
+    assert!(outcomes.len() == 1 && outcomes[0].contains("Stopped") && outcomes[0].contains("exit(3)"), "{outcomes:?}");
+}
+
+#[test]
+fn a_worker_that_calls_exit_is_reported_as_stopped() {
+    run_worker_exit(BackendKind::Unicorn);
+    #[cfg(feature = "dynarmic")]
+    run_worker_exit(BackendKind::Dynarmic);
+}
+
+/// A turn that ends at a library call must not lose the call.
+#[cfg(feature = "dynarmic")]
+#[test]
+fn no_call_is_lost_where_a_turn_ends() {
+    for quantum in 3..12 {
+        let mut e = CoopEnv::new(BackendKind::Dynarmic);
+        e.emu.set_thread_budget(ThreadBudget { quantum_instructions: quantum, ..Default::default() });
+        let (create, toupper) = (e.hle("pthread_create"), e.hle("toupper"));
+        let spin = e.asm("spin:\nldr w1, [x0]\ncbz w1, spin\nret\n");
+        let mut src = String::from("stp x29, x30, [sp, #-48]!\nstp x19, x20, [sp, #16]\nstr x21, [sp, #32]\nmov x21, x0\n");
+        src += &mov64("x2", spin);
+        src += "mov x3, x0\nadd x0, sp, #40\nmov x1, #0\n";
+        src += &mov64("x9", create);
+        src += "blr x9\nmov x19, #100\nmov x20, #0\nagain:\nmov x0, #97\n";
+        src += &mov64("x9", toupper);
+        src += "blr x9\nadd x20, x20, x0\nsub x19, x19, #1\ncbnz x19, again\nmov w1, #1\nstr w1, [x21]\n";
+        src += "mov x0, x20\nldr x21, [sp, #32]\nldp x19, x20, [sp, #16]\nldp x29, x30, [sp], #48\nret\n";
+        let main = e.asm(&src);
+        let flag = e.alloc(16);
+        assert_eq!(e.emu.call_address(main, &[flag]).unwrap(), 6500, "quantum {quantum}");
+    }
+}
+
+#[test]
+fn localeconv_describes_the_c_locale() {
+    let mut e = CoopEnv::new(BackendKind::Unicorn);
+    let localeconv = e.hle("localeconv");
+    let conv = e.emu.call_address(localeconv, &[]).unwrap();
+    assert_eq!(e.read_u32(e.read_u64(conv)) & 0xffff, u32::from(b'.'));
+    assert_eq!(e.read_u32(e.read_u64(conv + 72)) & 0xff, 0);
+}

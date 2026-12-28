@@ -327,6 +327,8 @@ pub struct CoopKernel {
     pub handle_to_tid: BTreeMap<u64, u32>,
     pub run_queue: VecDeque<u32>,
     pub yield_req: Option<CoopYield>,
+    /// The active thread stopped the run with `exit`, `_exit`, `abort` or `exit_group`.
+    pub exit_req: Option<String>,
     pub mutexes: BTreeMap<u64, MutexState>,
     pub conds: BTreeMap<u64, CondState>,
     pub rwlocks: BTreeMap<u64, RwLockState>,
@@ -349,6 +351,7 @@ impl Default for CoopKernel {
             handle_to_tid: BTreeMap::new(),
             run_queue: VecDeque::new(),
             yield_req: None,
+            exit_req: None,
             mutexes: BTreeMap::new(),
             conds: BTreeMap::new(),
             rwlocks: BTreeMap::new(),
