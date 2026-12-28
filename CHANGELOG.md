@@ -4,6 +4,10 @@ All notable changes to `runidbg` and `runidbg-zygisk` are documented in this fil
 
 ## [Unreleased]
 
+### Binder methods by API level (`src/jni/framework.rs`)
+- `GetMethodID` and `GetStaticMethodID` of a Binder interface or its `$Stub$Proxy` throw `NoSuchMethodError` and return 0 when the framework of the device's API level has no such method. `IPackageManager.getPackageInfo(String, int, int)` became `(String, long, int)` in API 33, and native code asks for both. The table has every method of the 1,748 AIDL interfaces of Android 12 to 16; a newer device uses the last one, API 30 and below none.
+- Lookups of all other classes succeed as before, and so does a method a script hooks by its exact signature.
+
 ### The JIT does exactly what Unicorn does (`src/backend/dynarmic_backend/`, `src/emulator.rs`)
 - **`backend: "auto"`** runs on `dynarmic` and goes on with `unicorn` by itself when something needs it: a native hook, a trace, gdb, a time-travel recording, or an instruction that reads or writes `FPSR`. This also works in the middle of a call; memory, registers and the process stay as they are. An RC4 loop runs 11 times as fast as on `unicorn`. On Linux x86-64; elsewhere `auto` is `unicorn`. The default stays `unicorn`.
 - **`dynarmic` was not exact, and some packers noticed.** Fixed:

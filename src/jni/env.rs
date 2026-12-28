@@ -1468,7 +1468,19 @@ where
             } else {
                 "GetMethodID"
             };
-            let mid = vm.intern_method(cls.clone(), name.clone(), sig.clone(), slot == 113);
+            // A method the framework does not have at this API level is what the lookup is there
+            // to find out. One a script hooks by its signature exists for the script.
+            let missing = super::framework::lacks_method(vm.device_profile.sdk_int, &cls, &name, &sig)
+                && !vm.dex_index.has_class(&cls)
+                && !vm.handler.hooks_method(&cls, &name, &sig);
+            let mid = if missing {
+                let of = if slot == 113 { "static" } else { "non-static" };
+                let msg = format!("no {of} method \"L{cls};.{name}{sig}\"");
+                vm.throw_exception_msg("java.lang.NoSuchMethodError", &msg);
+                0
+            } else {
+                vm.intern_method(cls.clone(), name.clone(), sig.clone(), slot == 113)
+            };
             vm.breadcrumbs
                 .push(format!("[JNI] {kind} {cls}.{name}{sig} -> 0x{mid:x}"));
             if vm.jni_tracer.enabled {

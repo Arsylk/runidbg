@@ -568,6 +568,12 @@ impl JsHookTable {
         None
     }
 
+    /// Whether a hook names exactly this method.
+    pub fn has_exact(&self, cls: &str, name: &str, sig: &str) -> bool {
+        self.method_hooks
+            .contains_key(&(cls.to_string(), name.to_string(), Some(sig.to_string())))
+    }
+
     /// 枚举全部已注册 Hook（按 ID 升序）
     pub fn list_hooks(&self) -> Vec<RegisteredHookInfo> {
         let mut out = Vec::with_capacity(
@@ -1123,6 +1129,10 @@ fn js_to_f64(val: &Value<'_>) -> f64 {
 }
 
 impl JniHandler for JsJniHandler {
+    fn hooks_method(&self, class_name: &str, name: &str, sig: &str) -> bool {
+        self.table.borrow().has_exact(class_name, name, sig)
+    }
+
     fn call_object_method(
         &mut self,
         ctx: &mut JniContext<'_>,

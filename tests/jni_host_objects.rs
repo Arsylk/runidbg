@@ -66,3 +66,40 @@ same(seen.length, 0, "pure calls stay local");
     )
     .unwrap();
 }
+
+/// `GetMethodID` of a Binder method the framework of the API level lacks throws
+/// `NoSuchMethodError`, which is how native code picks the overload that is there.
+#[test]
+fn a_binder_method_the_api_level_lacks_does_not_resolve() {
+    JsRunner::run_source(
+        r#"
+const emu = Emu.create({ packageName: "com.example.pm", device: { preset: "pixel8pro", sdkInt: 37 } });
+const env = emu.jni.envPtr;
+const slot = (i) => Number(emu.mem.readU64(Number(emu.mem.readU64(env)) + i * 8));
+const cstr = (s) => { const p = emu.mem.alloc(256); emu.mem.writeCString(p, s); return p; };
+const mid = (c, n, s) => emu.call(slot(33), env, emu.jni.findClass(c), cstr(n), cstr(s));
+const check = (ok, what) => { if (!ok) throw new Error(what); };
+const PM = "android/content/pm/IPackageManager$Stub$Proxy";
+const INT = "(Ljava/lang/String;II)Landroid/content/pm/PackageInfo;";
+const LONG = "(Ljava/lang/String;JI)Landroid/content/pm/PackageInfo;";
+
+check(mid(PM, "getPackageInfo", INT) === 0, "the int overload resolved");
+check(emu.call(slot(228), env) === 1, "ExceptionCheck");
+const e = emu.jni.getException();
+check(e.className.replace(/\//g, ".") === "java.lang.NoSuchMethodError", e.className);
+check(e.message === `no non-static method "L${PM};.getPackageInfo${INT}"`, e.message);
+emu.call(slot(17), env);
+check(mid(PM, "getPackageInfo", LONG) !== 0, "the long overload");
+check(mid("android/content/pm/IPackageManager", "asBinder", "()Landroid/os/IBinder;") !== 0, "asBinder");
+check(mid(PM, "hashCode", "()I") !== 0, "a method of Object");
+check(mid("com/example/IThing$Stub$Proxy", "x", "()V") !== 0, "a class of the app");
+check(emu.call(slot(228), env) === 0, "no exception left");
+emu.vfs.setDevice({ sdkInt: 32 });
+check(mid(PM, "getPackageInfo", INT) !== 0, "API 32 has it");
+emu.vfs.setDevice({ sdkInt: 34 });
+emu.jni.hookMethod(PM, { ["getPackageInfo" + INT]: () => null });
+check(mid(PM, "getPackageInfo", INT) !== 0, "a hooked method exists");
+"#,
+    )
+    .unwrap();
+}

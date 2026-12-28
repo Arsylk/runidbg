@@ -483,6 +483,11 @@ impl RecordJniHandler {
 }
 
 impl JniHandler for RecordJniHandler {
+    fn hooks_method(&self, class_name: &str, name: &str, sig: &str) -> bool {
+        let inner = self.inner.borrow();
+        inner.as_deref().is_some_and(|h| h.hooks_method(class_name, name, sig))
+    }
+
     fn find_class(&mut self, ctx: &mut JniContext<'_>, name: &str) -> JObjectRef {
         self.record_call(ctx, |&r| JValue::Object(r), JObjectRef::NULL, |h, c| {
             h.find_class(c, name)

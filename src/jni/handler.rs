@@ -59,6 +59,12 @@ pub struct JniContext<'a> {
 /// 使用方只需实现关心的业务类方法（如签名校验、设备指纹、加密密钥获取），
 /// 未覆盖的通用 Android/JDK 方法将自动回落到内置默认实现。
 pub trait JniHandler {
+    /// Whether the handler answers exactly this method, which then exists whatever the framework
+    /// of the emulated API level says.
+    fn hooks_method(&self, _class_name: &str, _name: &str, _sig: &str) -> bool {
+        false
+    }
+
     fn find_class(&mut self, ctx: &mut JniContext<'_>, name: &str) -> JObjectRef {
         ctx.objects.find_or_create_class(name)
     }
