@@ -174,7 +174,7 @@ const LINKER_FUNCTIONS: &[&str] = &[
 const ANDROID_RUNTIME_NEEDS: &[&str] = &[
     "liblog.so", "libz.so", "libbinder_ndk.so", "libmediandk.so", "libicu.so", "libEGL.so",
     "libGLESv1_CM.so", "libGLESv2.so", "libGLESv3.so", "libvulkan.so", "libnativehelper.so",
-    "libnativewindow.so", "libc++.so", "libc.so", "libm.so", "libdl.so",
+    "libnativewindow.so", "libselinux.so", "libc++.so", "libc.so", "libm.so", "libdl.so",
 ];
 
 const LIBART_FUNCTIONS: &[&str] =
