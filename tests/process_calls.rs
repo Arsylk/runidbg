@@ -35,6 +35,19 @@ fn guests() -> impl Iterator<Item = Guest> {
     })
 }
 
+/// Code that loads `v` into register `r`.
+fn load(r: &str, v: u64) -> String {
+    let part = |i: u64| (v >> (16 * i)) & 0xffff;
+    let rest: String = (1..4).map(|i| format!("movk {r}, #{}, lsl #{}\n", part(i), 16 * i)).collect();
+    format!("movz {r}, #{}\n{rest}", part(0))
+}
+
+/// Code that calls `f` with these arguments.
+fn call(f: u64, args: &[u64]) -> String {
+    let args: String = args.iter().enumerate().map(|(i, &v)| load(&format!("x{i}"), v)).collect();
+    format!("{args}{}blr x16\n", load("x16", f))
+}
+
 impl Guest {
     fn code(&mut self, source: &str) -> u64 {
         let at = self.code_end;
@@ -237,6 +250,293 @@ fn seccomp_raises_sigsys_and_the_handler_answers_the_call() {
     }
 }
 
+const LD_NR: Insn = (0x20, 0, 0, 0);
+const ALLOW: u32 = 0x7fff_0000;
+const ERRNO: u32 = 0x0005_0000;
+const TRAP: u32 = 0x0003_0000;
+const KILL_PROCESS: u32 = 0x8000_0000;
+
+/// `{ code, jt, jf, k }` of a `struct sock_filter`.
+type Insn = (u16, u8, u8, u32);
+
+const fn ret(action: u32) -> Insn {
+    (0x06, 0, 0, action)
+}
+
+/// A filter that answers these system calls with these actions and lets the others run.
+fn refuse(calls: &[(u64, u32)]) -> Vec<Insn> {
+    let mut f = vec![LD_NR];
+    for &(nr, action) in calls {
+        f.extend([(0x15, 0, 1, nr as u32), ret(action)]);
+    }
+    f.push(ret(ALLOW));
+    f
+}
+
+impl Guest {
+    /// Writes a filter behind `buf + 0x400` and gives the address of its `struct sock_fprog`.
+    fn sock_fprog(&mut self, insns: &[Insn]) -> u64 {
+        let code: Vec<u8> = insns
+            .iter()
+            .flat_map(|&(c, t, f, k)| [&c.to_le_bytes()[..], &[t, f], &k.to_le_bytes()].concat())
+            .collect();
+        let at = self.buf + 0x400;
+        self.put(at + 16, &code);
+        self.put(at, &[insns.len() as u64, at + 16].map(u64::to_le_bytes).concat());
+        at
+    }
+
+    fn add_filter(&mut self, insns: &[Insn]) {
+        let prog = self.sock_fprog(insns);
+        assert_eq!(self.libc("prctl", &[38, 1, 0, 0, 0]), 0);
+        assert_eq!(self.svc(nr::SYS_SECCOMP, &[1, 1, prog]), 0);
+    }
+}
+
+/// An app may add filters of its own once it set `no_new_privs`. The errors come in the kernel's
+/// order, so that a probe with a bad pointer learns what it would on a phone.
+#[test]
+fn a_filter_is_checked_in_the_order_of_the_kernel() {
+    const EACCES: i64 = -13;
+    const EFAULT: i64 = -14;
+    const EINVAL: i64 = -22;
+    for by_prctl in [true, false] {
+        for mut g in guests() {
+            let set = |g: &mut Guest, prog: u64| match by_prctl {
+                true => g.both("prctl", nr::SYS_PRCTL, &[22, 2, prog, 0, 0]),
+                false => g.svc(nr::SYS_SECCOMP, &[1, 0, prog]),
+            };
+            let with = |g: &mut Guest, len: u64, code: u64| {
+                let at = g.buf + 0x100;
+                g.put(at, &[len, code].map(u64::to_le_bytes).concat());
+                at
+            };
+            assert_eq!(set(&mut g, UNMAPPED), EFAULT);
+            for len in [0, 4097] {
+                let prog = with(&mut g, len, UNMAPPED);
+                assert_eq!(set(&mut g, prog), EINVAL, "{len} instructions");
+            }
+            let unreadable = with(&mut g, 1, UNMAPPED);
+            assert_eq!(set(&mut g, unreadable), EACCES, "no_new_privs comes before the program");
+            assert_eq!(g.libc("prctl", &[38, 1, 0, 0, 0]), 0);
+            assert_eq!(set(&mut g, unreadable), EFAULT);
+            // It reads scratch memory it has not written.
+            let invalid = g.sock_fprog(&[(0x60, 0, 0, 0), ret(ALLOW)]);
+            assert_eq!(set(&mut g, invalid), EINVAL);
+            assert_eq!(g.svc(nr::SYS_SECCOMP, &[1, 0x40, UNMAPPED]), EINVAL, "unknown flag");
+            assert_eq!(g.svc(nr::SYS_SECCOMP, &[1, 8, UNMAPPED]), EFAULT, "known flag");
+            assert_eq!(g.svc(nr::SYS_SECCOMP, &[0, 0, 0]), EINVAL, "no way back to strict mode");
+            assert!(g.file("/proc/self/status").contains("Seccomp_filters:\t1\n"));
+            let valid = g.sock_fprog(&[ret(ALLOW)]);
+            assert_eq!(set(&mut g, valid), 0);
+            // Zygote's and this one, which `both` adds twice.
+            let count = if by_prctl { 3 } else { 2 };
+            assert!(g.file("/proc/self/status").contains(&format!("Seccomp_filters:\t{count}\n")));
+        }
+    }
+}
+
+#[test]
+fn libc_and_svc_go_through_the_filters() {
+    for mut g in guests() {
+        let b = g.buf;
+        g.put(b, b"/proc/self/maps\0r\0");
+        // Each call fails with an errno of its own.
+        let calls: [(&str, u64, &[u64]); 40] = [
+            ("getpid", nr::SYS_GETPID, &[]),
+            ("getppid", nr::SYS_GETPPID, &[]),
+            ("gettid", nr::SYS_GETTID, &[]),
+            ("getuid", nr::SYS_GETUID, &[]),
+            ("getegid", nr::SYS_GETEGID, &[]),
+            ("getpgrp", nr::SYS_GETPGID, &[]),
+            ("open", nr::SYS_OPENAT, &[b, 0]),
+            ("close", nr::SYS_CLOSE, &[1]),
+            ("lseek", nr::SYS_LSEEK, &[1, 0, 1]),
+            ("ftruncate", nr::SYS_FTRUNCATE, &[1, 0]),
+            ("ioctl", nr::SYS_IOCTL, &[1, 0, 0]),
+            ("dup", nr::SYS_DUP, &[1]),
+            ("dup2", nr::SYS_DUP3, &[1, 9]),
+            ("readlink", nr::SYS_READLINKAT, &[b, b, 1]),
+            ("faccessat", nr::SYS_FACCESSAT, &[0, b, 0, 0]),
+            ("fchmod", nr::SYS_FCHMOD, &[1, 0]),
+            ("fchown", nr::SYS_FCHOWN, &[1, 0, 0]),
+            ("uname", nr::SYS_UNAME, &[b + 0x100]),
+            ("getrandom", nr::SYS_GETRANDOM, &[b + 0x100, 8, 0]),
+            ("memfd_create", nr::SYS_MEMFD_CREATE, &[b, 0]),
+            ("getpriority", nr::SYS_GETPRIORITY, &[0, 0]),
+            ("sched_getaffinity", nr::SYS_SCHED_GETAFFINITY, &[0, 8, b + 0x100]),
+            ("sched_getcpu", nr::SYS_GETCPU, &[]),
+            ("raise", nr::SYS_TGKILL, &[0]),
+            ("killpg", nr::SYS_KILL, &[0, 0]),
+            ("nanosleep", nr::SYS_NANOSLEEP, &[b, 0]),
+            ("sigaction", nr::SYS_RT_SIGACTION, &[10, 0, 0]),
+            ("fork", nr::SYS_CLONE, &[]),
+            ("socket", nr::SYS_SOCKET, &[2, 1, 0]),
+            ("connect", nr::SYS_CONNECT, &[1, b, 16]),
+            ("accept", nr::SYS_ACCEPT4, &[1, 0, 0, 0]),
+            ("send", nr::SYS_SENDTO, &[1, b, 1, 0]),
+            ("recv", nr::SYS_RECVFROM, &[1, b, 1, 0]),
+            ("setsockopt", nr::SYS_SETSOCKOPT, &[1, 1, 1, b, 4]),
+            ("getsockopt", nr::SYS_GETSOCKOPT, &[1, 1, 1, b, b]),
+            ("getpeername", nr::SYS_GETPEERNAME, &[1, b, b]),
+            ("poll", nr::SYS_PPOLL, &[b, 0, 0]),
+            ("epoll_create1", nr::SYS_EPOLL_CREATE1, &[0]),
+            ("eventfd", nr::SYS_EVENTFD2, &[0, 0]),
+            ("pipe2", nr::SYS_PIPE2, &[b, 0]),
+        ];
+        let errno = |i: usize| 100 + i as i64;
+        let mut refused: Vec<(u64, u32)> =
+            calls.iter().enumerate().map(|(i, c)| (c.1, ERRNO | errno(i) as u32)).collect();
+        // SECCOMP_RET_USER_NOTIF without a listener.
+        refused.extend([(nr::SYS_CLOCK_GETTIME, ERRNO | 1), (nr::SYS_UMASK, 0x7fc0_0000)]);
+        g.add_filter(&refuse(&refused));
+        for (i, (name, nr, args)) in calls.iter().enumerate() {
+            assert_eq!(g.both(name, *nr, args), -errno(i), "{name}");
+            let through: Vec<u64> = [&[*nr][..], args].concat();
+            assert_eq!(g.libc("syscall", &through), -errno(i), "syscall({name})");
+        }
+        assert_eq!(g.both("umask", nr::SYS_UMASK, &[0]), -38, "ENOSYS");
+        assert_eq!(g.string(b), "/proc/self/maps", "nothing ran");
+
+        // Functions that report the error in another way.
+        let of = |name: &str| errno(calls.iter().position(|c| c.0 == name).unwrap());
+        let last_errno = |g: &Guest| i64::from(g.i32(g.emu.cpu().get_data().trampolines.errno_addr));
+        for name in ["fopen", "opendir", "realpath"] {
+            let args = if name == "fopen" { [b, b + 16] } else { [b, 0] };
+            assert_eq!((g.libc(name, &args), last_errno(&g)), (0, of("open")), "{name}");
+        }
+        assert_eq!((g.libc("sleep", &[5]), last_errno(&g)), (5, of("nanosleep")));
+        let me = g.libc("pthread_self", &[]) as u64;
+        assert_eq!(g.libc("pthread_kill", &[me, 0]), of("raise"));
+        assert_eq!(g.libc("pthread_create", &[b + 0x100, 0, me, 0]), of("fork"));
+        // The vDSO answers without a system call, except for the clocks of the process.
+        assert_eq!(g.libc("clock_gettime", &[1, b + 0x100]), 0);
+        assert_eq!(g.libc("clock_gettime", &[2, b + 0x100]), -1);
+    }
+}
+
+#[test]
+fn a_trap_tells_its_handler_what_was_called_and_where() {
+    for mut g in guests() {
+        let b = g.buf;
+        // handler(sig, info, context): keeps si_errno, si_call_addr and si_syscall, adds 1000 to x0.
+        let handler = g.code(&format!(
+            "{}ldr w10, [x1, #4]\nstr x10, [x9]\nldr x10, [x1, #16]\nstr x10, [x9, #8]\n\
+             ldr w10, [x1, #24]\nstr x10, [x9, #16]\nldr x10, [x2, #184]\nadd x10, x10, #1000\n\
+             str x10, [x2, #184]\nret\n",
+            load("x9", b)
+        ));
+        g.put(b + 0x100, &[4, handler, 0, 0].map(u64::to_le_bytes).concat());
+        assert_eq!(g.libc("sigaction", &[31, b + 0x100, 0]), 0);
+        let [getppid, getuid] = ["getppid", "getuid"].map(|name| {
+            g.put(b + 0x200, format!("{name}\0").as_bytes());
+            g.libc("dlsym", &[0, b + 0x200]) as u64
+        });
+        // getuid runs only from its stub in libc.
+        let mut filter = refuse(&[(nr::SYS_GETPPID, TRAP | 7), (nr::SYS_OPENAT, TRAP | 8)]);
+        filter.splice(
+            1..1,
+            [
+                (0x15, 0, 4, nr::SYS_GETUID as u32),
+                (0x20, 0, 0, 8), // instruction_pointer
+                (0x15, 0, 1, (getuid + 8) as u32),
+                ret(ALLOW),
+                ret(ERRNO | 1),
+            ],
+        );
+        g.add_filter(&filter);
+
+        let stub = g.code("mov x8, #173\nsvc #0\nret\n");
+        // bionic's stub is `mov x8, #nr; svc #0` too.
+        for from in [stub, getppid] {
+            assert_eq!(g.emu.call_address(from, &[5]).unwrap(), 1005, "the first argument stays in x0");
+            assert_eq!([g.u64(b), g.u64(b + 8), g.u64(b + 16)], [7, from + 8, nr::SYS_GETPPID]);
+        }
+        assert_eq!(g.svc(nr::SYS_GETUID, &[]), -1);
+        assert_eq!(g.libc("getuid", &[]), 10123);
+
+        // What `open` returns may come from the handler, a `FILE` may not.
+        g.put(b + 0x200, b"/proc/self/maps\0r\0");
+        assert_eq!(g.libc("open", &[b + 0x200, 0]), -100 + 1000);
+        assert_eq!(g.u64(b), 8);
+        g.put(b, &[0; 8]);
+        assert!(g.libc("fopen", &[b + 0x200, b + 0x210]) > 1000);
+        assert_eq!(g.u64(b), 0);
+
+        // Without the handler both ways end the process.
+        g.put(b + 0x100, &[0; 32]);
+        assert_eq!(g.libc("sigaction", &[31, b + 0x100, 0]), 0);
+        for from in [stub, getppid] {
+            match g.emu.call_address(from, &[]) {
+                Err(EmuError::GuestCrash(report)) => assert!(report.reason.contains("SIGSYS")),
+                other => panic!("SIGSYS without a handler: {other:?}"),
+            }
+        }
+    }
+}
+
+/// A forked child dies at the system call a filter refuses, and does nothing after it.
+#[test]
+fn a_filter_ends_a_forked_child() {
+    for mut g in guests() {
+        let b = g.buf;
+        let [fork, waitpid, write, getuid, ptrace] =
+            ["fork", "waitpid", "write", "getuid", "ptrace"].map(|name| g.function(name));
+        g.put(b + 0x140, b"alive");
+        assert_eq!(g.libc("pipe", &[b + 8]), 0);
+        let (r, w) = (g.i32(b + 8) as u64, g.i32(b + 12) as u64);
+        // The first argument of getuid chooses the action.
+        g.add_filter(&[
+            LD_NR,
+            (0x15, 0, 6, nr::SYS_GETUID as u32),
+            (0x20, 0, 0, 16),
+            (0x15, 0, 1, 1),
+            ret(KILL_PROCESS),
+            (0x15, 0, 1, 2),
+            ret(0), // SECCOMP_RET_KILL_THREAD
+            (0x15, 1, 0, 3),
+            ret(ALLOW),
+            ret(TRAP),
+        ]);
+        for (action, traced, want) in
+            [(1, false, 31), (2, false, 31), (3, false, 31), (1, true, 31), (3, true, 31 << 8 | 0x7f)]
+        {
+            for in_libc in [false, true] {
+                let trace = if traced { call(ptrace, &[0, 0, 0, 0]) } else { String::new() };
+                let refused = match in_libc {
+                    true => call(getuid, &[action]),
+                    false => format!("mov x0, #{action}\nmov x8, #174\nsvc #0\n"),
+                };
+                let source = [
+                    "stp x29, x30, [sp, #-32]!\nstr x20, [sp, #16]\n".to_string(),
+                    call(fork, &[]),
+                    "mov x20, x0\ncbnz x0, parent\n".to_string(),
+                    trace,
+                    refused,
+                    call(write, &[w, b + 0x140, 5]),
+                    "parent:\nmov x0, x20\n".to_string(),
+                    load("x1", b),
+                    "mov x2, #0\n".to_string(),
+                    load("x16", waitpid),
+                    "blr x16\ncmp x0, x20\ncset x0, eq\n".to_string(),
+                    "ldr x20, [sp, #16]\nldp x29, x30, [sp], #32\nret\n".to_string(),
+                ]
+                .concat();
+                let at = g.code(&source);
+                let what = format!("action {action}, traced {traced}, in libc {in_libc}");
+                assert_eq!(g.emu.call_address(at, &[]).unwrap(), 1, "{what}");
+                assert_eq!(g.i32(b), want, "{what}");
+                g.put(b + 0x60, &[r | 1 << 32].map(u64::to_le_bytes).concat());
+                assert_eq!(g.libc("poll", &[b + 0x60, 1, 0]), 0, "the pipe is empty, {what}");
+                if traced && want != 31 {
+                    let pid = g.libc("waitpid", &[u64::MAX, b, 0]);
+                    assert!(pid > 0, "the stopped child still ends");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn threads_have_their_own_id_stack_and_name() {
     for mut g in guests() {
@@ -342,17 +642,6 @@ fn forked_children_run_and_leave_the_parent_alone() {
         g.put(b + 0x180, b"/no/such/program\0");
         assert_eq!(g.libc("waitpid", &[u64::MAX, b, 0]), ECHILD);
 
-        let set = |r: &str, v: u64| {
-            let part = |i: u64| (v >> (16 * i)) & 0xffff;
-            let rest: String =
-                (1..4).map(|i| format!("movk {r}, #{}, lsl #{}\n", part(i), 16 * i)).collect();
-            format!("movz {r}, #{}\n{rest}", part(0))
-        };
-        let call = |f: u64, args: &[u64]| {
-            let args: String =
-                args.iter().enumerate().map(|(i, &v)| set(&format!("x{i}"), v)).collect();
-            format!("{args}{}blr x16\n", set("x16", f))
-        };
         // The child's code, and what `waitpid` gives for it.
         let cases = [
             (call(exit, &[3]), 3 << 8),
@@ -374,7 +663,7 @@ fn forked_children_run_and_leave_the_parent_alone() {
                 call(fork, &[]),
                 "mov x20, x0\ncbnz x0, parent\n".to_string(),
                 call(getpid, &[]),
-                set("x9", b + 0x20),
+                load("x9", b + 0x20),
                 "str x0, [x9]\nmov x19, #6\n".to_string(),
                 call(close, &[r]),
                 call(dup2, &[w, 1]),
@@ -382,9 +671,9 @@ fn forked_children_run_and_leave_the_parent_alone() {
                 call(write, &[1, b + 0x140, 10]),
                 child.clone(),
                 "parent:\nmov x0, x20\n".to_string(),
-                set("x1", b),
+                load("x1", b),
                 "mov x2, #0\n".to_string(),
-                set("x16", waitpid),
+                load("x16", waitpid),
                 "blr x16\ncmp x0, x20\ncset x0, eq\nadd x0, x0, x19\n".to_string(),
                 "ldp x19, x20, [sp, #16]\nldp x29, x30, [sp], #32\nret\n".to_string(),
             ]

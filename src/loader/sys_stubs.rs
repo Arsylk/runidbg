@@ -1,5 +1,5 @@
-//! ELF images of the system files every app process has mapped: bionic, `libart.so`, the public NDK
-//! libraries, `linker64`, `app_process64` and the vDSO.
+//! ELF images of the system files every app process has mapped: bionic, `libart.so`,
+//! `libandroid_runtime.so`, the public NDK libraries, `linker64`, `app_process64` and the vDSO.
 //!
 //! The functions behind them are emulated in Rust, but a guest finds them the way it does on a
 //! phone: imports, `dlsym`, `dladdr`, `dl_iterate_phdr`, `r_debug`, `/proc/self/maps`, the ELF tables
@@ -168,6 +168,13 @@ const LINKER_FUNCTIONS: &[&str] = &[
     "__loader_remove_thread_local_dtor",
     "__loader_shared_globals",
     "__loader_android_handle_signal",
+];
+
+/// `DT_NEEDED` of `libandroid_runtime.so`, as far as the process has the libraries.
+const ANDROID_RUNTIME_NEEDS: &[&str] = &[
+    "liblog.so", "libz.so", "libbinder_ndk.so", "libmediandk.so", "libicu.so", "libEGL.so",
+    "libGLESv1_CM.so", "libGLESv2.so", "libGLESv3.so", "libvulkan.so", "libnativehelper.so",
+    "libnativewindow.so", "libc++.so", "libc.so", "libm.so", "libdl.so",
 ];
 
 const LIBART_FUNCTIONS: &[&str] =
@@ -984,7 +991,11 @@ pub(crate) fn catalogue() -> &'static Catalogue {
                     soname: lib,
                     base,
                     functions,
-                    needed: if *lib == "libdl.so" { &["ld-android.so"] } else { &["libc.so", "libdl.so"] },
+                    needed: match *lib {
+                        "libdl.so" => &["ld-android.so"],
+                        "libandroid_runtime.so" => ANDROID_RUNTIME_NEEDS,
+                        _ => &["libc.so", "libdl.so"],
+                    },
                     data: PAGE_SIZE,
                     ..ImageSpec::default()
                 };
@@ -1097,7 +1108,7 @@ fn app_process_image() -> SystemImage {
         soname: "",
         base: layout::APP_PROCESS_BASE,
         interp: Some(LINKER_LINK),
-        needed: &["liblog.so", "libc++.so", "libc.so", "libm.so", "libdl.so"],
+        needed: &["libandroid_runtime.so", "liblog.so", "libc++.so", "libc.so", "libm.so", "libdl.so"],
         // `_start`: bti c; mov x29, #0; mov x30, #0; mov x0, sp; brk
         code: vec![(APP_PROCESS_START, vec![BTI_C, 0xD280_001D, 0xD280_001E, 0x9100_03E0, 0xD420_0020])],
         data: PAGE_SIZE,

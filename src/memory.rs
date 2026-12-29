@@ -551,6 +551,11 @@ impl MemoryManager {
         self.stub_svc_slots.get(&addr).copied()
     }
 
+    /// Address of the `svc #0` that leads to slot `slot_idx`, the reverse of [`Self::stub_svc_slot`].
+    pub(crate) fn stub_svc_of(&self, slot_idx: u64) -> Option<u64> {
+        self.stub_svc_slots.iter().find(|&(_, &slot)| slot == slot_idx).map(|(&svc, _)| svc)
+    }
+
     /// 初始化并向 Unicorn 映射模拟堆区域（RW 权限）
     pub fn init_heap<B: CpuBackend + ?Sized>(&mut self, uc: &mut B) -> EmuResult<()> {
         self.map_labeled(

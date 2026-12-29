@@ -143,6 +143,11 @@ pub enum HleBuiltin {
     Sys(u64),
     /// This system call with these arguments, whatever the caller passed.
     SysWith(u64, [u64; 2]),
+    Chmod,
+    /// Changes nothing, but its system calls can be refused.
+    Chown,
+    Fchown,
+    Alarm,
     Getpriority,
     SchedGetaffinity,
     SchedGetcpu,
@@ -482,6 +487,11 @@ impl HleBuiltin {
             "setenv" => Some(Self::Setenv),
             "unsetenv" => Some(Self::Unsetenv),
             "mkdir" => Some(Self::Mkdir),
+            "chmod" => Some(Self::Chmod),
+            "fchmod" => Some(Self::Sys(sys::SYS_FCHMOD)),
+            "chown" => Some(Self::Chown),
+            "fchown" => Some(Self::Fchown),
+            "alarm" => Some(Self::Alarm),
             "unlink" => Some(Self::Unlink),
             "rename" => Some(Self::Rename),
             "readlink" | "__readlink_chk" => Some(Self::Readlink),
@@ -582,7 +592,10 @@ impl HleBuiltin {
             "__assert" | "__assert2" => Some(Self::Abort),
             "abs" => Some(Self::Abs),
             "labs" | "llabs" | "imaxabs" => Some(Self::Llabs),
-            "getuid" | "geteuid" | "getgid" | "getegid" => Some(Self::Getuid),
+            "getuid" => Some(Self::Getuid),
+            "geteuid" => Some(Self::Sys(sys::SYS_GETEUID)),
+            "getgid" => Some(Self::Sys(sys::SYS_GETGID)),
+            "getegid" => Some(Self::Sys(sys::SYS_GETEGID)),
             "time" => Some(Self::Time),
             "clock_gettime" => Some(Self::ClockGettime),
             "clock_getres" => Some(Self::ClockGetres),
@@ -836,11 +849,6 @@ impl HleBuiltin {
             | "uselocale"
             | "freelocale"
             | "mbtowc"
-            | "fchown"
-            | "chown"
-            | "chmod"
-            | "fchmod"
-            | "alarm"
             | "eglGetProcAddress"
             | "android_set_abort_message"
             | "__android_log_is_loggable"
@@ -3757,9 +3765,198 @@ fn c_errno_ret<B: CpuBackend + ?Sized>(uc: &mut B, errno_addr: u64, res: i64) ->
     }
 }
 
+/// `AT_FDCWD`.
+const AT_FDCWD: u64 = -100i64 as u64;
+
+/// How a libc function tells its caller that its system call failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    /// `-1` and `errno`.
+    MinusOne,
+    /// The error number as the result; `errno` stays.
+    ErrorNumber,
+    /// This value and `errno`.
+    Value(u64),
+    /// `NULL` and `errno`. The function makes something else from the result of the call.
+    Null,
+    /// The error number, and there is no new thread.
+    NoThread,
+    /// It cannot fail.
+    Never,
+}
+
+impl Failure {
+    /// Whether `x0` after the system call is not yet what the function returns.
+    fn works_on(self) -> bool {
+        matches!(self, Self::Null | Self::NoThread | Self::Never)
+    }
+}
+
+/// The system call bionic makes, or makes first, in a function that is answered here without
+/// [`libc_syscall`]. Not in it: streams, which bionic buffers, and what the vDSO answers.
+fn direct_syscall<B: CpuBackend + ?Sized>(
+    uc: &B,
+    builtin: &HleBuiltin,
+    [x0, x1, x2, x3, x4, x5]: [u64; 6],
+) -> Option<(u64, [u64; 6], Failure)> {
+    use Failure::{ErrorNumber, MinusOne, Never, NoThread, Null, Value};
+    const O_LARGEFILE: u64 = 0o400000;
+    const O_CLOEXEC: u64 = 0o2000000;
+    const O_DIRECTORY: u64 = 0o40000;
+    const O_PATH: u64 = 0o10000000;
+    // CLONE_VM, FS, FILES, SIGHAND, THREAD, SYSVSEM, SETTLS, PARENT_SETTID and CHILD_CLEARTID.
+    const THREAD_FLAGS: u64 = 0x3d_0f00;
+    let by_vdso = |clock: u64| matches!(clock as i32, 0 | 1 | 4..=7 | 11);
+    let open = |path: u64, flags: u64, mode: u64| {
+        (path != 0).then_some((sys::SYS_OPENAT, [AT_FDCWD, path, flags | O_LARGEFILE, mode, 0, 0], Null))
+    };
+    let call = match builtin {
+        HleBuiltin::Syscall => {
+            let x6 = uc.reg_read(RegisterARM64::X6).unwrap_or(0);
+            (x0, [x1, x2, x3, x4, x5, x6], MinusOne)
+        }
+        HleBuiltin::Faccessat => (sys::SYS_FACCESSAT, [x0, x1, x2, x3, 0, 0], MinusOne),
+        // F_GETFD tells whether the descriptor is open.
+        HleBuiltin::Dup2 if x0 as i32 == x1 as i32 => (sys::SYS_FCNTL, [x0, 1, 0, 0, 0, 0], MinusOne),
+        HleBuiltin::Dup2 => (sys::SYS_DUP3, [x0, x1, 0, 0, 0, 0], MinusOne),
+        HleBuiltin::Chown => (sys::SYS_FCHOWNAT, [AT_FDCWD, x0, x1, x2, 0, 0], MinusOne),
+        HleBuiltin::Fchown => (sys::SYS_FCHOWN, [x0, x1, x2, 0, 0, 0], MinusOne),
+        HleBuiltin::Alarm => (sys::SYS_SETITIMER, [0; 6], Value(0)),
+        HleBuiltin::Getcwd => (sys::SYS_GETCWD, [x0, x1, 0, 0, 0, 0], Null),
+        HleBuiltin::Realpath => return open(x0, O_PATH | O_CLOEXEC, 0),
+        HleBuiltin::Opendir => return open(x0, O_DIRECTORY | O_CLOEXEC, 0),
+        HleBuiltin::Fopen | HleBuiltin::Freopen => {
+            let (flags, _) = stdio_mode_to_flags(&read_guest_cstr(uc, x1, 32));
+            return open(x0, flags.into(), 0o666);
+        }
+        HleBuiltin::Popen => (sys::SYS_PIPE2, [0, O_CLOEXEC, 0, 0, 0, 0], Null),
+        HleBuiltin::Getrandom => (sys::SYS_GETRANDOM, [x0, x1, x2, 0, 0, 0], MinusOne),
+        HleBuiltin::Getpriority => (sys::SYS_GETPRIORITY, [x0, x1, 0, 0, 0, 0], MinusOne),
+        HleBuiltin::SchedGetaffinity => (sys::SYS_SCHED_GETAFFINITY, [x0, x1, x2, 0, 0, 0], MinusOne),
+        HleBuiltin::SchedGetcpu => (sys::SYS_GETCPU, [0; 6], MinusOne),
+        HleBuiltin::ClockGettime if !by_vdso(x0) => (sys::SYS_CLOCK_GETTIME, [x0, x1, 0, 0, 0, 0], MinusOne),
+        HleBuiltin::ClockGetres if !by_vdso(x0) => (sys::SYS_CLOCK_GETRES, [x0, x1, 0, 0, 0, 0], MinusOne),
+        // CLOCK_PROCESS_CPUTIME_ID
+        HleBuiltin::Clock => (sys::SYS_CLOCK_GETTIME, [2, 0, 0, 0, 0, 0], MinusOne),
+        HleBuiltin::Nanosleep => (sys::SYS_NANOSLEEP, [x0, x1, 0, 0, 0, 0], MinusOne),
+        HleBuiltin::Usleep => (sys::SYS_NANOSLEEP, [0; 6], MinusOne),
+        // The seconds left.
+        HleBuiltin::Sleep => (sys::SYS_NANOSLEEP, [0; 6], Value((x0 as u32).into())),
+        HleBuiltin::ClockNanosleep => (sys::SYS_CLOCK_NANOSLEEP, [x0, x1, x2, x3, 0, 0], ErrorNumber),
+        HleBuiltin::Sigaction => (sys::SYS_RT_SIGACTION, [x0, x1, x2, 8, 0, 0], MinusOne),
+        HleBuiltin::Signal => (sys::SYS_RT_SIGACTION, [x0, x1, 0, 8, 0, 0], MinusOne),
+        HleBuiltin::CloneParent => (sys::SYS_CLONE, [x2, x1, 0, 0, 0, 0], MinusOne),
+        HleBuiltin::PthreadCreate => (sys::SYS_CLONE, [THREAD_FLAGS, 0, 0, 0, 0, 0], NoThread),
+        HleBuiltin::ExecFail => (sys::SYS_EXECVE, [x0, x1, x2, 0, 0, 0], MinusOne),
+        HleBuiltin::Exit => (sys::SYS_EXIT_GROUP, [x0, 0, 0, 0, 0, 0], Never),
+        HleBuiltin::Socket => (sys::SYS_SOCKET, [x0, x1, x2, 0, 0, 0], MinusOne),
+        HleBuiltin::Bind => (sys::SYS_BIND, [x0, x1, x2, 0, 0, 0], MinusOne),
+        HleBuiltin::Listen => (sys::SYS_LISTEN, [x0, x1, 0, 0, 0, 0], MinusOne),
+        HleBuiltin::Accept => (sys::SYS_ACCEPT4, [x0, x1, x2, x3, 0, 0], MinusOne),
+        HleBuiltin::Connect => (sys::SYS_CONNECT, [x0, x1, x2, 0, 0, 0], MinusOne),
+        HleBuiltin::Send => (sys::SYS_SENDTO, [x0, x1, x2, x3, 0, 0], MinusOne),
+        HleBuiltin::Sendto => (sys::SYS_SENDTO, [x0, x1, x2, x3, x4, x5], MinusOne),
+        HleBuiltin::Recv => (sys::SYS_RECVFROM, [x0, x1, x2, x3, 0, 0], MinusOne),
+        HleBuiltin::Recvfrom => (sys::SYS_RECVFROM, [x0, x1, x2, x3, x4, x5], MinusOne),
+        HleBuiltin::Shutdown => (sys::SYS_SHUTDOWN, [x0, x1, 0, 0, 0, 0], MinusOne),
+        HleBuiltin::Setsockopt => (sys::SYS_SETSOCKOPT, [x0, x1, x2, x3, x4, 0], MinusOne),
+        HleBuiltin::Getsockopt => (sys::SYS_GETSOCKOPT, [x0, x1, x2, x3, x4, 0], MinusOne),
+        HleBuiltin::Getsockname => (sys::SYS_GETSOCKNAME, [x0, x1, x2, 0, 0, 0], MinusOne),
+        HleBuiltin::Getpeername => (sys::SYS_GETPEERNAME, [x0, x1, x2, 0, 0, 0], MinusOne),
+        HleBuiltin::Poll => (sys::SYS_PPOLL, [x0, x1, 0, 0, 0, 0], MinusOne),
+        HleBuiltin::EpollCreate1 => (sys::SYS_EPOLL_CREATE1, [x0, 0, 0, 0, 0, 0], MinusOne),
+        HleBuiltin::EpollCtl => (sys::SYS_EPOLL_CTL, [x0, x1, x2, x3, 0, 0], MinusOne),
+        HleBuiltin::EpollWait => (sys::SYS_EPOLL_PWAIT, [x0, x1, x2, x3, 0, 8], MinusOne),
+        HleBuiltin::Eventfd => (sys::SYS_EVENTFD2, [x0, x1, 0, 0, 0, 0], MinusOne),
+        HleBuiltin::Pipe => (sys::SYS_PIPE2, [x0, x1, 0, 0, 0, 0], MinusOne),
+        // The netlink socket: AF_NETLINK, SOCK_RAW | SOCK_CLOEXEC.
+        HleBuiltin::Getifaddrs => (sys::SYS_SOCKET, [16, 3 | O_CLOEXEC, 0, 0, 0, 0], MinusOne),
+        _ => return None,
+    };
+    Some(call)
+}
+
+/// Asks the seccomp filters about system call `nr` of a libc function: `None`, it may run;
+/// otherwise what the function returns. An errno action fails as `failure` says. `SIGSYS` leaves
+/// `x0` as it is in the kernel, the first argument, and a filter that kills stops the CPU.
+fn refused_by_seccomp<B, D, F>(
+    uc: &mut B,
+    get_state: &mut F,
+    nr: u64,
+    args: [u64; 6],
+    failure: Failure,
+) -> Option<u64>
+where
+    B: BackendWithData<D> + ?Sized,
+    F: FnMut(&mut D) -> (&mut TrampolineTable, &mut MemoryManager, &mut VirtualFs),
+{
+    let slot = uc.reg_read(RegisterARM64::PC).unwrap_or(0);
+    let (table, mem, vfs) = get_state(uc.get_data_mut());
+    let errno_addr = table.errno_addr;
+    // bionic's stubs have their `svc` in front of the slot; the kernel sees the address behind it.
+    let ip = match vfs.process.seccomp.app.is_empty() {
+        true => slot,
+        false => mem.stub_svc_of(slot.wrapping_sub(TRAMPOLINE_BASE) / 4).map_or(slot, |svc| svc + 4),
+    };
+    match sys::ask_seccomp(vfs, nr, ip, args)? {
+        // The function would go on with what the handler answers. It is emulated as a whole.
+        sys::Refusal::Trap if failure.works_on() && vfs.process.has_handler(crate::os::signal::SIGSYS) => {
+            vfs.process.pending_signals.pop();
+            vfs.breadcrumbs().push(format!("[seccomp] system call {nr} runs: no SIGSYS inside a libc function"));
+            None
+        }
+        sys::Refusal::Trap => Some(args[0]),
+        sys::Refusal::Killed => {
+            let _ = CpuBackend::stop(uc);
+            Some(args[0])
+        }
+        sys::Refusal::Errno(e) => match failure {
+            Failure::Never => None,
+            Failure::ErrorNumber | Failure::NoThread => Some(e.unsigned_abs()),
+            Failure::MinusOne => Some(c_errno_ret(uc, errno_addr, e)),
+            // A filter may let the call "succeed" with 0.
+            Failure::Value(_) if e == 0 => Some(0),
+            Failure::Value(v) => {
+                c_errno_ret(uc, errno_addr, e);
+                Some(v)
+            }
+            Failure::Null => {
+                c_errno_ret(uc, errno_addr, e);
+                Some(0)
+            }
+        },
+    }
+}
+
+/// Asks the filters about `prctl(op, buffer)`, with which a thread gets (16) or sets (15) its own
+/// name. For another thread bionic uses a file in `/proc`.
+fn own_name<B, D, F>(uc: &mut B, get_state: &mut F, tid: u32, op: u64, buffer: u64) -> Option<u64>
+where
+    B: BackendWithData<D> + ?Sized,
+    F: FnMut(&mut D) -> (&mut TrampolineTable, &mut MemoryManager, &mut VirtualFs),
+{
+    if get_state(uc.get_data_mut()).2.tid != tid {
+        return None;
+    }
+    let args = [op, buffer, 0, 0, 0, 0];
+    refused_by_seccomp(uc, get_state, sys::SYS_PRCTL, args, Failure::ErrorNumber)
+}
+
 /// A libc function that is a system call: the kernel's answer, with a negative errno turned into
 /// `-1` and `errno`.
 fn libc_syscall<B, D, F>(uc: &mut B, get_state: &mut F, nr: u64, args: [u64; 6]) -> u64
+where
+    B: BackendWithData<D> + ?Sized,
+    F: FnMut(&mut D) -> (&mut TrampolineTable, &mut MemoryManager, &mut VirtualFs),
+{
+    match refused_by_seccomp(uc, get_state, nr, args, Failure::MinusOne) {
+        Some(ret) => ret,
+        None => run_syscall(uc, get_state, nr, args),
+    }
+}
+
+/// [`libc_syscall`] for a function of [`direct_syscall`], whose call may run.
+fn run_syscall<B, D, F>(uc: &mut B, get_state: &mut F, nr: u64, args: [u64; 6]) -> u64
 where
     B: BackendWithData<D> + ?Sized,
     F: FnMut(&mut D) -> (&mut TrampolineTable, &mut MemoryManager, &mut VirtualFs),
@@ -3858,8 +4055,11 @@ where
         }
         *get_state(uc.get_data_mut()).1 = mem;
     }
+    let refused = direct_syscall(uc, &builtin, [x0, x1, x2, x3, x4, x5])
+        .and_then(|(nr, args, failure)| refused_by_seccomp(uc, get_state, nr, args, failure));
 
     let ret: u64 = match builtin {
+        _ if refused.is_some() => refused.unwrap_or(0),
         HleBuiltin::Malloc => {
             let alloc_sz = x0.max(1);
             let total_req = alloc_sz.checked_add(16);
@@ -5016,20 +5216,8 @@ where
             let args = [(-100i64) as u64, x0, x1 | 0o400000, x2, 0, 0];
             libc_syscall(uc, get_state, crate::os::syscall::SYS_OPENAT, args)
         }
-        HleBuiltin::Close => {
-            let (errno_addr, res) = {
-                let (table, _, vfs) = get_state(uc.get_data_mut());
-                (table.errno_addr, vfs.close(x0 as i32))
-            };
-            c_errno_ret(uc, errno_addr, res)
-        }
-        HleBuiltin::Lseek => {
-            let (errno_addr, res) = {
-                let (table, _, vfs) = get_state(uc.get_data_mut());
-                (table.errno_addr, vfs.lseek(x0 as i32, x1 as i64, x2 as i32))
-            };
-            c_errno_ret(uc, errno_addr, res)
-        }
+        HleBuiltin::Close => libc_syscall(uc, get_state, sys::SYS_CLOSE, [x0, 0, 0, 0, 0, 0]),
+        HleBuiltin::Lseek => libc_syscall(uc, get_state, sys::SYS_LSEEK, [x0, x1, x2, 0, 0, 0]),
         HleBuiltin::Fstat => {
             libc_syscall(uc, get_state, crate::os::syscall::SYS_FSTAT, [x0, x1, 0, 0, 0, 0])
         }
@@ -5037,13 +5225,7 @@ where
             let flags = if matches!(builtin, HleBuiltin::Stat) { 0 } else { 0x100 }; // AT_SYMLINK_NOFOLLOW
             libc_syscall(uc, get_state, crate::os::syscall::SYS_NEWFSTATAT, [(-100i64) as u64, x0, x1, flags, 0, 0])
         }
-        HleBuiltin::Ftruncate => {
-            let (errno_addr, res) = {
-                let (table, _, vfs) = get_state(uc.get_data_mut());
-                (table.errno_addr, vfs.ftruncate(x0 as i32, x1))
-            };
-            c_errno_ret(uc, errno_addr, res)
-        }
+        HleBuiltin::Ftruncate => libc_syscall(uc, get_state, sys::SYS_FTRUNCATE, [x0, x1, 0, 0, 0, 0]),
         HleBuiltin::Access => {
             libc_syscall(uc, get_state, crate::os::syscall::SYS_FACCESSAT, [(-100i64) as u64, x0, x1, 0, 0, 0])
         }
@@ -5237,6 +5419,10 @@ where
         HleBuiltin::Mkdir => {
             libc_syscall(uc, get_state, crate::os::syscall::SYS_MKDIRAT, [(-100i64) as u64, x0, x1, 0, 0, 0])
         }
+        HleBuiltin::Chmod => {
+            libc_syscall(uc, get_state, sys::SYS_FCHMODAT, [AT_FDCWD, x0, x1, 0, 0, 0])
+        }
+        HleBuiltin::Chown | HleBuiltin::Fchown | HleBuiltin::Alarm => 0,
         HleBuiltin::Unlink => {
             libc_syscall(uc, get_state, crate::os::syscall::SYS_UNLINKAT, [(-100i64) as u64, x0, 0, 0, 0, 0])
         }
@@ -5244,33 +5430,9 @@ where
             libc_syscall(uc, get_state, crate::os::syscall::SYS_RENAMEAT, [(-100i64) as u64, x0, (-100i64) as u64, x1, 0, 0])
         }
         HleBuiltin::Readlink => {
-            // ssize_t readlink(const char *pathname, char *buf, size_t bufsiz)
-            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
-            let res = crate::os::syscall::dispatch_syscall(
-                uc,
-                crate::os::syscall::SYS_READLINKAT,
-                [(-100i64) as u64, x0, x1, x2, 0, 0],
-                &mut |d| {
-                    let (_, mem, vfs) = get_state(d);
-                    (mem, vfs)
-                },
-            );
-            c_errno_ret(uc, errno_addr, res)
+            libc_syscall(uc, get_state, sys::SYS_READLINKAT, [AT_FDCWD, x0, x1, x2, 0, 0])
         }
-        HleBuiltin::Readlinkat => {
-            // ssize_t readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz)
-            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
-            let res = crate::os::syscall::dispatch_syscall(
-                uc,
-                crate::os::syscall::SYS_READLINKAT,
-                [x0, x1, x2, x3, 0, 0],
-                &mut |d| {
-                    let (_, mem, vfs) = get_state(d);
-                    (mem, vfs)
-                },
-            );
-            c_errno_ret(uc, errno_addr, res)
-        }
+        HleBuiltin::Readlinkat => libc_syscall(uc, get_state, sys::SYS_READLINKAT, [x0, x1, x2, x3, 0, 0]),
         HleBuiltin::Realpath => {
             // char *realpath(const char *path, char *resolved_path)
             let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
@@ -5381,19 +5543,7 @@ where
                 0
             }
         }
-        HleBuiltin::Uname => {
-            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
-            let res = crate::os::syscall::dispatch_syscall(
-                uc,
-                crate::os::syscall::SYS_UNAME,
-                [x0, 0, 0, 0, 0, 0],
-                &mut |d| {
-                    let (_, mem, vfs) = get_state(d);
-                    (mem, vfs)
-                },
-            );
-            c_errno_ret(uc, errno_addr, res)
-        }
+        HleBuiltin::Uname => libc_syscall(uc, get_state, sys::SYS_UNAME, [x0, 0, 0, 0, 0, 0]),
         HleBuiltin::Getrandom => {
             // ssize_t getrandom(void *buf, size_t buflen, unsigned int flags)
             let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
@@ -5423,31 +5573,9 @@ where
                 len as u64
             }
         }
-        HleBuiltin::Statfs | HleBuiltin::Fstatfs => {
-            let errno_addr = get_state(uc.get_data_mut()).0.errno_addr;
-            let nr = if matches!(builtin, HleBuiltin::Statfs) {
-                crate::os::syscall::SYS_STATFS
-            } else {
-                crate::os::syscall::SYS_FSTATFS
-            };
-            let res = crate::os::syscall::dispatch_syscall(
-                uc,
-                nr,
-                [x0, x1, 0, 0, 0, 0],
-                &mut |d| {
-                    let (_, mem, vfs) = get_state(d);
-                    (mem, vfs)
-                },
-            );
-            c_errno_ret(uc, errno_addr, res)
-        }
-        HleBuiltin::Dup => {
-            let (errno_addr, res) = {
-                let (table, _, vfs) = get_state(uc.get_data_mut());
-                (table.errno_addr, vfs.dup_fd(x0 as i32, None))
-            };
-            c_errno_ret(uc, errno_addr, res)
-        }
+        HleBuiltin::Statfs => libc_syscall(uc, get_state, sys::SYS_STATFS, [x0, x1, 0, 0, 0, 0]),
+        HleBuiltin::Fstatfs => libc_syscall(uc, get_state, sys::SYS_FSTATFS, [x0, x1, 0, 0, 0, 0]),
+        HleBuiltin::Dup => libc_syscall(uc, get_state, sys::SYS_DUP, [x0, 0, 0, 0, 0, 0]),
         HleBuiltin::Dup2 => {
             let (errno_addr, res) = {
                 let (table, _, vfs) = get_state(uc.get_data_mut());
@@ -5455,14 +5583,7 @@ where
             };
             c_errno_ret(uc, errno_addr, res)
         }
-        HleBuiltin::MemfdCreate => {
-            let name = read_guest_cstr(uc, x0, 256);
-            let (errno_addr, res) = {
-                let (table, _, vfs) = get_state(uc.get_data_mut());
-                (table.errno_addr, vfs.create_memfd(&name))
-            };
-            c_errno_ret(uc, errno_addr, res)
-        }
+        HleBuiltin::MemfdCreate => libc_syscall(uc, get_state, sys::SYS_MEMFD_CREATE, [x0, x1, 0, 0, 0, 0]),
         HleBuiltin::ClearCache => {
             // void __clear_cache(void *begin, void *end) / int cacheflush(void *start, void *end, int flags)
             if x1 > x0 {
@@ -5681,18 +5802,9 @@ where
             }
             0
         }
-        HleBuiltin::Getpid => {
-            let (_, _, vfs) = get_state(uc.get_data_mut());
-            vfs.pid as u64
-        }
-        HleBuiltin::Getppid => {
-            let (_, _, vfs) = get_state(uc.get_data_mut());
-            vfs.ppid as u64
-        }
-        HleBuiltin::Gettid => {
-            let (_, _, vfs) = get_state(uc.get_data_mut());
-            vfs.tid as u64
-        }
+        HleBuiltin::Getpid => libc_syscall(uc, get_state, sys::SYS_GETPID, [x0, x1, x2, x3, x4, x5]),
+        HleBuiltin::Getppid => libc_syscall(uc, get_state, sys::SYS_GETPPID, [x0, x1, x2, x3, x4, x5]),
+        HleBuiltin::Gettid => libc_syscall(uc, get_state, sys::SYS_GETTID, [x0, x1, x2, x3, x4, x5]),
         HleBuiltin::PthreadSelf => {
             let handle = pthread::current(uc);
             if handle == pthread::MAIN {
@@ -5707,24 +5819,17 @@ where
             let _ = uc.mem_read(x1, &mut set);
             set.iter().map(|b| u64::from(b.count_ones())).sum()
         }
-        HleBuiltin::Sys(nr) => {
-            let args = [x0, x1, x2, x3, x4, x5];
-            if sys::refused_by_seccomp(get_state(uc.get_data_mut()).2, nr, args) {
-                x0
-            } else {
-                libc_syscall(uc, get_state, nr, args)
-            }
-        }
+        HleBuiltin::Sys(nr) => libc_syscall(uc, get_state, nr, [x0, x1, x2, x3, x4, x5]),
         HleBuiltin::SysWith(nr, [a, b]) => libc_syscall(uc, get_state, nr, [a, b, 0, 0, 0, 0]),
         HleBuiltin::Getpriority => {
             // The kernel gives 20 - nice, so that no value looks like an error.
-            match libc_syscall(uc, get_state, sys::SYS_GETPRIORITY, [x0, x1, 0, 0, 0, 0]) {
+            match run_syscall(uc, get_state, sys::SYS_GETPRIORITY, [x0, x1, 0, 0, 0, 0]) {
                 u64::MAX => u64::MAX,
                 v => (20 - v as i64) as u64,
             }
         }
         HleBuiltin::SchedGetaffinity => {
-            let r = libc_syscall(uc, get_state, sys::SYS_SCHED_GETAFFINITY, [x0, x1, x2, 0, 0, 0]);
+            let r = run_syscall(uc, get_state, sys::SYS_SCHED_GETAFFINITY, [x0, x1, x2, 0, 0, 0]);
             if r == u64::MAX {
                 r
             } else {
@@ -5748,10 +5853,7 @@ where
             let ns = get_state(uc.get_data_mut()).2.current_clock_ns_for_id(2).unwrap_or(0);
             ns / 1000 // CLOCKS_PER_SEC is 1,000,000
         }
-        HleBuiltin::Getuid => {
-            let (_, _, vfs) = get_state(uc.get_data_mut());
-            vfs.uid as u64
-        }
+        HleBuiltin::Getuid => libc_syscall(uc, get_state, sys::SYS_GETUID, [x0, x1, x2, x3, x4, x5]),
         HleBuiltin::Time => {
             let (errno_addr, sec) = {
                 let (tramp, _, vfs) = get_state(uc.get_data_mut());
@@ -6125,31 +6227,27 @@ where
             // long syscall(long number, ...)
             let x6 = uc.reg_read(RegisterARM64::X6).unwrap_or(0);
             let args = [x1, x2, x3, x4, x5, x6];
-            if sys::refused_by_seccomp(get_state(uc.get_data_mut()).2, x0, args) {
-                x1
-            } else {
-                let ret = libc_syscall(uc, get_state, x0, args);
-                // The data these calls bring in is a source for the taint tracer.
-                let source = match x0 {
-                    sys::SYS_GETRANDOM => Some((4, x1, ret)),
-                    sys::SYS_GETTIMEOFDAY => Some((5, x1, 16)),
-                    sys::SYS_CLOCK_GETTIME => Some((6, x2, 16)),
-                    _ => None,
-                };
-                if let Some((subop, dst, len)) = source.filter(|s| ret != u64::MAX && s.1 != 0) {
-                    let src = read_guest_u64(uc, dst);
-                    get_state(uc.get_data_mut()).0.push_hle_event(crate::tracer::HleOpEvent {
-                        kind: crate::tracer::ExtKind::HleSource,
-                        subop_or_byte: subop,
-                        aux_subop: 0,
-                        dst,
-                        src,
-                        len,
-                        caller_pc,
-                    });
-                }
-                ret
+            let ret = run_syscall(uc, get_state, x0, args);
+            // The data these calls bring in is a source for the taint tracer.
+            let source = match x0 {
+                sys::SYS_GETRANDOM => Some((4, x1, ret)),
+                sys::SYS_GETTIMEOFDAY => Some((5, x1, 16)),
+                sys::SYS_CLOCK_GETTIME => Some((6, x2, 16)),
+                _ => None,
+            };
+            if let Some((subop, dst, len)) = source.filter(|s| ret != u64::MAX && s.1 != 0) {
+                let src = read_guest_u64(uc, dst);
+                get_state(uc.get_data_mut()).0.push_hle_event(crate::tracer::HleOpEvent {
+                    kind: crate::tracer::ExtKind::HleSource,
+                    subop_or_byte: subop,
+                    aux_subop: 0,
+                    dst,
+                    src,
+                    len,
+                    caller_pc,
+                });
             }
+            ret
         }
         HleBuiltin::StackChkFail => {
             let (_, _, vfs) = get_state(uc.get_data_mut());
@@ -7837,29 +7935,40 @@ where
                 (HleBuiltin::PthreadKill, Some(tid)) => {
                     let pid = get_state(uc.get_data_mut()).2.pid;
                     let args = [pid.into(), tid.into(), x1, 0, 0, 0];
-                    let r = sys::dispatch_syscall(uc, sys::SYS_TGKILL, args, &mut |d| {
-                        let (_, mem, vfs) = get_state(d);
-                        (mem, vfs)
-                    });
-                    (-r) as u64
+                    match refused_by_seccomp(uc, get_state, sys::SYS_TGKILL, args, Failure::ErrorNumber) {
+                        Some(ret) => ret,
+                        None => {
+                            let r = sys::dispatch_syscall(uc, sys::SYS_TGKILL, args, &mut |d| {
+                                let (_, mem, vfs) = get_state(d);
+                                (mem, vfs)
+                            });
+                            (-r) as u64
+                        }
+                    }
                 }
                 (HleBuiltin::PthreadSetname, Some(tid)) => {
                     let name = read_guest_cstr_bytes(uc, x1, 64);
+                    let refused = if name.len() < 16 { own_name(uc, get_state, tid, 15, x1) } else { None };
                     if name.len() >= 16 {
                         34 // ERANGE
+                    } else if let Some(ret) = refused {
+                        ret
                     } else {
                         get_state(uc.get_data_mut()).2.set_thread_comm(tid, &name);
                         0
                     }
                 }
                 (HleBuiltin::PthreadGetname, Some(_)) if x2 < 16 => 34,
-                (HleBuiltin::PthreadGetname, Some(tid)) => {
-                    let vfs = &get_state(uc.get_data_mut()).2;
-                    let mut name = vfs.thread_comm(tid).as_bytes().to_vec();
-                    name.push(0);
-                    let _ = uc.mem_write(x1, &name);
-                    0
-                }
+                (HleBuiltin::PthreadGetname, Some(tid)) => match own_name(uc, get_state, tid, 16, x1) {
+                    Some(ret) => ret,
+                    None => {
+                        let vfs = &get_state(uc.get_data_mut()).2;
+                        let mut name = vfs.thread_comm(tid).as_bytes().to_vec();
+                        name.push(0);
+                        let _ = uc.mem_write(x1, &name);
+                        0
+                    }
+                },
                 (_, Some(tid)) => {
                     let (table, mem, vfs) = get_state(uc.get_data_mut());
                     let detached = table.threads.detached.contains(&x0);

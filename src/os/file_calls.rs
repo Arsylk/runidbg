@@ -8,8 +8,6 @@ use crate::os::syscall::*;
 use crate::os::usermem::{read_prefix, read_user_str, write_user};
 use crate::os::vfs::{VirtualFs, EINVAL, ENOENT};
 
-pub const SYS_FCHMOD: u64 = 52;
-pub const SYS_FCHMODAT: u64 = 53;
 const AT_FDCWD: i32 = -100;
 
 /// 128 bytes of `struct stat`.

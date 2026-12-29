@@ -52,8 +52,9 @@ pub fn deliver_pending<B: CpuBackend + ?Sized>(
             }
             state.fatal = Some(format!("signal {}: no room for its frame", sig.signo));
         } else if let SignalCause::Seccomp { nr, .. } = sig.cause {
+            state.child_gets_signal(sig.signo);
             state.fatal = Some(format!(
-                "SIGSYS (SYS_SECCOMP): system call {nr} is not allowed for apps and there is no handler"
+                "SIGSYS (SYS_SECCOMP): a seccomp filter refuses system call {nr} and there is no handler"
             ));
         } else if action.handler == 0 && state.child_gets_signal(sig.signo) {
             tracing::debug!(target: "runidbg::signal", signo = sig.signo, "ends the forked child");
@@ -86,12 +87,13 @@ fn push_frame<B: CpuBackend + ?Sized>(
             put32(16, *pid);
             put32(20, *uid);
         }
-        SignalCause::Seccomp { nr, args } => {
+        SignalCause::Seccomp { nr, ip, args, data } => {
+            put32(4, u32::from(*data));
             // The registers are those of the refused call: its handler answers it through `x0`.
             ctx.x[..6].copy_from_slice(args);
             ctx.x[8] = *nr;
-            put32(16, pc as u32);
-            put32(20, (pc >> 32) as u32);
+            put32(16, *ip as u32);
+            put32(20, (ip >> 32) as u32);
             put32(24, *nr as u32);
             put32(28, 0xC000_00B7); // AUDIT_ARCH_AARCH64
         }

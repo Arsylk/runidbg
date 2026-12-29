@@ -1452,7 +1452,7 @@ impl VirtualFs {
         // Zygote installs its filter with CAP_SYS_ADMIN, so it needs no no_new_privs.
         let _ = write!(s, "NoNewPrivs:\t{}\nSeccomp:\t2\n", u32::from(self.process.no_new_privs));
         if kernel >= (5, 9) {
-            s.push_str("Seccomp_filters:\t1\n");
+            let _ = writeln!(s, "Seccomp_filters:\t{}", 1 + self.process.seccomp.app.len());
         }
         s.push_str("Speculation_Store_Bypass:\tthread vulnerable\n");
         if kernel >= (5, 15) {

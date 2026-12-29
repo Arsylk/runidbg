@@ -206,6 +206,7 @@ fn resolve_via_in_memory_sysv_hash(
 
 const LIBC: &str = "/apex/com.android.runtime/lib64/bionic/libc.so";
 const LIBDL: &str = "/apex/com.android.runtime/lib64/bionic/libdl.so";
+const ANDROID_RUNTIME: &str = "/system/lib64/libandroid_runtime.so";
 
 /// Libraries get memory when a guest touches them; these tests read them from outside.
 fn touch_libraries(emu: &mut AndroidEmulator) -> String {
@@ -244,6 +245,7 @@ fn stub_system_elfs_present_in_proc_maps_vfs_goblin_and_callable_via_dt_gnu_hash
         "/system/lib64/libz.so",
         "/system/lib64/libandroid.so",
         "/system/lib64/libc++.so",
+        ANDROID_RUNTIME,
     ] {
         let base = find_maps_base(&maps, lib);
         // The file exists and parses cleanly with `goblin::elf::Elf::parse`
@@ -742,6 +744,7 @@ fn libart_is_mapped_but_not_in_the_apps_namespace() {
     for (name, error) in [
         ("libart.so", "dlopen failed: library \"libart.so\" not found".to_string()),
         (LIBART, format!("dlopen failed: library \"{LIBART}\" needed or dlopened by")),
+        ("libandroid_runtime.so", "dlopen failed: library \"libandroid_runtime.so\" not found".to_string()),
     ] {
         let name = cstr(&mut emu, name);
         assert_eq!(call(&mut emu, LIBDL, "dlopen", &[name, 1]), 0);
@@ -840,6 +843,8 @@ fn process_image_is_consistent() {
         node = word(&emu, node + 24);
     }
     assert_eq!(listed[0], (program, "/system/bin/app_process64".to_string()));
+    // Every app process has it. Its address follows from its line in system_exports.txt.
+    assert!(listed.contains(&(0x0076_3286_2000, ANDROID_RUNTIME.to_string())), "{listed:x?}");
     let (base, path) = listed.last().unwrap();
     assert_eq!(*base, module.base_addr);
     assert!(path.starts_with("/data/app/~~") && path.ends_with("==/lib/arm64/libmmkv.so"), "{path}");

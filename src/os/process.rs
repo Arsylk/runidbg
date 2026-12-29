@@ -25,8 +25,9 @@ pub struct PendingSignal {
 pub enum SignalCause {
     /// `kill` and its relatives.
     Sent { pid: u32, uid: u32 },
-    /// The seccomp filter refused system call `nr` with these arguments.
-    Seccomp { nr: u64, args: [u64; 6] },
+    /// A seccomp filter refused system call `nr` with these arguments, made at `ip`. `data` is what
+    /// the filter gave with `SECCOMP_RET_TRAP`, the `si_errno` of the signal.
+    Seccomp { nr: u64, ip: u64, args: [u64; 6], data: u16 },
 }
 
 /// `struct sigaction` as the kernel has it on arm64.
@@ -118,6 +119,8 @@ pub struct ProcessState {
     pub umask: u32,
     pub timer_slack_ns: u64,
     pub no_new_privs: bool,
+    /// The seccomp filters the app installed.
+    pub seccomp: super::seccomp::Filters,
     /// Process group and session, when the process changed them.
     pub pgid: Option<u32>,
     pub sid: Option<u32>,
@@ -153,6 +156,7 @@ impl Default for ProcessState {
             umask: 0o077,
             timer_slack_ns: 50_000,
             no_new_privs: false,
+            seccomp: Default::default(),
             pgid: None,
             sid: None,
             sigactions: BTreeMap::new(),
@@ -214,6 +218,12 @@ impl ProcessState {
         })
     }
 
+    /// The kernel kills the process that runs, which its tracer cannot stop. Whether it is a forked
+    /// child.
+    pub(crate) fn child_is_killed(&mut self, signo: i32) -> bool {
+        self.end_child(vec![signo])
+    }
+
     /// `kill` of a child from its parent. `None`: there is no such child.
     pub(crate) fn signal_child(&mut self, pid: i64, signo: i32) -> Option<()> {
         let child = self.children.iter_mut().find(|c| i64::from(c.pid) == pid)?;
@@ -272,6 +282,12 @@ impl ProcessState {
             }
         }
         (self.sigmask, ignored, caught)
+    }
+
+    /// Whether a handler runs for a signal the kernel forces on the process.
+    pub(crate) fn has_handler(&self, signo: i32) -> bool {
+        self.sigmask >> (signo - 1) & 1 == 0
+            && self.sigactions.get(&signo).is_some_and(|a| a.handler > 1)
     }
 
     pub fn send(&mut self, signo: i32, code: i32, cause: SignalCause) {

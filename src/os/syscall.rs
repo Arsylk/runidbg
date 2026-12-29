@@ -94,6 +94,7 @@ pub const SYS_MADVISE: u64 = 233;
 pub const SYS_ACCEPT4: u64 = 242;
 pub const SYS_PRLIMIT64: u64 = 261;
 pub const SYS_RENAMEAT2: u64 = 276;
+pub const SYS_SECCOMP: u64 = 277;
 pub const SYS_GETRANDOM: u64 = 278;
 pub const SYS_MEMFD_CREATE: u64 = 279;
 pub const SYS_PKEY_MPROTECT: u64 = 288;
@@ -104,6 +105,11 @@ pub const SYS_STATFS: u64 = 43;
 pub const SYS_FSTATFS: u64 = 44;
 pub const SYS_FTRUNCATE: u64 = 46;
 pub const SYS_FACCESSAT: u64 = 48;
+pub const SYS_FCHMOD: u64 = 52;
+pub const SYS_FCHMODAT: u64 = 53;
+pub const SYS_FCHOWNAT: u64 = 54;
+pub const SYS_FCHOWN: u64 = 55;
+pub const SYS_SETITIMER: u64 = 103;
 pub const SYS_GETDENTS64: u64 = 61;
 pub const SYS_PREAD64: u64 = 67;
 pub const SYS_PREADV: u64 = 69;
@@ -402,10 +408,15 @@ where
     B: BackendWithData<D> + ?Sized,
     F: FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs),
 {
-    let ret = if refused_by_seccomp(get_state(uc.get_data_mut()).1, nr, args) {
-        args[0] as i64
-    } else {
-        dispatch_syscall(uc, nr, args, get_state)
+    let pc = uc.reg_read(RegisterARM64::PC).unwrap_or(0);
+    let ret = match ask_seccomp(get_state(uc.get_data_mut()).1, nr, pc, args) {
+        None => dispatch_syscall(uc, nr, args, get_state),
+        Some(Refusal::Errno(e)) => e,
+        Some(Refusal::Trap) => args[0] as i64,
+        Some(Refusal::Killed) => {
+            let _ = CpuBackend::stop(uc);
+            args[0] as i64
+        }
     };
     if get_state(uc.get_data_mut()).1.coop.maybe_request_reslice(false) {
         let _ = CpuBackend::stop(uc);
@@ -424,14 +435,39 @@ where
     }
 }
 
-/// Raises `SIGSYS` for a system call the filter of an app does not let through.
-pub(crate) fn refused_by_seccomp(vfs: &mut VirtualFs, nr: u64, args: [u64; 6]) -> bool {
-    if super::seccomp::app_may_call(nr, vfs.device_profile().sdk_int) {
-        return false;
+/// Why a system call does not run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    /// It fails with this negative errno.
+    Errno(i64),
+    /// `SIGSYS` is on its way. `x0` keeps the first argument.
+    Trap,
+    /// The process, or the forked child that runs, is dead; `process.fatal` says why.
+    Killed,
+}
+
+/// Asks the seccomp filters of the process about a system call. `ip` is the address after its `svc`.
+/// `None`: it runs.
+pub(crate) fn ask_seccomp(vfs: &mut VirtualFs, nr: u64, ip: u64, args: [u64; 6]) -> Option<Refusal> {
+    use super::seccomp as sc;
+    let ret = vfs.process.seccomp.decide(vfs.device_profile().sdk_int, nr, ip, args);
+    let data = (ret & 0xffff) as u16;
+    match ret & sc::ACTION {
+        sc::RET_ALLOW | sc::RET_LOG => None,
+        sc::RET_ERRNO => Some(Refusal::Errno(-i64::from(data.min(4095)))),
+        // Nothing traces the process or listens for notifications.
+        sc::RET_TRACE | sc::RET_USER_NOTIF => Some(Refusal::Errno(ENOSYS)),
+        sc::RET_TRAP => {
+            vfs.breadcrumbs().push(format!("[seccomp] system call {nr} refused: SIGSYS"));
+            vfs.process.send(SIGSYS, 1, SignalCause::Seccomp { nr, ip, args, data }); // SYS_SECCOMP
+            Some(Refusal::Trap)
+        }
+        _ => {
+            vfs.process.child_is_killed(SIGSYS);
+            vfs.process.fatal = Some(format!("SIGSYS: a seccomp filter kills the process at system call {nr}"));
+            Some(Refusal::Killed)
+        }
     }
-    vfs.breadcrumbs().push(format!("[seccomp] system call {nr} refused: SIGSYS"));
-    vfs.process.send(SIGSYS, 1, SignalCause::Seccomp { nr, args }); // SYS_SECCOMP
-    true
 }
 
 /// The start stub of a thread has ended: its frame goes, and when `pthread_join` ran it, the caller

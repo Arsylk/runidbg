@@ -18,6 +18,13 @@ All notable changes to `runidbg` and `runidbg-zygisk` are documented in this fil
 - One `read` or `write` moves up to 2 GB, as in the kernel, not 16 MB.
 - `emu.mem.adler32(addr, len)`.
 
+### Seccomp filters of the app (`src/os/seccomp.rs`)
+- **`prctl(PR_SET_SECCOMP)` and `seccomp()` install classic BPF filters, and they run** for every system call, together with Zygote's. They used to be accepted and ignored. `ERRNO`, `TRAP` (with `si_errno` and `si_call_addr`), `KILL`, `LOG` and `ALLOW` work; `TRACE` and `USER_NOTIF` give `ENOSYS`, as without a tracer. The validator, its order of errors and the limit on the size of all filters are the kernel's.
+- libc functions ask the filters like `svc #0`, also those the emulator answers without a system call of its own (`socket`, `fopen`, `pthread_create`, ...). Not asked: reads and writes of `FILE` streams, `getaddrinfo`, `dlopen`, and calls the vDSO answers.
+- A forked child that a filter kills ends there, and `waitpid` gives signal 31.
+- `chmod` and `fchmod` change the mode; they only returned 0.
+- **`libandroid_runtime.so`** is mapped, as in every app process: in maps, `link_map`, `dl_iterate_phdr` and as a file.
+
 ### Threads take turns (`src/os/coop.rs`, `src/emulator/thread_run.rs`, bridge API 4)
 - **`emu.threads.setMode("cooperative")`** runs guest threads in turns of 50,000 instructions on one host thread, always in the same order. Mutexes, condition variables, read-write locks, semaphores, `futex`, `pthread_join` and sleeps block and wake threads. `clone(CLONE_VM)`, `clone3` and thread-local `errno` and JNI exceptions work. If all threads are blocked, the error lists them.
 - `emu.threads.step()` and `setExternalCoSched(true)` let a host such as dexrs run workers between its calls.

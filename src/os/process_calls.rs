@@ -6,7 +6,7 @@ use unicorn_engine::unicorn_const::Prot;
 use super::process::{Child, ForkRequest, SigAction, SignalCause, RLIM_INFINITY};
 use super::syscall::*;
 use super::usermem::{accessible, read_prefix, read_user, read_user_str, write_user};
-use super::vfs::{VirtualFs, EBADF, EINVAL, ENOENT, ENOMEM};
+use super::vfs::{VirtualFs, EBADF, EINVAL, ENOENT, ENOMEM, ENOSYS};
 use crate::backend::BackendWithData;
 use crate::memory::{align_up_checked, MemoryManager, PAGE_SIZE};
 
@@ -55,6 +55,42 @@ fn send_signal(vfs: &mut VirtualFs, target: i64, own: bool, signum: i32, code: i
         vfs.process.send(signum, code, cause);
     }
     0
+}
+
+/// `SECCOMP_SET_MODE_FILTER` with the `struct sock_fprog` at `prog`. The order of the checks is the
+/// kernel's: apps pass bad pointers to learn which flags it knows.
+fn add_seccomp_filter<B, D, F>(uc: &mut B, get_state: &mut F, flags: u64, prog: u64) -> Result<i64, i64>
+where
+    B: BackendWithData<D> + ?Sized,
+    F: FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs),
+{
+    const TSYNC: u64 = 1;
+    const NEW_LISTENER: u64 = 8;
+    const TSYNC_ESRCH: u64 = 16;
+    // The others are LOG and SPEC_ALLOW.
+    let both = flags & TSYNC != 0 && flags & NEW_LISTENER != 0;
+    if flags & !0x1f != 0 || (both && flags & TSYNC_ESRCH == 0) {
+        return Err(EINVAL);
+    }
+    let head = read_user(uc, |d| get_state(d).0, prog, 16)?;
+    let len = usize::from(u16::from_le_bytes([head[0], head[1]]));
+    let at = u64::from_le_bytes(head[8..16].try_into().unwrap_or_default());
+    if len == 0 || len > 4096 {
+        return Err(EINVAL);
+    }
+    if !get_state(uc.get_data_mut()).1.process.no_new_privs {
+        return Err(EACCES);
+    }
+    let code = read_user(uc, |d| get_state(d).0, at, len * 8)?;
+    let filter = super::seccomp::Filter::new(&code)?;
+    let vfs = get_state(uc.get_data_mut()).1;
+    if flags & NEW_LISTENER != 0 {
+        vfs.breadcrumbs().push("[seccomp] a notification listener is not modelled");
+        return Err(ENOSYS);
+    }
+    vfs.process.seccomp.add(filter)?;
+    vfs.breadcrumbs().push(format!("[seccomp] the app adds a filter of {len} instructions"));
+    Ok(0)
 }
 
 /// Registers a new child. Until it has run it counts as one that ended well.
@@ -535,12 +571,9 @@ where
                 vfs!().dumpable = args[1] as u32;
                 0
             }
-            // PR_GET_SECCOMP: SECCOMP_MODE_FILTER. A filter the app adds is accepted, not run.
+            // PR_GET_SECCOMP: Zygote's filter is there. PR_SET_SECCOMP with SECCOMP_MODE_FILTER.
             21 => 2,
-            22 if args[1] == 2 => {
-                vfs!().breadcrumbs().push("[prctl] seccomp filter of the app is not applied");
-                0
-            }
+            22 if args[1] == 2 => add_seccomp_filter(uc, get_state, 0, args[2])?,
             22 => EINVAL,
             // PR_SET_NO_NEW_PRIVS, PR_GET_NO_NEW_PRIVS
             38 | 39 if args[2..5].iter().any(|&a| a != 0) => EINVAL,
@@ -692,6 +725,22 @@ where
             }
             pid.into()
         }
+        // SECCOMP_SET_MODE_STRICT is refused once there is a filter.
+        SYS_SECCOMP => match args[0] as u32 {
+            1 => add_seccomp_filter(uc, get_state, u64::from(args[1] as u32), args[2])?,
+            2 if args[1] as u32 != 0 => EINVAL,
+            2 => {
+                let action = u32::from_le_bytes(take!(args[2], 4)?.try_into().unwrap_or_default());
+                if super::seccomp::action_available(action) { 0 } else { -95 } // EOPNOTSUPP
+            }
+            3 if args[1] as u32 != 0 => EINVAL,
+            3 => {
+                // `struct seccomp_notif_sizes`: notif, resp and data.
+                put!(args[2], &[80u16, 24, 64].map(u16::to_le_bytes).concat())?;
+                0
+            }
+            _ => EINVAL,
+        },
         SYS_WAIT4 => {
             let untraced = args[2] & 2 != 0;
             let (pid, status) =
