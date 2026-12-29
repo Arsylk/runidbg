@@ -60,7 +60,7 @@ fn send_signal(vfs: &mut VirtualFs, target: i64, own: bool, signum: i32, code: i
 /// Registers a new child. Until it has run it counts as one that ended well.
 pub(crate) fn add_child(vfs: &mut VirtualFs) -> u32 {
     let pid = vfs.coop.alloc_tid(vfs.pid);
-    vfs.process.children.push(Child { pid, statuses: vec![0], traced: false });
+    vfs.process.children.push(Child { pid, statuses: vec![0], waits: false, traced: false });
     pid
 }
 
@@ -695,8 +695,8 @@ where
         SYS_WAIT4 => {
             let untraced = args[2] & 2 != 0;
             let (pid, status) =
-                vfs!().process.wait_child(args[0] as i32, untraced).ok_or(ECHILD)?;
-            if args[1] != 0 {
+                vfs!().process.wait_child(args[0] as i32, untraced, args[2] & 1 != 0).ok_or(ECHILD)?;
+            if pid != 0 && args[1] != 0 {
                 put!(args[1], &status.to_le_bytes())?;
             }
             pid.into()

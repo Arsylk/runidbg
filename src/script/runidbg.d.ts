@@ -598,6 +598,8 @@ interface MemNamespace {
   readU64(addr: number | bigint): bigint;
   writeU64(addr: number | bigint, value: number | bigint): void;
   scan(start: number | bigint, len: number, pattern: string): number[];
+  /** zlib's Adler-32 of guest memory, as in the header of a DEX file. */
+  adler32(addr: number | bigint, len: number): number;
   patch(addr: number | bigint, bytes: Uint8Array): number;
   nop(addr: number | bigint, count?: number): number;
   ret(addr: number | bigint, retval?: number | bigint): number;

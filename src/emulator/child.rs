@@ -2,7 +2,8 @@
 //!
 //! There is one address space, so the child runs first, on a copy of the parent's state that is
 //! put back afterwards. It runs until it ends, calls `exec` or is stopped by a signal, which is
-//! what the parent learns from `waitpid`. What it did to files, pipes and shared memory stays.
+//! what the parent learns from `waitpid`. A child that polls a pipe for its parent stays where it is,
+//! alive, as a watchdog does. What it did to files, pipes and shared memory stays.
 
 use super::AndroidEmulator;
 use crate::backend::{capture_generic_context, restore_generic_context, BackendWithData};
@@ -54,9 +55,11 @@ impl AndroidEmulator {
 
         let state = self.engine.get_data_mut();
         let run = state.vfs.process.child.take().unwrap_or_default();
+        let waits = run.waits && run.ended.is_none();
         let traced = state.vfs.process.traceme;
         let statuses = match (run.ended, &ran) {
             (Some(statuses), _) => statuses,
+            (None, _) if waits => vec![0],
             (None, Err(_)) => vec![SIGSEGV],
             (None, Ok(_)) => {
                 tracing::warn!(target: "runidbg::child", pid = fork.pid,
@@ -82,6 +85,7 @@ impl AndroidEmulator {
         state.vfs.breadcrumbs().push(format!("[fork] child {} gives {statuses:x?}", fork.pid));
         if let Some(c) = state.vfs.process.children.iter_mut().find(|c| c.pid == fork.pid) {
             c.statuses = statuses;
+            c.waits = waits;
             c.traced = traced;
         }
         self.cpu = cpu;

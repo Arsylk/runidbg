@@ -1171,6 +1171,15 @@ impl NetManager {
         }
     }
 
+    /// Whether nothing but another process can make one of `fds` ready: all are empty pipes.
+    pub(crate) fn waits_for_other_process(&self, fds: &[(i32, u16)]) -> bool {
+        !fds.is_empty()
+            && fds.iter().all(|&(fd, events)| {
+                matches!(self.fds.get(&fd), Some(NetFd::Pipe { is_read_end: true, .. }))
+                    && self.probe_fd_readiness(fd, events.into()) == 0
+            })
+    }
+
     /// 执行 `ppoll` / `poll`（返回就绪 FD 数量及对应的 `revents`）
     pub fn poll_fds(&self, fds: &[(i32, u16)], timeout_ms: i32) -> Vec<u16> {
         let deadline = if timeout_ms < 0 {

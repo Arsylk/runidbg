@@ -384,8 +384,8 @@ where
     Ok(hook_id)
 }
 
-/// Most bytes one read or write call moves here.
-const MAX_IO: usize = 16 * 1024 * 1024;
+/// Most bytes one read or write call moves (`MAX_RW_COUNT`).
+const MAX_IO: usize = 0x7fff_f000;
 
 /// A file mapped with `MAP_SHARED`: written back by `msync`, `munmap` and before the next `mmap`.
 #[derive(Debug, Clone)]
@@ -1072,10 +1072,12 @@ where
                     items.push((fd, ev));
                 }
             }
-            let revents = get_state(uc.get_data_mut())
-                .1
-                .net
-                .poll_fds(&items, timeout_ms);
+            let vfs = get_state(uc.get_data_mut()).1;
+            if timeout_ms != 0 && vfs.net.waits_for_other_process(&items) && vfs.process.child_waits() {
+                let _ = CpuBackend::stop(uc);
+                return 0;
+            }
+            let revents = vfs.net.poll_fds(&items, timeout_ms);
             let mut count = 0i64;
             for (i, &rev) in revents.iter().enumerate() {
                 if rev != 0 {

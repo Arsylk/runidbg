@@ -266,6 +266,80 @@ pub const LIBC_SYSCALL_WRAPPERS: &[(&str, u32)] = &[
     ("epoll_ctl", 21),
 ];
 
+/// The stubs behind the C wrappers, from the same `SYSCALLS.TXT`. Nothing exports them, but bionic's
+/// arm64 `libc.so` keeps its `.symtab` (`strip: { keep_symbols: true }`), where hooking code finds
+/// them.
+const LIBC_HIDDEN_SYSCALLS: &[(&str, u32)] = &[
+    ("__brk", 214),
+    ("__execve", 221),
+    ("__ptrace", 117),
+    ("__getpriority", 141),
+    ("__preadv64", 69),
+    ("__pwritev64", 70),
+    ("__preadv64v2", 286),
+    ("__pwritev64v2", 287),
+    ("__close", 57),
+    ("__getpid", 172),
+    ("__mremap", 216),
+    ("__ioctl", 29),
+    ("__fcntl", 25),
+    ("__fchmod", 52),
+    ("__pipe2", 59),
+    ("__dup", 23),
+    ("__dup3", 24),
+    ("__fsetxattr", 7),
+    ("__fgetxattr", 10),
+    ("__flistxattr", 13),
+    ("__getdents64", 61),
+    ("__openat", 56),
+    ("__faccessat", 48),
+    ("__fchmodat", 53),
+    ("__fadvise64", 223),
+    ("__fstatfs", 44),
+    ("__statfs", 43),
+    ("__getcwd", 17),
+    ("__clock_nanosleep", 115),
+    ("__timer_create", 107),
+    ("__timer_settime", 110),
+    ("__timer_gettime", 108),
+    ("__timer_getoverrun", 109),
+    ("__timer_delete", 111),
+    ("__rt_sigaction", 134),
+    ("__rt_sigpending", 136),
+    ("__rt_sigprocmask", 135),
+    ("__rt_sigsuspend", 133),
+    ("__rt_sigtimedwait", 137),
+    ("__rt_sigqueueinfo", 138),
+    ("__signalfd4", 74),
+    ("__socket", 198),
+    ("__socketpair", 199),
+    ("__connect", 203),
+    ("__accept4", 242),
+    ("__sendto", 206),
+    ("__recvmsg", 212),
+    ("__sendmsg", 211),
+    ("__recvmmsg", 243),
+    ("__sendmmsg", 269),
+    ("__sched_getaffinity", 123),
+    ("__getcpu", 168),
+    ("__reboot", 142),
+    ("__epoll_create1", 20),
+    ("__epoll_pwait", 22),
+    ("__eventfd", 19),
+    ("__exit_group", 94),
+    ("__exit", 93),
+    ("__pselect6", 72),
+    ("__ppoll", 73),
+    ("__set_tid_address", 96),
+    ("__sync_file_range", 84),
+    ("__waitid", 95),
+    ("__clock_getres", 114),
+    ("__clock_gettime", 113),
+    ("__gettimeofday", 169),
+    ("__pidfd_open", 434),
+    ("__pidfd_getfd", 438),
+];
+
 /// Returns the AArch64 `__NR` for a libc function bionic generates as a direct syscall stub, or
 /// `None` if the public symbol is a C wrapper (which keeps the dispatcher body).
 #[inline]
@@ -356,6 +430,8 @@ struct ImageSpec<'a> {
     interp: Option<&'a str>,
     needed: &'a [&'a str],
     functions: Vec<(&'a str, Body)>,
+    /// System call stubs that are not exported. An image that has some keeps its `.symtab`.
+    hidden: &'a [(&'a str, u32)],
     objects: Vec<(&'a str, Object<'a>)>,
     /// Offset of the text segment, 0: right behind the tables.
     text: u64,
@@ -500,9 +576,11 @@ impl SystemImage {
         // Code: the exported functions, `__set_errno_internal`, the parts at fixed offsets.
         let functions_len = spec.functions.len() * FUNCTION_STRIDE as usize;
         let errno_at = text_at + functions_len;
-        let mut text_end = errno_at + FUNCTION_STRIDE as usize;
+        let hidden_at = errno_at + FUNCTION_STRIDE as usize;
+        let hidden_end = hidden_at + spec.hidden.len() * FUNCTION_STRIDE as usize;
+        let mut text_end = hidden_end;
         for (at, words) in &spec.code {
-            assert!(*at as usize >= errno_at + 32, "{}: functions overlap other code", spec.path);
+            assert!(*at as usize >= hidden_end, "{}: functions overlap other code", spec.path);
             text_end = text_end.max(*at as usize + words.len() * 4);
         }
         let relro_at = text_end.next_multiple_of(PAGE);
@@ -551,6 +629,16 @@ impl SystemImage {
         if !spec.vdso {
             for (k, word) in SET_ERRNO_INTERNAL.iter().enumerate() {
                 put(&mut file, errno_at + k * 4, &word.to_le_bytes());
+            }
+        }
+        let syscall_stub = |at: usize, nr: u32| {
+            let fail = (errno_at as i64 - (at + 16) as i64) as u32 / 4;
+            [MOVZ_X8 | (nr << 5), SVC_0, CMN_X0_4096, CNEG_X0_X0_HI, BHI | ((fail & 0x7_ffff) << 5), RET]
+        };
+        for (i, (_, nr)) in spec.hidden.iter().enumerate() {
+            let at = hidden_at + i * FUNCTION_STRIDE as usize;
+            for (k, word) in syscall_stub(at, *nr).iter().enumerate() {
+                put(&mut file, at + k * 4, &word.to_le_bytes());
             }
         }
         for (at, words) in &spec.code {
@@ -688,13 +776,48 @@ impl SystemImage {
         section(".hash", 5, 2, hash_at, hash_len, 4, 0, 4, 4);
         section(".gnu.hash", 0x6fff_fff6, 2, gnuhash_at, gnuhash_len, 4, 0, 8, 0);
         section(".dynamic", 6, 3, dynamic_at, dynamic_len, 5, 0, 8, 16);
-        let shstrtab_at = image_len;
+        // `.symtab`: the local symbols first, then the exported ones.
+        let mut symtab = vec![0u8; 24];
+        let mut strtab = vec![0u8];
+        if !spec.hidden.is_empty() {
+            let local = std::iter::once(("__set_errno_internal", errno_at, SET_ERRNO_INTERNAL.len() * 4)).chain(
+                spec.hidden.iter().enumerate().map(|(i, (name, _))| (*name, hidden_at + i * FUNCTION_STRIDE as usize, 24)),
+            );
+            for (name, at, size) in local {
+                symtab.extend(add_str(name, &mut strtab).to_le_bytes());
+                // STB_LOCAL and STT_FUNC, STV_HIDDEN, in `.text`
+                symtab.extend([0x02, 0x02, 1, 0]);
+                symtab.extend((at as u64).to_le_bytes());
+                symtab.extend((size as u64).to_le_bytes());
+            }
+            for (i, (name, ..)) in symbols.iter().enumerate() {
+                let sym = dynsym_at + (i + 1) * 24;
+                symtab.extend(add_str(name, &mut strtab).to_le_bytes());
+                symtab.extend_from_slice(&file[sym + 4..sym + 24]);
+            }
+            // In lld's order, `.symtab`, `.shstrtab`, `.strtab`: some readers take the last string
+            // table for that of the symbols.
+            file.resize(align8(image_len), 0);
+            section(".symtab", 2, 0, file.len(), symtab.len(), 11, 2 + spec.hidden.len() as u64, 8, 24);
+            file.extend_from_slice(&symtab);
+        }
+        let shstrtab_at = file.len();
         section(".shstrtab", 3, 0, shstrtab_at, 0, 0, 0, 1, 0);
-        let last = sections.len() - 1;
-        sections[last][5] = shstrtab.len() as u64;
-        let shoff = align8(shstrtab_at + shstrtab.len());
+        if !spec.hidden.is_empty() {
+            section(".strtab", 3, 0, 0, strtab.len(), 0, 0, 1, 0);
+        }
+        let names_index = sections.iter().rposition(|s| s[4] == shstrtab_at as u64 && s[1] == 3).unwrap_or(0);
+        sections[names_index][5] = shstrtab.len() as u64;
+        let strtab_at = shstrtab_at + shstrtab.len();
+        if !spec.hidden.is_empty() {
+            sections[names_index + 1][4] = strtab_at as u64;
+        } else {
+            strtab.clear();
+        }
+        let shoff = align8(strtab_at + strtab.len());
         if !spec.vdso {
             file.extend_from_slice(&shstrtab);
+            file.extend_from_slice(&strtab);
             file.resize(shoff, 0);
             for s in &sections {
                 for (k, v) in s.iter().enumerate() {
@@ -721,7 +844,7 @@ impl SystemImage {
         if !spec.vdso {
             put(&mut file, 0x28, &(shoff as u64).to_le_bytes());
             put(&mut file, 0x3c, &(sections.len() as u16).to_le_bytes());
-            put(&mut file, 0x3e, &(last as u16).to_le_bytes());
+            put(&mut file, 0x3e, &(names_index as u16).to_le_bytes());
         }
 
         let segment = |start: usize, end: usize, perms| Segment {
@@ -911,6 +1034,7 @@ fn libc_spec<'a>(path: &'a str, functions: Vec<(&'a str, Body)>, slots: u64) -> 
     ImageSpec {
         path,
         soname: "libc.so",
+        hidden: LIBC_HIDDEN_SYSCALLS,
         base: layout::LIBC_BASE,
         functions,
         objects: LIBC_OBJECTS

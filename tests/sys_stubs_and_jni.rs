@@ -898,3 +898,20 @@ fn library_inside_an_apk_maps_the_apk() {
     let name = read_guest_u64(emu.cpu(), info);
     assert_eq!(read_guest_cstr(emu.cpu(), name, 300), path);
 }
+
+/// bionic keeps `.symtab` in `libc.so`: hooking code reads the file for stubs nothing exports.
+#[test]
+fn libc_file_keeps_its_hidden_syscall_stubs() {
+    let file = system_files(None).iter().find(|f| f.path.ends_with("/bionic/libc.so")).unwrap();
+    let elf = Elf::parse(file.content.as_ref().unwrap()).unwrap();
+    assert_eq!(elf.shdr_strtab.get_at(elf.section_headers.last().unwrap().sh_name), Some(".strtab"), "as lld orders them");
+    let find = |name: &str| elf.syms.iter().find(|s| elf.strtab.get_at(s.st_name) == Some(name));
+    let close = find("__close").expect("__close in .symtab");
+    assert_eq!((close.st_bind(), close.st_visibility()), (0, 2));
+    assert!(find("memcpy").is_some() && elf.dynsyms.len() < elf.syms.len());
+
+    let mut emu = AndroidEmulatorBuilder::new().build().expect("build emulator");
+    let maps = touch_libraries(&mut emu);
+    let at = find_maps_base(&maps, LIBC) + close.st_value;
+    assert_eq!(emu.call_address(at, &[999]).unwrap() as i32, -1, "close(999) fails with errno set");
+}

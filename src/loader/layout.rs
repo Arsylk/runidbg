@@ -21,6 +21,8 @@ pub const BRK_LIMIT: u64 = BRK_BASE + 0x0200_0000;
 
 /// Default base of the `malloc` heap; the `JNIEnv` and `JavaVM` objects lie right below it.
 pub const HEAP_BASE: u64 = 0x0071_8001_0000;
+/// How far the heap may grow.
+pub const HEAP_LIMIT: u64 = HEAP_BASE + 0x1_0000_0000;
 /// The `JavaVMExt` object.
 pub const JNI_VM_BASE: u64 = HEAP_BASE - 0x2000;
 /// The `JNIEnvExt` object of the main thread.

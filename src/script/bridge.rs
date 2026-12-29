@@ -4015,6 +4015,39 @@ pub(super) fn register_native_bridge<'js>(
         )?;
     }
 
+    // memAdler32(emuId, addr, len) -> number
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "memAdler32",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, emu_id: usize, addr: f64, len: f64| -> rquickjs::Result<f64> {
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        let (mut at, mut left) = (addr as u64, len.max(0.0) as u64);
+                        let (mut a, mut b) = (1u32, 0u32);
+                        let mut chunk = vec![0u8; 0x1_0000];
+                        while left > 0 {
+                            let part = &mut chunk[..left.min(0x1_0000) as usize];
+                            uc.mem_read(at, part).map_err(|e| throw_err(&ctx, format!("memAdler32: {e:?}")))?;
+                            // The most bytes after which `b` still fits 32 bits.
+                            for run in part.chunks(5552) {
+                                for byte in run {
+                                    a += u32::from(*byte);
+                                    b += a;
+                                }
+                                (a, b) = (a % 65521, b % 65521);
+                            }
+                            at += part.len() as u64;
+                            left -= part.len() as u64;
+                        }
+                        Ok(f64::from(b << 16 | a))
+                    })
+                },
+            )?,
+        )?;
+    }
+
     // V2: memPatch(emuId, addr, bytes) -> writtenLen
     {
         let host = Rc::clone(host);

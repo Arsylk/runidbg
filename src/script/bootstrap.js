@@ -552,6 +552,9 @@
         scan(start, len, pattern) {
           return __native.memScan(emuId, toAddr(start), Number(len), String(pattern));
         },
+        adler32(addr, len) {
+          return __native.memAdler32(emuId, toAddr(addr), Number(len));
+        },
         patch(addr, bytes) {
           if (!(bytes instanceof Uint8Array)) {
             throw new TypeError("mem.patch expects a Uint8Array");

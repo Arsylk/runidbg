@@ -75,6 +75,10 @@ pub enum HleBuiltin {
     Strndup,
     Strtok,
     StrtokR,
+    Regcomp,
+    Regexec,
+    Regerror,
+    Regfree,
     Strerror,
     // 格式化与转换
     Snprintf,
@@ -438,6 +442,10 @@ impl HleBuiltin {
             "strndup" => Some(Self::Strndup),
             "strtok" => Some(Self::Strtok),
             "strtok_r" => Some(Self::StrtokR),
+            "regcomp" => Some(Self::Regcomp),
+            "regexec" => Some(Self::Regexec),
+            "regerror" => Some(Self::Regerror),
+            "regfree" => Some(Self::Regfree),
             "strerror" => Some(Self::Strerror),
             "snprintf" => Some(Self::Snprintf),
             "__snprintf_chk" => Some(Self::SnprintfChk),
@@ -3834,6 +3842,23 @@ where
         let _ = tramp.drain_hle_events();
     }
 
+    let wanted = match builtin {
+        HleBuiltin::Malloc => Some(x0),
+        HleBuiltin::Calloc => x0.checked_mul(x1),
+        HleBuiltin::Realloc => Some(x1),
+        HleBuiltin::AlignedNew => x0.checked_add(x1),
+        HleBuiltin::PosixMemalign => x1.checked_add(x2),
+        _ => None,
+    };
+    let wanted = wanted.filter(|s| *s < 1 << 32).map(|s| s + 64);
+    if let Some(size) = wanted.filter(|s| get_state(uc.get_data_mut()).1.heap_is_short(*s)) {
+        let mut mem = std::mem::replace(get_state(uc.get_data_mut()).1, MemoryManager::new(0, 0));
+        if let Err(e) = mem.grow_heap(uc, size) {
+            tracing::warn!(target: "runidbg::hle", error = %e, "the heap cannot grow");
+        }
+        *get_state(uc.get_data_mut()).1 = mem;
+    }
+
     let ret: u64 = match builtin {
         HleBuiltin::Malloc => {
             let alloc_sz = x0.max(1);
@@ -4635,6 +4660,105 @@ where
             } else {
                 0
             }
+        }
+        // `regex_t` is { int re_magic; size_t re_nsub; const char *re_endp; struct re_guts *re_g }.
+        // `re_g` leads to the flags, the length and the text of the expression.
+        HleBuiltin::Regcomp => {
+            use crate::os::regex::{self, Regex};
+            let flags = x2 as u32;
+            let pattern = if flags & regex::PEND != 0 {
+                let end = read_guest_u64(uc, x0 + 16);
+                let mut bytes = vec![0; end.saturating_sub(x1).min(1024 * 1024) as usize];
+                let _ = uc.mem_read(x1, &mut bytes);
+                bytes
+            } else {
+                read_guest_cstr_bytes(uc, x1, 1024 * 1024)
+            };
+            match Regex::new(&pattern, flags) {
+                Err(e) => u64::from(e),
+                Ok(re) => {
+                    let mut block = 0x4845_4150_424C_4B31u64.to_le_bytes().to_vec();
+                    let size = 16 + pattern.len() as u64;
+                    block.extend(size.to_le_bytes());
+                    block.extend(u64::from(flags).to_le_bytes());
+                    block.extend((pattern.len() as u64).to_le_bytes());
+                    block.extend(&pattern);
+                    let (_, mem, _) = get_state(uc.get_data_mut());
+                    match mem.alloc_heap(block.len() as u64) {
+                        Ok(raw) => {
+                            mem.record_heap_alloc(raw + 16, size, caller_pc, "regcomp");
+                            let _ = uc.mem_write(raw, &block);
+                            let _ = uc.mem_write(x0, &0xf265u32.to_le_bytes());
+                            let _ = uc.mem_write(x0 + 8, &(re.groups as u64).to_le_bytes());
+                            let _ = uc.mem_write(x0 + 24, &(raw + 16).to_le_bytes());
+                            0
+                        }
+                        Err(_) => u64::from(regex::ESPACE),
+                    }
+                }
+            }
+        }
+        HleBuiltin::Regexec => {
+            use crate::os::regex::{self, Regex};
+            let (text_at, count, matches, eflags) = (x1, x2, x3, uc.reg_read(RegisterARM64::X4).unwrap_or(0) as u32);
+            let guts = read_guest_u64(uc, x0 + 24);
+            let flags = read_guest_u64(uc, guts) as u32;
+            let mut pattern = vec![0; read_guest_u64(uc, guts + 8).min(1024 * 1024) as usize];
+            let _ = uc.mem_read(guts + 16, &mut pattern);
+            let mut magic = [0; 4];
+            let _ = uc.mem_read(x0, &mut magic);
+            let compiled = if u32::from_le_bytes(magic) == 0xf265 && guts != 0 {
+                Regex::new(&pattern, flags)
+            } else {
+                Err(regex::BADPAT)
+            };
+            let from = if eflags & regex::STARTEND != 0 { read_guest_u64(uc, matches) } else { 0 };
+            let text = if eflags & regex::STARTEND != 0 {
+                let end = read_guest_u64(uc, matches + 8);
+                let mut bytes = vec![0; end.saturating_sub(from).min(16 * 1024 * 1024) as usize];
+                let _ = uc.mem_read(text_at + from, &mut bytes);
+                bytes
+            } else {
+                read_guest_cstr_bytes(uc, text_at, 16 * 1024 * 1024)
+            };
+            match compiled.and_then(|re| re.exec(&text, eflags)) {
+                Err(e) => u64::from(e),
+                Ok(found) => {
+                    if flags & regex::NOSUB == 0 {
+                        for i in 0..count.min(4096) {
+                            // `regoff_t` is 8 bytes wide.
+                            let (a, b) = found
+                                .get(i as usize)
+                                .copied()
+                                .flatten()
+                                .map_or((-1, -1), |(a, b)| ((from + a as u64) as i64, (from + b as u64) as i64));
+                            let _ = uc.mem_write(matches + i * 16, &a.to_le_bytes());
+                            let _ = uc.mem_write(matches + i * 16 + 8, &b.to_le_bytes());
+                        }
+                    }
+                    0
+                }
+            }
+        }
+        HleBuiltin::Regerror => {
+            // size_t regerror(int errcode, const regex_t *preg, char *buf, size_t size)
+            let text = crate::os::regex::message(x0 as u32).as_bytes();
+            if x3 > 0 {
+                let kept = text.len().min(x3 as usize - 1);
+                let _ = uc.mem_write(x2, &[&text[..kept], &[0]].concat());
+            }
+            text.len() as u64 + 1
+        }
+        HleBuiltin::Regfree => {
+            let guts = read_guest_u64(uc, x0 + 24);
+            if guts != 0 {
+                let (_, mem, _) = get_state(uc.get_data_mut());
+                mem.hle_free(guts);
+                mem.record_heap_free(guts, caller_pc);
+                let _ = uc.mem_write(x0, &[0; 4]);
+                let _ = uc.mem_write(x0 + 24, &[0; 8]);
+            }
+            0
         }
         HleBuiltin::Strtok | HleBuiltin::StrtokR => {
             // char *strtok(char *str, const char *delim)
@@ -6412,7 +6536,14 @@ where
                     ));
                 }
             }
-            let revents = get_state(uc.get_data_mut()).2.net.poll_fds(&items, timeout_ms);
+            let vfs = get_state(uc.get_data_mut()).2;
+            let waits = timeout_ms != 0
+                && vfs.net.waits_for_other_process(&items)
+                && vfs.process.child_waits();
+            let revents = vfs.net.poll_fds(&items, if waits { 0 } else { timeout_ms });
+            if waits {
+                let _ = CpuBackend::stop(uc);
+            }
             let mut count = 0u64;
             for (i, &rev) in revents.iter().enumerate() {
                 if rev != 0 {

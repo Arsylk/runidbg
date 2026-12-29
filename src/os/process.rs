@@ -71,6 +71,8 @@ pub struct Child {
     pub pid: u32,
     /// The statuses `wait4` gives, in order; the last one is of its end.
     pub statuses: Vec<i32>,
+    /// It waits for its parent and will not end by itself. `statuses` is for a parent that insists.
+    pub waits: bool,
     /// Its parent traces it, and so sees every stop.
     pub traced: bool,
 }
@@ -90,6 +92,8 @@ pub(crate) struct ForkRequest {
 pub(crate) struct ChildRun {
     /// Its statuses, once it has ended or stopped for its tracer.
     pub ended: Option<Vec<i32>>,
+    /// It polls a pipe that only its parent could write to.
+    pub waits: bool,
 }
 
 const SIGTRAP: i32 = 5;
@@ -175,6 +179,16 @@ impl ProcessState {
         true
     }
 
+    /// The process that runs would sleep until its parent writes to a pipe. Whether it is a forked
+    /// child, which then is left as it is: its parent goes on, and it stays alive.
+    pub(crate) fn child_waits(&mut self) -> bool {
+        let Some(child) = &mut self.child else {
+            return false;
+        };
+        child.waits = true;
+        true
+    }
+
     /// The process that runs calls `_exit`. Whether it is a forked child, which then has ended.
     pub(crate) fn child_exits(&mut self, code: i32) -> bool {
         self.end_child(vec![(code & 0xff) << 8])
@@ -205,14 +219,22 @@ impl ProcessState {
         let child = self.children.iter_mut().find(|c| i64::from(c.pid) == pid)?;
         if signo != 0 && !IGNORED.contains(&signo) && !STOPS.contains(&signo) {
             child.statuses = vec![signo];
+            child.waits = false;
         }
         Some(())
     }
 
     /// The next status of child `pid`, or of any if that is not positive. Stops of a child that is
     /// not traced count only with `WUNTRACED`. `None`: no such child is left.
-    pub(crate) fn wait_child(&mut self, pid: i32, untraced: bool) -> Option<(u32, i32)> {
-        let at = self.children.iter().position(|c| pid <= 0 || c.pid == pid as u32)?;
+    /// Pid 0: there is one, but it runs, and `nohang` is set.
+    pub(crate) fn wait_child(&mut self, pid: i32, untraced: bool, nohang: bool) -> Option<(u32, i32)> {
+        let of = |c: &Child| pid <= 0 || c.pid == pid as u32;
+        let ended = self.children.iter().position(|c| of(c) && !c.waits);
+        let at = match ended {
+            Some(at) => at,
+            None if nohang => return self.children.iter().any(of).then_some((0, 0)),
+            None => self.children.iter().position(of)?,
+        };
         let child = &mut self.children[at];
         if !untraced && !child.traced && child.statuses.len() > 1 {
             child.statuses.remove(0);

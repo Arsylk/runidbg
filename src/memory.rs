@@ -1325,6 +1325,26 @@ impl MemoryManager {
         self.layout_epoch = self.layout_epoch.wrapping_add(1);
     }
 
+    /// Whether no block of `size` bytes is left in the heap.
+    pub fn heap_is_short(&self, size: u64) -> bool {
+        let heap = &self.heap;
+        heap.base + heap.size - heap.cursor < size && heap.free_blocks.values().all(|b| *b < size)
+    }
+
+    /// Maps more heap for `size` bytes, in steps of 32 MB. Large blocks of a real
+    /// `malloc` come from `mmap` and so are limited only by the memory there is.
+    pub fn grow_heap<B: CpuBackend + ?Sized>(&mut self, uc: &mut B, size: u64) -> EmuResult<()> {
+        let heap = &self.heap;
+        let end = heap.base + heap.size;
+        let more = size.saturating_sub(end - heap.cursor).checked_next_multiple_of(0x0200_0000);
+        let Some(more) = more.filter(|m| heap.base >= layout::HEAP_BASE && *m <= layout::HEAP_LIMIT.saturating_sub(end)) else {
+            return Ok(());
+        };
+        self.map_labeled(uc, end, more, Prot::READ | Prot::WRITE, "[anon:scudo:secondary]", 0)?;
+        self.heap.size += more;
+        Ok(())
+    }
+
     /// 从模拟堆中分配一块内存（默认 16 字节对齐）
     pub fn alloc_heap(&mut self, size: u64) -> EmuResult<u64> {
         self.heap.alloc(size, 16)

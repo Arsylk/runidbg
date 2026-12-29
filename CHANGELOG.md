@@ -10,6 +10,14 @@ All notable changes to `runidbg` and `runidbg-zygisk` are documented in this fil
 - `environ` keeps the variables the process started with on the initial stack when others are added, as `setenv` does. AppSealing walks from there to the path of the executable.
 - A thread that calls `exit`, `_exit`, `abort` or `exit_group` is reported as `stopped` with the call, not as `budget_exhausted` or `returned`.
 
+### What SecNeo needs
+- `libc.so` has the `.symtab` bionic keeps, in the file as in lld's order, with the hidden system call stubs (`__close`, `__openat`, ...). Hooking code reads the file to find them.
+- `regcomp`, `regexec`, `regerror` and `regfree` work: basic and extended expressions, the leftmost longest match. They answered 0, "matches", to everything. xhook picks the libraries it hooks with them.
+- A forked child that polls a pipe for its parent stays alive while the parent goes on, as a watchdog does. It used to wait for real, then gave up on the parent. `waitpid(WNOHANG)` gives 0 for it.
+- The heap grows on demand, by up to 4 GB. A `malloc` of more than 32 MB failed.
+- One `read` or `write` moves up to 2 GB, as in the kernel, not 16 MB.
+- `emu.mem.adler32(addr, len)`.
+
 ### Threads take turns (`src/os/coop.rs`, `src/emulator/thread_run.rs`, bridge API 4)
 - **`emu.threads.setMode("cooperative")`** runs guest threads in turns of 50,000 instructions on one host thread, always in the same order. Mutexes, condition variables, read-write locks, semaphores, `futex`, `pthread_join` and sleeps block and wake threads. `clone(CLONE_VM)`, `clone3` and thread-local `errno` and JNI exceptions work. If all threads are blocked, the error lists them.
 - `emu.threads.step()` and `setExternalCoSched(true)` let a host such as dexrs run workers between its calls.

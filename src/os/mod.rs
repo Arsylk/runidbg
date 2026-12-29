@@ -7,6 +7,7 @@ pub mod net;
 pub mod process;
 pub(crate) mod process_calls;
 pub mod procfs;
+pub mod regex;
 pub mod seccomp;
 pub mod signal;
 pub mod syscall;

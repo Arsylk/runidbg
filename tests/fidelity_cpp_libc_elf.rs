@@ -858,3 +858,16 @@ fn libc_puts_putchar_strncpy_chk2_and_setenv_unsetenv() {
 }
 
 
+
+/// A real `malloc` maps memory for large blocks, whatever the size of its arenas.
+#[test]
+fn malloc_gives_blocks_larger_than_the_first_heap() {
+    let mut emu = AndroidEmulatorBuilder::new().build().expect("build emulator");
+    let size = 90 << 20;
+    let malloc = register_builtin(&mut emu, "malloc");
+    let at = emu.call_address(malloc, &[size]).unwrap();
+    assert_ne!(at, 0);
+    emu.cpu_mut().mem_write(at + size - 8, &[1; 8]).expect("the end is mapped");
+    let small = emu.call_address(malloc, &[16]).unwrap();
+    assert!(small < at || small >= at + size);
+}

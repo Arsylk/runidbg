@@ -398,6 +398,19 @@ fn forked_children_run_and_leave_the_parent_alone() {
             assert_eq!(g.bytes(b + 0x40, 10), b"from child");
             assert_eq!((g.libc("close", &[r]), g.libc("close", &[w])), (0, 0));
         }
+        // One that polls a pipe for its parent runs on until it is killed.
+        assert_eq!(g.libc("pipe", &[b + 8]), 0);
+        g.put(b + 0x60, &g.i32(b + 8).to_le_bytes().into_iter().chain([1, 0, 0, 0]).collect::<Vec<_>>());
+        let poll = g.function("poll");
+        let source = ["stp x29, x30, [sp, #-16]!\n".to_string(), call(fork, &[]), "cbnz x0, parent\n".to_string(),
+            call(poll, &[b + 0x60, 1, 2000]), call(exit, &[1]),
+            "parent:\nldp x29, x30, [sp], #16\nret\n".to_string()].concat();
+        let at = g.code(&source);
+        let pid = g.emu.call_address(at, &[]).unwrap();
+        assert_eq!(g.libc("waitpid", &[pid, b, 1]), 0, "WNOHANG");
+        assert_eq!((g.libc("kill", &[pid, 9]), g.libc("waitpid", &[pid, b, 1])), (0, pid as i64));
+        assert_eq!(g.i32(b), 9);
+
         // A process can be traced once, whatever its children did.
         assert_eq!(g.both("ptrace", nr::SYS_PTRACE, &[1, 0, 0, 0]), 0);
         assert_eq!(g.libc("ptrace", &[0, 0, 0, 0]), 0);
