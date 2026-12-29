@@ -23,7 +23,7 @@ All notable changes to `runidbg` and `runidbg-zygisk` are documented in this fil
 - libc functions ask the filters like `svc #0`, also those the emulator answers without a system call of its own (`socket`, `fopen`, `pthread_create`, ...). Not asked: reads and writes of `FILE` streams, `getaddrinfo`, `dlopen`, and calls the vDSO answers.
 - A forked child that a filter kills ends there, and `waitpid` gives signal 31.
 - `chmod` and `fchmod` change the mode; they only returned 0.
-- **`libandroid_runtime.so`** is mapped, as in every app process: in maps, `link_map`, `dl_iterate_phdr` and as a file.
+- **`libandroid_runtime.so`** is mapped, as in every app process: in maps, `link_map`, `dl_iterate_phdr` and as a file. `AndroidRuntimeGetJavaVM`, `AndroidRuntime::getJavaVM` and `AndroidRuntime::getJNIEnv` give the emulator's `JavaVM*` and `JNIEnv*`.
 
 ### Threads take turns (`src/os/coop.rs`, `src/emulator/thread_run.rs`, bridge API 4)
 - **`emu.threads.setMode("cooperative")`** runs guest threads in turns of 50,000 instructions on one host thread, always in the same order. Mutexes, condition variables, read-write locks, semaphores, `futex`, `pthread_join` and sleeps block and wake threads. `clone(CLONE_VM)`, `clone3` and thread-local `errno` and JNI exceptions work. If all threads are blocked, the error lists them.

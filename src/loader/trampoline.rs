@@ -128,6 +128,8 @@ pub enum HleBuiltin {
     Errno,
     Getauxval,
     JniGetCreatedJavaVms,
+    AndroidRuntimeGetJavaVm,
+    AndroidRuntimeGetJniEnv,
     Getpagesize,
     Sysconf,
     Crc32,
@@ -520,6 +522,10 @@ impl HleBuiltin {
             "__errno" => Some(Self::Errno),
             "getauxval" => Some(Self::Getauxval),
             "JNI_GetCreatedJavaVMs" => Some(Self::JniGetCreatedJavaVms),
+            "AndroidRuntimeGetJavaVM" | "_ZN7android14AndroidRuntime9getJavaVMEv" => {
+                Some(Self::AndroidRuntimeGetJavaVm)
+            }
+            "_ZN7android14AndroidRuntime9getJNIEnvEv" => Some(Self::AndroidRuntimeGetJniEnv),
             "getpagesize" => Some(Self::Getpagesize),
             "sysconf" => Some(Self::Sysconf),
             "crc32" => Some(Self::Crc32),
@@ -5673,6 +5679,8 @@ where
             }
             0
         }
+        HleBuiltin::AndroidRuntimeGetJavaVm => layout::JNI_VM_BASE,
+        HleBuiltin::AndroidRuntimeGetJniEnv => layout::JNI_ENV_BASE,
         HleBuiltin::Getauxval => {
             let (table, _, vfs) = get_state(uc.get_data_mut());
             let errno_addr = table.errno_addr;
