@@ -838,11 +838,11 @@ impl HleBuiltin {
             "dlopen" | "android_dlopen_ext" | "__loader_dlopen" | "__loader_android_dlopen_ext" => {
                 Some(Self::Dlopen)
             }
-            "dlsym" => Some(Self::Dlsym),
-            "dlclose" => Some(Self::Dlclose),
-            "dlerror" => Some(Self::Dlerror),
-            "dladdr" => Some(Self::Dladdr),
-            "dl_iterate_phdr" => Some(Self::DlIteratePhdr),
+            "dlsym" | "__loader_dlsym" => Some(Self::Dlsym),
+            "dlclose" | "__loader_dlclose" => Some(Self::Dlclose),
+            "dlerror" | "__loader_dlerror" => Some(Self::Dlerror),
+            "dladdr" | "__loader_dladdr" => Some(Self::Dladdr),
+            "dl_iterate_phdr" | "__loader_dl_iterate_phdr" => Some(Self::DlIteratePhdr),
             "opendir" => Some(Self::Opendir),
             "readdir" | "readdir64" => Some(Self::Readdir),
             "closedir" => Some(Self::Closedir),

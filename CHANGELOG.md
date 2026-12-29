@@ -5,6 +5,7 @@ All notable changes to `runidbg` and `runidbg-zygisk` are documented in this fil
 ## [Unreleased]
 
 ### Fixes after `bridge-v4`
+- `dl_iterate_phdr` and the linker's internal aliases (`__loader_dl_iterate_phdr`, `__loader_dlsym`, `__loader_dlerror`, `__loader_dladdr`) are answered by the emulator. A library's own dynamic-linker walk loop no longer spins on `getauxval(AT_BASE)`.
 - **Cooperative threads on Dynarmic lost a call** when a thread's turn ended exactly at an `SVC`: the thread went on behind it, in the slot of another function, so that `malloc` could return 0. The call now runs in the thread's next turn.
 - `localeconv` returns the C locale. It returned null, which libc++ does not check.
 - `environ` keeps the variables the process started with on the initial stack when others are added, as `setenv` does. AppSealing walks from there to the path of the executable.
