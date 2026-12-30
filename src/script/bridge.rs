@@ -1739,6 +1739,84 @@ pub(super) fn register_native_bridge<'js>(
         )?;
     }
 
+    // jniTakeDirtyArrays(emuId) -> number[]
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "jniTakeDirtyArrays",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>, emu_id: usize| -> rquickjs::Result<Array<'js>> {
+                    let handles: Vec<u64> = if let Some(list) =
+                        with_active_objects(crate::jni::ObjectTable::take_dirty_arrays)
+                    {
+                        list
+                    } else {
+                        let mut h = host
+                            .try_borrow_mut()
+                            .map_err(|_| throw_err(&ctx, "ScriptHost 借用冲突"))?;
+                        let entry = h
+                            .emus
+                            .get_mut(emu_id)
+                            .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                        entry.emu.jni_mut().objects.take_dirty_arrays()
+                    };
+                    let arr = Array::new(ctx.clone())?;
+                    for (i, id) in handles.into_iter().enumerate() {
+                        arr.set(i, id as f64)?;
+                    }
+                    Ok(arr)
+                },
+            )?,
+        )?;
+    }
+
+    // jniSetArrayBytes(emuId, ref, elem, bytes) -> bool
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "jniSetArrayBytes",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>,
+                      emu_id: usize,
+                      r: f64,
+                      elem: String,
+                      bytes: TypedArray<'_, u8>|
+                      -> rquickjs::Result<bool> {
+                    let kind_idx = match elem.as_str() {
+                        "Z" => 0,
+                        "B" => 1,
+                        "C" => 2,
+                        "S" => 3,
+                        "I" => 4,
+                        "J" => 5,
+                        "F" => 6,
+                        "D" => 7,
+                        _ => return Ok(false),
+                    };
+                    let raw = bytes.as_bytes().unwrap_or(&[]);
+                    let jref = JObjectRef(r as u64);
+                    let apply = |objs: &mut crate::jni::ObjectTable| -> bool {
+                        let Some(obj) = objs.get_mut(jref) else {
+                            return false;
+                        };
+                        if !obj.matches_primitive_kind(kind_idx) {
+                            return false;
+                        }
+                        obj.write_primitive_bytes(0, raw)
+                    };
+                    if let Some(done) = with_active_objects(apply) {
+                        return Ok(done);
+                    }
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        Ok(apply(&mut uc.get_data_mut().jni.objects))
+                    })
+                },
+            )?,
+        )?;
+    }
+
     // jniRegisteredNatives(emuId) -> [{ className, name, sig, fnPtr, module, offset }]
     {
         let host = Rc::clone(host);
@@ -9408,6 +9486,111 @@ pub(super) fn register_native_bridge<'js>(
                 let data = fs::read(&path)
                     .map_err(|e| throw_err(&ctx, format!("读取文件失败 {path}: {e}")))?;
                 TypedArray::new(ctx.clone(), data)
+            },
+        )?,
+    )?;
+
+    native.set(
+        "fsReadBytesAt",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'js>,
+                  path: String,
+                  offset: f64,
+                  len: f64|
+                  -> rquickjs::Result<TypedArray<'js, u8>> {
+                if !offset.is_finite() || offset < 0.0 || !len.is_finite() || len < 0.0 {
+                    return Err(throw_err(&ctx, "fs.readBytesAt: invalid offset or length"));
+                }
+                let off = offset as u64;
+                let count = len as usize;
+                let mut buf = vec![0u8; count];
+                if count > 0 {
+                    let file = fs::File::open(&path)
+                        .map_err(|e| throw_err(&ctx, format!("打开文件失败 {path}: {e}")))?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::FileExt as _;
+                        let mut done = 0usize;
+                        while done < count {
+                            let n = file
+                                .read_at(&mut buf[done..], off + done as u64)
+                                .map_err(|e| throw_err(&ctx, format!("读取文件失败 {path}: {e}")))?;
+                            if n == 0 {
+                                break;
+                            }
+                            done += n;
+                        }
+                        buf.truncate(done);
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        use std::io::{Read as _, Seek as _, SeekFrom};
+                        let mut file = file;
+                        file.seek(SeekFrom::Start(off))
+                            .map_err(|e| throw_err(&ctx, format!("定位文件失败 {path}: {e}")))?;
+                        let mut done = 0usize;
+                        while done < count {
+                            let n = file
+                                .read(&mut buf[done..])
+                                .map_err(|e| throw_err(&ctx, format!("读取文件失败 {path}: {e}")))?;
+                            if n == 0 {
+                                break;
+                            }
+                            done += n;
+                        }
+                        buf.truncate(done);
+                    }
+                }
+                TypedArray::new(ctx.clone(), buf)
+            },
+        )?,
+    )?;
+
+    native.set(
+        "fsWriteBytesAt",
+        Function::new(
+            ctx.clone(),
+            move |ctx: Ctx<'_>,
+                  path: String,
+                  offset: f64,
+                  bytes: TypedArray<'_, u8>|
+                  -> rquickjs::Result<()> {
+                if !offset.is_finite() || offset < 0.0 {
+                    return Err(throw_err(&ctx, "fs.writeBytesAt: invalid offset"));
+                }
+                let off = offset as u64;
+                let slice = bytes.as_bytes().unwrap_or(&[]);
+                let file = fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .open(&path)
+                    .map_err(|e| throw_err(&ctx, format!("打开文件失败 {path}: {e}")))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::FileExt as _;
+                    let mut done = 0usize;
+                    while done < slice.len() {
+                        let n = file
+                            .write_at(&slice[done..], off + done as u64)
+                            .map_err(|e| throw_err(&ctx, format!("写入文件失败 {path}: {e}")))?;
+                        if n == 0 {
+                            return Err(throw_err(&ctx, format!("写入文件返回 0: {path}")));
+                        }
+                        done += n;
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    use std::io::{Seek as _, SeekFrom, Write as _};
+                    let mut file = file;
+                    file.seek(SeekFrom::Start(off))
+                        .map_err(|e| throw_err(&ctx, format!("定位文件失败 {path}: {e}")))?;
+                    file.write_all(slice)
+                        .map_err(|e| throw_err(&ctx, format!("写入文件失败 {path}: {e}")))?;
+                }
+                Ok(())
             },
         )?,
     )?;

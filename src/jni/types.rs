@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// JNI 标准状态码与常量
 pub const JNI_OK: i32 = 0;
@@ -469,6 +469,8 @@ pub struct ObjectTable {
     local_frames: Vec<HashMap<u64, usize>>,
     /// 保留通过 `NewObjectArray(len, elemClass, init)` 创建的对象数组精确类名（如 `[[C`、`[Ljava/lang/String;`）
     array_class_names: HashMap<u64, String>,
+    /// Primitive `jarray` handles mutated since the last `take_dirty_arrays()`.
+    dirty_arrays: BTreeSet<u64>,
 }
 
 impl JObject {
@@ -518,7 +520,20 @@ impl ObjectTable {
             class_cache: HashMap::new(),
             local_frames: Vec::new(),
             array_class_names: HashMap::new(),
+            dirty_arrays: BTreeSet::new(),
         }
+    }
+
+    /// Marks a primitive `jarray` handle as modified for host synchronization.
+    pub fn mark_dirty_array(&mut self, r: JObjectRef) {
+        if !r.is_null() {
+            self.dirty_arrays.insert(r.0);
+        }
+    }
+
+    /// Drains all dirty primitive `jarray` handles in deterministic handle order.
+    pub fn take_dirty_arrays(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.dirty_arrays).into_iter().collect()
     }
 
     /// 返回下一个待分配的句柄 ID（供 JS 桥接区分回调前既有句柄与回调内新建句柄）
@@ -1002,6 +1017,7 @@ impl ObjectTable {
             class_cache: raw.class_cache.into_iter().collect(),
             local_frames,
             array_class_names,
+            dirty_arrays: BTreeSet::new(),
         }
     }
 

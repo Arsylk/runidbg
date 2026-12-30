@@ -14,6 +14,8 @@ declare namespace console {
 
 declare namespace fs {
   function readBytes(path: string): Uint8Array;
+  function readBytesAt(path: string, offset: number, len: number): Uint8Array;
+  function writeBytesAt(path: string, offset: number, bytes: Uint8Array): void;
   function readText(path: string): string;
   function writeBytes(path: string, bytes: Uint8Array): void;
   function writeText(path: string, text: string): void;
@@ -452,6 +454,10 @@ interface JniNamespace {
    * classes and buffers, which cross by value.
    */
   setHostObject(ref: number | bigint): boolean;
+  /** Drains primitive jarray handles mutated by native code since the last call. */
+  takeDirtyArrays(): number[];
+  /** Writes raw little-endian bytes directly into a primitive jarray without invoking ARM64 code. */
+  setArrayBytes(ref: number | bigint, elem: string, bytes: Uint8Array): boolean;
   registeredNatives(): RegisteredNativeInfo[];
   /**
    * 调用通过 `RegisterNatives` 动态注册的 JNI 方法。

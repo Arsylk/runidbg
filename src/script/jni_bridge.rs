@@ -57,6 +57,8 @@ impl DeferredJniReturn {
         let ret_char_array =
             (sig.starts_with('(') && sig.ends_with(")[C")) || sig == "[C";
         match env_slot {
+            10 => Self::Object { ret_char_array: false },
+            11 | 32 => Self::Boolean,
             28..=30 => Self::NewObject {
                 class_name: class_name.to_string(),
             },
@@ -780,21 +782,24 @@ impl JsJniHandler {
         args: &[JValue],
         f: impl FnOnce(&Ctx<'js>, Value<'js>, &mut ObjectTable),
     ) -> Option<bool> {
+        let is_hierarchy = matches!(kind, "GetSuperclass" | "IsAssignableFrom" | "IsInstanceOf");
         if !self.table.borrow().host_first
             || HOST_DECLINED.with(Cell::get)
-            || is_local_static(class_name, &method.name)
+            || (kind.starts_with("CallStatic") && is_local_static(class_name, &method.name))
         {
             return None;
         }
         // A built-in object among the arguments means nothing to the host.
-        let holds_modelled = args.iter().filter_map(JValue::as_object).any(|r| {
-            ctx_jni
-                .objects
-                .get(r)
-                .is_some_and(crate::jni::JObject::is_modelled)
-        });
-        if holds_modelled {
-            return None;
+        if !is_hierarchy {
+            let holds_modelled = args.iter().filter_map(JValue::as_object).any(|r| {
+                ctx_jni
+                    .objects
+                    .get(r)
+                    .is_some_and(crate::jni::JObject::is_modelled)
+            });
+            if holds_modelled {
+                return None;
+            }
         }
         let norm_cls = class_name.replace('.', "/");
         Some(self.call_unhandled(ctx_jni, kind, norm_cls, obj, method, args, true, f))
@@ -1129,6 +1134,108 @@ fn js_to_f64(val: &Value<'_>) -> f64 {
 }
 
 impl JniHandler for JsJniHandler {
+    fn host_owns_state(&self) -> bool {
+        self.table.borrow().host_first
+    }
+
+    fn get_superclass(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        class_name: &str,
+    ) -> Option<Option<String>> {
+        if !self.host_owns_state() {
+            return None;
+        }
+        let pseudo = MethodDesc {
+            class_name: class_name.to_string(),
+            name: "getSuperclass".to_string(),
+            sig: "()Ljava/lang/Class;".to_string(),
+            is_static: true,
+        };
+        let mut out: Option<Option<String>> = None;
+        let asked = self.ask_host_first(
+            ctx,
+            "GetSuperclass",
+            class_name,
+            None,
+            &pseudo,
+            &[],
+            |_, v, objs| {
+                if v.is_null() {
+                    out = Some(None);
+                } else {
+                    let r = js_to_jobject(v, objs);
+                    out = Some(objs.object_class_name(r).map(str::to_string));
+                }
+            },
+        );
+        if asked == Some(true) {
+            out.or(Some(None))
+        } else {
+            None
+        }
+    }
+
+    fn is_assignable_from(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        sub: &str,
+        _sub_ref: JObjectRef,
+        _sup: &str,
+        sup_ref: JObjectRef,
+    ) -> Option<bool> {
+        if !self.host_owns_state() {
+            return None;
+        }
+        let pseudo = MethodDesc {
+            class_name: sub.to_string(),
+            name: "isAssignableFrom".to_string(),
+            sig: "(Ljava/lang/Class;)Z".to_string(),
+            is_static: true,
+        };
+        let mut out = false;
+        let asked = self.ask_host_first(
+            ctx,
+            "IsAssignableFrom",
+            sub,
+            None,
+            &pseudo,
+            &[JValue::Object(sup_ref)],
+            |_, v, _| out = js_to_bool(&v),
+        );
+        (asked == Some(true)).then_some(out)
+    }
+
+    fn is_instance_of(
+        &mut self,
+        ctx: &mut JniContext<'_>,
+        obj: JObjectRef,
+        obj_cls: &str,
+        _target_cls: &str,
+        target_ref: JObjectRef,
+    ) -> Option<bool> {
+        if !self.host_owns_state() {
+            return None;
+        }
+        let pseudo = MethodDesc {
+            class_name: obj_cls.to_string(),
+            name: "isInstanceOf".to_string(),
+            sig: "(Ljava/lang/Class;)Z".to_string(),
+            is_static: false,
+        };
+        let mut out = false;
+        let asked = self.ask_host_first(
+            ctx,
+            "IsInstanceOf",
+            obj_cls,
+            Some(obj),
+            &pseudo,
+            &[JValue::Object(target_ref)],
+            |_, v, _| out = js_to_bool(&v),
+        );
+        (asked == Some(true)).then_some(out)
+    }
+
     fn hooks_method(&self, class_name: &str, name: &str, sig: &str) -> bool {
         self.table.borrow().has_exact(class_name, name, sig)
     }
@@ -1904,9 +2011,17 @@ impl JniHandler for JsJniHandler {
             is_static: true,
         };
         let mut out = false;
-        self.invoke_hook(ctx, class_name, None, &pseudo, &[], |_, v, _| {
+        if self.invoke_hook(ctx, class_name, None, &pseudo, &[], |_, v, _| {
             out = js_to_bool(&v);
-        });
+        }) {
+            return out;
+        }
+        if self.ask_host_first(ctx, "GetStaticBooleanField", class_name, None, &pseudo, &[], |_, v, _| {
+            out = js_to_bool(&v);
+        }) == Some(true)
+        {
+            crate::jni::env::set_last_jni_hook_id(Some(0));
+        }
         out
     }
 
@@ -1923,9 +2038,17 @@ impl JniHandler for JsJniHandler {
             is_static: true,
         };
         let mut out = 0i8;
-        self.invoke_hook(ctx, class_name, None, &pseudo, &[], |_, v, _| {
+        if self.invoke_hook(ctx, class_name, None, &pseudo, &[], |_, v, _| {
             out = js_to_i64(&v) as i8;
-        });
+        }) {
+            return out;
+        }
+        if self.ask_host_first(ctx, "GetStaticByteField", class_name, None, &pseudo, &[], |_, v, _| {
+            out = js_to_i64(&v) as i8;
+        }) == Some(true)
+        {
+            crate::jni::env::set_last_jni_hook_id(Some(0));
+        }
         out
     }
 
@@ -1942,9 +2065,17 @@ impl JniHandler for JsJniHandler {
             is_static: true,
         };
         let mut out = 0u16;
-        self.invoke_hook(ctx, class_name, None, &pseudo, &[], |_, v, _| {
+        if self.invoke_hook(ctx, class_name, None, &pseudo, &[], |_, v, _| {
             out = js_to_i64(&v) as u16;
-        });
+        }) {
+            return out;
+        }
+        if self.ask_host_first(ctx, "GetStaticCharField", class_name, None, &pseudo, &[], |_, v, _| {
+            out = js_to_i64(&v) as u16;
+        }) == Some(true)
+        {
+            crate::jni::env::set_last_jni_hook_id(Some(0));
+        }
         out
     }
 
@@ -1961,9 +2092,17 @@ impl JniHandler for JsJniHandler {
             is_static: true,
         };
         let mut out = 0i16;
-        self.invoke_hook(ctx, class_name, None, &pseudo, &[], |_, v, _| {
+        if self.invoke_hook(ctx, class_name, None, &pseudo, &[], |_, v, _| {
             out = js_to_i64(&v) as i16;
-        });
+        }) {
+            return out;
+        }
+        if self.ask_host_first(ctx, "GetStaticShortField", class_name, None, &pseudo, &[], |_, v, _| {
+            out = js_to_i64(&v) as i16;
+        }) == Some(true)
+        {
+            crate::jni::env::set_last_jni_hook_id(Some(0));
+        }
         out
     }
 
@@ -1980,9 +2119,20 @@ impl JniHandler for JsJniHandler {
             is_static: true,
         };
         let mut out = 0i32;
-        self.invoke_hook(ctx, class_name, None, &pseudo, &[], |_, v, _| {
+        if self.invoke_hook(ctx, class_name, None, &pseudo, &[], |_, v, _| {
             out = js_to_i64(&v) as i32;
-        });
+        }) {
+            return out;
+        }
+        if class_name == "android/os/Build$VERSION" && field.name == "SDK_INT" {
+            return 0;
+        }
+        if self.ask_host_first(ctx, "GetStaticIntField", class_name, None, &pseudo, &[], |_, v, _| {
+            out = js_to_i64(&v) as i32;
+        }) == Some(true)
+        {
+            crate::jni::env::set_last_jni_hook_id(Some(0));
+        }
         out
     }
 
@@ -1999,9 +2149,17 @@ impl JniHandler for JsJniHandler {
             is_static: true,
         };
         let mut out = 0i64;
-        self.invoke_hook(ctx, class_name, None, &pseudo, &[], |_, v, _| {
+        if self.invoke_hook(ctx, class_name, None, &pseudo, &[], |_, v, _| {
             out = js_to_i64(&v);
-        });
+        }) {
+            return out;
+        }
+        if self.ask_host_first(ctx, "GetStaticLongField", class_name, None, &pseudo, &[], |_, v, _| {
+            out = js_to_i64(&v);
+        }) == Some(true)
+        {
+            crate::jni::env::set_last_jni_hook_id(Some(0));
+        }
         out
     }
 
@@ -2018,9 +2176,17 @@ impl JniHandler for JsJniHandler {
             is_static: true,
         };
         let mut out = 0.0f32;
-        self.invoke_hook(ctx, class_name, None, &pseudo, &[], |_, v, _| {
+        if self.invoke_hook(ctx, class_name, None, &pseudo, &[], |_, v, _| {
             out = js_to_f64(&v) as f32;
-        });
+        }) {
+            return out;
+        }
+        if self.ask_host_first(ctx, "GetStaticFloatField", class_name, None, &pseudo, &[], |_, v, _| {
+            out = js_to_f64(&v) as f32;
+        }) == Some(true)
+        {
+            crate::jni::env::set_last_jni_hook_id(Some(0));
+        }
         out
     }
 
@@ -2037,9 +2203,17 @@ impl JniHandler for JsJniHandler {
             is_static: true,
         };
         let mut out = 0.0f64;
-        self.invoke_hook(ctx, class_name, None, &pseudo, &[], |_, v, _| {
+        if self.invoke_hook(ctx, class_name, None, &pseudo, &[], |_, v, _| {
             out = js_to_f64(&v);
-        });
+        }) {
+            return out;
+        }
+        if self.ask_host_first(ctx, "GetStaticDoubleField", class_name, None, &pseudo, &[], |_, v, _| {
+            out = js_to_f64(&v);
+        }) == Some(true)
+        {
+            crate::jni::env::set_last_jni_hook_id(Some(0));
+        }
         out
     }
 
@@ -2050,10 +2224,11 @@ impl JniHandler for JsJniHandler {
         field: &FieldDesc,
         value: JValue,
     ) {
-        // Keep the local `Custom` object coherent, then forward the write so a host that owns
-        // the real Java object (e.g. a co-emulating DEX VM) sees it.
-        if let Some(crate::jni::JObject::Custom { fields, .. }) = ctx.objects.get_mut(obj) {
-            fields.insert(field.name.clone(), value);
+        // Keep the local `Custom` object coherent unless the host owns state (avoiding stale shadows).
+        if !self.host_owns_state() {
+            if let Some(crate::jni::JObject::Custom { fields, .. }) = ctx.objects.get_mut(obj) {
+                fields.insert(field.name.clone(), value);
+            }
         }
         let cls = ctx
             .objects

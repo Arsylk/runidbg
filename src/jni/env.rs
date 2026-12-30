@@ -891,7 +891,7 @@ pub fn is_handler_jni_slot(slot_addr: u64) -> bool {
     let env_slot = raw_slot - ENV_TRAMPOLINE_SLOT_OFFSET;
     matches!(
         env_slot,
-        28..=30 | 34..=93 | 95..=112 | 114..=143 | 145..=162
+        10 | 11 | 32 | 28..=30 | 34..=93 | 95..=112 | 114..=143 | 145..=162
     )
 }
 
@@ -1214,10 +1214,29 @@ where
             let cls = vm.resolve_class_name(JObjectRef(x1));
             if cls == "java/lang/Object" || cls == "<unknown>" {
                 0
-            } else if let Some(super_cls) = vm.dex_index.get_superclass(&cls).map(str::to_string) {
-                vm.objects.find_or_create_class(&super_cls).0
             } else {
-                vm.objects.find_or_create_class("java/lang/Object").0
+                let host_ans = if vm.handler.host_owns_state() {
+                    let mut ctx = JniContext {
+                        objects: &mut vm.objects,
+                        package_name: &vm.package_name,
+                    };
+                    vm.handler.get_superclass(&mut ctx, &cls)
+                } else {
+                    None
+                };
+                match host_ans {
+                    Some(None) => 0,
+                    Some(Some(sup)) => vm.objects.find_or_create_class(&sup).0,
+                    None => {
+                        if let Some(super_cls) =
+                            vm.dex_index.get_superclass(&cls).map(str::to_string)
+                        {
+                            vm.objects.find_or_create_class(&super_cls).0
+                        } else {
+                            vm.objects.find_or_create_class("java/lang/Object").0
+                        }
+                    }
+                }
             }
         }
 
@@ -1237,10 +1256,31 @@ where
                         && matches!(sup.as_str(), "java/lang/Cloneable" | "java/io/Serializable"))
                 {
                     JNI_TRUE
-                } else if let Some(ok) = vm.dex_index.is_assignable_from(&sub, &sup) {
-                    if ok { JNI_TRUE } else { JNI_FALSE }
                 } else {
-                    JNI_FALSE
+                    let host_ans = if vm.handler.host_owns_state() {
+                        let mut ctx = JniContext {
+                            objects: &mut vm.objects,
+                            package_name: &vm.package_name,
+                        };
+                        vm.handler.is_assignable_from(
+                            &mut ctx,
+                            &sub,
+                            JObjectRef(x1),
+                            &sup,
+                            JObjectRef(x2),
+                        )
+                    } else {
+                        None
+                    };
+                    match host_ans {
+                        Some(ok) => {
+                            if ok { JNI_TRUE } else { JNI_FALSE }
+                        }
+                        None => match vm.dex_index.is_assignable_from(&sub, &sup) {
+                            Some(true) => JNI_TRUE,
+                            _ => JNI_FALSE,
+                        },
+                    }
                 }
             }
         }
@@ -1397,30 +1437,39 @@ where
         27 => {
             let (vm, _) = get_state(uc.get_data_mut());
             let cls = vm.resolve_class_name(JObjectRef(x1));
-            let obj = match cls.as_str() {
-                "java/lang/StringBuilder" | "java/lang/StringBuffer" => JObject::StringBuilder {
-                    class_name: cls,
-                    units: Vec::new(),
-                },
-                "java/lang/String" => JObject::String(String::new()),
-                "java/util/ArrayList"
-                | "java/util/LinkedList"
-                | "java/util/Vector"
-                | "java/util/HashSet"
-                | "java/util/LinkedHashSet" => JObject::List {
-                    class_name: cls,
-                    items: Vec::new(),
-                },
-                "java/util/HashMap" | "java/util/LinkedHashMap" | "java/util/TreeMap" => {
-                    JObject::Map {
-                        class_name: cls,
-                        entries: Vec::new(),
-                    }
-                }
-                _ => JObject::Custom {
+            let obj = if vm.handler.host_owns_state() {
+                JObject::Custom {
                     class_name: cls,
                     fields: HashMap::new(),
-                },
+                }
+            } else {
+                match cls.as_str() {
+                    "java/lang/StringBuilder" | "java/lang/StringBuffer" => {
+                        JObject::StringBuilder {
+                            class_name: cls,
+                            units: Vec::new(),
+                        }
+                    }
+                    "java/lang/String" => JObject::String(String::new()),
+                    "java/util/ArrayList"
+                    | "java/util/LinkedList"
+                    | "java/util/Vector"
+                    | "java/util/HashSet"
+                    | "java/util/LinkedHashSet" => JObject::List {
+                        class_name: cls,
+                        items: Vec::new(),
+                    },
+                    "java/util/HashMap" | "java/util/LinkedHashMap" | "java/util/TreeMap" => {
+                        JObject::Map {
+                            class_name: cls,
+                            entries: Vec::new(),
+                        }
+                    }
+                    _ => JObject::Custom {
+                        class_name: cls,
+                        fields: HashMap::new(),
+                    },
+                }
             };
             vm.objects.add_local(obj).0
         }
@@ -1457,7 +1506,25 @@ where
                 {
                     JNI_TRUE
                 } else {
-                    JNI_FALSE
+                    let host_ans = if vm.handler.host_owns_state() {
+                        let mut ctx = JniContext {
+                            objects: &mut vm.objects,
+                            package_name: &vm.package_name,
+                        };
+                        vm.handler.is_instance_of(
+                            &mut ctx,
+                            JObjectRef(x1),
+                            &obj_cls,
+                            &target_cls,
+                            JObjectRef(x2),
+                        )
+                    } else {
+                        None
+                    };
+                    match host_ans {
+                        Some(true) => JNI_TRUE,
+                        _ => JNI_FALSE,
+                    }
                 }
             }
         }
@@ -1762,7 +1829,9 @@ where
             let (vm, _) = get_state(uc.get_data_mut());
             if let Some(field) = vm.fields.get(&x2).cloned() {
                 let obj = JObjectRef(x1);
-                vm.set_instance_field(obj, &field.name, val);
+                if !vm.handler.host_owns_state() {
+                    vm.set_instance_field(obj, &field.name, val);
+                }
                 if vm.jni_tracer.enabled {
                     let max_len = vm.jni_tracer.max_str_len;
                     let obj_cls = vm
@@ -1857,9 +1926,15 @@ where
             let cls = vm.resolve_class_name(JObjectRef(x1));
             if let Some(field) = vm.fields.get(&x2).cloned() {
                 let mut explicit_handled = false;
-                let out = if let Some(JValue::Object(r)) =
-                    vm.get_static_field(&cls, &field.name).copied()
-                {
+                let cached = if vm.handler.host_owns_state() {
+                    None
+                } else {
+                    match vm.get_static_field(&cls, &field.name).copied() {
+                        Some(JValue::Object(r)) => Some(r),
+                        _ => None,
+                    }
+                };
+                let out = if let Some(r) = cached {
                     set_last_jni_hook_id(None);
                     explicit_handled = true;
                     vm.objects.retain_local(r).0
@@ -1942,10 +2017,13 @@ where
             let (vm, _) = get_state(uc.get_data_mut());
             let cls = vm.resolve_class_name(JObjectRef(x1));
             if let Some(field) = vm.fields.get(&x2).cloned() {
-                if let Some(b) = vm
-                    .get_static_field(&cls, &field.name)
-                    .and_then(JValue::as_boolean_coerced)
-                {
+                let cached = if vm.handler.host_owns_state() {
+                    None
+                } else {
+                    vm.get_static_field(&cls, &field.name)
+                        .and_then(JValue::as_boolean_coerced)
+                };
+                if let Some(b) = cached {
                     u64::from(b)
                 } else {
                     set_last_jni_hook_id(None);
@@ -1990,10 +2068,13 @@ where
             let (vm, _) = get_state(uc.get_data_mut());
             let cls = vm.resolve_class_name(JObjectRef(x1));
             if let Some(field) = vm.fields.get(&x2).cloned() {
-                if let Some(v) = vm
-                    .get_static_field(&cls, &field.name)
-                    .and_then(JValue::as_byte_coerced)
-                {
+                let cached = if vm.handler.host_owns_state() {
+                    None
+                } else {
+                    vm.get_static_field(&cls, &field.name)
+                        .and_then(JValue::as_byte_coerced)
+                };
+                if let Some(v) = cached {
                     v as i64 as u64
                 } else {
                     set_last_jni_hook_id(None);
@@ -2038,10 +2119,13 @@ where
             let (vm, _) = get_state(uc.get_data_mut());
             let cls = vm.resolve_class_name(JObjectRef(x1));
             if let Some(field) = vm.fields.get(&x2).cloned() {
-                if let Some(v) = vm
-                    .get_static_field(&cls, &field.name)
-                    .and_then(JValue::as_char_coerced)
-                {
+                let cached = if vm.handler.host_owns_state() {
+                    None
+                } else {
+                    vm.get_static_field(&cls, &field.name)
+                        .and_then(JValue::as_char_coerced)
+                };
+                if let Some(v) = cached {
                     u64::from(v)
                 } else {
                     set_last_jni_hook_id(None);
@@ -2086,10 +2170,13 @@ where
             let (vm, _) = get_state(uc.get_data_mut());
             let cls = vm.resolve_class_name(JObjectRef(x1));
             if let Some(field) = vm.fields.get(&x2).cloned() {
-                if let Some(v) = vm
-                    .get_static_field(&cls, &field.name)
-                    .and_then(JValue::as_short_coerced)
-                {
+                let cached = if vm.handler.host_owns_state() {
+                    None
+                } else {
+                    vm.get_static_field(&cls, &field.name)
+                        .and_then(JValue::as_short_coerced)
+                };
+                if let Some(v) = cached {
                     v as i64 as u64
                 } else {
                     set_last_jni_hook_id(None);
@@ -2134,10 +2221,13 @@ where
             let (vm, _) = get_state(uc.get_data_mut());
             let cls = vm.resolve_class_name(JObjectRef(x1));
             if let Some(field) = vm.fields.get(&x2).cloned() {
-                if let Some(v) = vm
-                    .get_static_field(&cls, &field.name)
-                    .and_then(JValue::as_int_coerced)
-                {
+                let cached = if vm.handler.host_owns_state() {
+                    None
+                } else {
+                    vm.get_static_field(&cls, &field.name)
+                        .and_then(JValue::as_int_coerced)
+                };
+                if let Some(v) = cached {
                     v as i64 as u64
                 } else {
                     set_last_jni_hook_id(None);
@@ -2184,10 +2274,13 @@ where
             let (vm, _) = get_state(uc.get_data_mut());
             let cls = vm.resolve_class_name(JObjectRef(x1));
             if let Some(field) = vm.fields.get(&x2).cloned() {
-                if let Some(v) = vm
-                    .get_static_field(&cls, &field.name)
-                    .and_then(JValue::as_long_coerced)
-                {
+                let cached = if vm.handler.host_owns_state() {
+                    None
+                } else {
+                    vm.get_static_field(&cls, &field.name)
+                        .and_then(JValue::as_long_coerced)
+                };
+                if let Some(v) = cached {
                     v as u64
                 } else {
                     set_last_jni_hook_id(None);
@@ -2233,10 +2326,13 @@ where
                 let (vm, _) = get_state(uc.get_data_mut());
                 let cls = vm.resolve_class_name(JObjectRef(x1));
                 if let Some(field) = vm.fields.get(&x2).cloned() {
-                    if let Some(v) = vm
-                        .get_static_field(&cls, &field.name)
-                        .and_then(JValue::as_float_coerced)
-                    {
+                    let cached = if vm.handler.host_owns_state() {
+                        None
+                    } else {
+                        vm.get_static_field(&cls, &field.name)
+                            .and_then(JValue::as_float_coerced)
+                    };
+                    if let Some(v) = cached {
                         u64::from(v.to_bits())
                     } else {
                         set_last_jni_hook_id(None);
@@ -2285,10 +2381,13 @@ where
                 let (vm, _) = get_state(uc.get_data_mut());
                 let cls = vm.resolve_class_name(JObjectRef(x1));
                 if let Some(field) = vm.fields.get(&x2).cloned() {
-                    if let Some(v) = vm
-                        .get_static_field(&cls, &field.name)
-                        .and_then(JValue::as_double_coerced)
-                    {
+                    let cached = if vm.handler.host_owns_state() {
+                        None
+                    } else {
+                        vm.get_static_field(&cls, &field.name)
+                            .and_then(JValue::as_double_coerced)
+                    };
+                    if let Some(v) = cached {
                         v.to_bits()
                     } else {
                         set_last_jni_hook_id(None);
@@ -2355,7 +2454,9 @@ where
             let (vm, _) = get_state(uc.get_data_mut());
             let cls = vm.resolve_class_name(JObjectRef(x1));
             if let Some(field) = vm.fields.get(&x2).cloned() {
-                vm.set_static_field(&cls, &field.name, val);
+                if !vm.handler.host_owns_state() {
+                    vm.set_static_field(&cls, &field.name, val);
+                }
                 if vm.jni_tracer.enabled {
                     let max_len = vm.jni_tracer.max_str_len;
                     let val_s = format_jvalue_summary(&vm.objects, &val, max_len);
@@ -2598,12 +2699,16 @@ where
                 if mode != JNI_ABORT && byte_len > 0 {
                     let mut updated = vec![0u8; byte_len];
                     if uc.mem_read(x2, &mut updated).is_ok() {
-                        if let Some(obj) =
-                            get_state(uc.get_data_mut()).0.objects.get_mut(arr_ref)
-                        {
+                        let (vm, _) = get_state(uc.get_data_mut());
+                        let mut wrote = false;
+                        if let Some(obj) = vm.objects.get_mut(arr_ref) {
                             if slot == 223 || obj.matches_primitive_kind(slot - 191) {
                                 obj.write_primitive_bytes(0, &updated);
+                                wrote = true;
                             }
+                        }
+                        if wrote {
+                            vm.objects.mark_dirty_array(arr_ref);
                         }
                     }
                 }
@@ -2709,12 +2814,10 @@ where
                     if x4 != 0 && byte_len > 0 {
                         let mut src = vec![0u8; byte_len];
                         if uc.mem_read(x4, &mut src).is_ok() {
-                            if let Some(obj) = get_state(uc.get_data_mut())
-                                .0
-                                .objects
-                                .get_mut(JObjectRef(x1))
-                            {
+                            let (vm, _) = get_state(uc.get_data_mut());
+                            if let Some(obj) = vm.objects.get_mut(JObjectRef(x1)) {
                                 obj.write_primitive_bytes(start, &src);
+                                vm.objects.mark_dirty_array(JObjectRef(x1));
                             }
                         }
                     }
@@ -2913,6 +3016,91 @@ where
     };
 
     let _ = uc.reg_write(RegisterARM64::X0, ret);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unicorn_engine::unicorn_const::{Arch, Mode};
+    use unicorn_engine::Unicorn;
+
+    struct HostOwnedTestHandler {
+        seen_static_set: Option<(String, String, JValue)>,
+    }
+
+    impl JniHandler for HostOwnedTestHandler {
+        fn host_owns_state(&self) -> bool {
+            true
+        }
+        fn set_static_field(
+            &mut self,
+            _ctx: &mut JniContext<'_>,
+            class_name: &str,
+            field: &FieldDesc,
+            value: JValue,
+        ) {
+            self.seen_static_set = Some((class_name.to_string(), field.name.clone(), value));
+        }
+        fn get_static_int_field(
+            &mut self,
+            _ctx: &mut JniContext<'_>,
+            _class_name: &str,
+            _field: &FieldDesc,
+        ) -> i32 {
+            set_last_jni_hook_id(Some(0));
+            42
+        }
+    }
+
+    #[test]
+    fn host_owns_state_bypasses_static_cache_and_alloc_object_promotion() {
+        let vm = JniVm::new(Box::new(HostOwnedTestHandler {
+            seen_static_set: None,
+        }));
+        let mem = MemoryManager::new(0x0071_8001_0000, 0x0010_0000);
+        let mut uc = Unicorn::new_with_data(Arch::ARM64, Mode::LITTLE_ENDIAN, (vm, mem)).unwrap();
+        let (cls, fid) = {
+            let vm = &mut uc.get_data_mut().0;
+            vm.set_static_field("pkg/Cfg", "x", JValue::Int(99));
+            let cls = vm.objects.find_or_create_class("pkg/Cfg");
+            let fid = vm.intern_field("pkg/Cfg".into(), "x".into(), "I".into(), true);
+            (cls, fid)
+        };
+        let _ = uc.reg_write(RegisterARM64::X1, cls.0);
+        let _ = uc.reg_write(RegisterARM64::X2, fid);
+        let _ = uc.reg_write(RegisterARM64::X3, 7);
+        dispatch_jni_env(&mut uc, 159, &mut |d: &mut (JniVm, MemoryManager)| {
+            (&mut d.0, &mut d.1)
+        });
+        assert_eq!(
+            uc.get_data().0.get_static_field("pkg/Cfg", "x"),
+            Some(&JValue::Int(99))
+        );
+        dispatch_jni_env(&mut uc, 150, &mut |d: &mut (JniVm, MemoryManager)| {
+            (&mut d.0, &mut d.1)
+        });
+        assert_eq!(uc.reg_read(RegisterARM64::X0).unwrap(), 42);
+
+        let sb_cls = uc
+            .get_data_mut()
+            .0
+            .objects
+            .find_or_create_class("java/lang/StringBuilder");
+        let _ = uc.reg_write(RegisterARM64::X1, sb_cls.0);
+        dispatch_jni_env(&mut uc, 27, &mut |d: &mut (JniVm, MemoryManager)| {
+            (&mut d.0, &mut d.1)
+        });
+        let sb_obj = JObjectRef(uc.reg_read(RegisterARM64::X0).unwrap());
+        assert!(matches!(
+            uc.get_data().0.objects.get(sb_obj),
+            Some(JObject::Custom { .. })
+        ));
+
+        let arr = uc.get_data_mut().0.objects.add_byte_array(vec![1, 2, 3]);
+        uc.get_data_mut().0.objects.mark_dirty_array(arr);
+        assert_eq!(uc.get_data_mut().0.objects.take_dirty_arrays(), vec![arr.0]);
+        assert!(uc.get_data_mut().0.objects.take_dirty_arrays().is_empty());
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

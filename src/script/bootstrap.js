@@ -47,6 +47,15 @@
     readBytes(path) {
       return __native.fsReadBytes(String(path));
     },
+    readBytesAt(path, offset, len) {
+      return __native.fsReadBytesAt(String(path), Number(offset), Number(len));
+    },
+    writeBytesAt(path, offset, bytes) {
+      if (!(bytes instanceof Uint8Array)) {
+        throw new TypeError("fs.writeBytesAt expects a Uint8Array");
+      }
+      __native.fsWriteBytesAt(String(path), Number(offset), bytes);
+    },
     readText(path) {
       return __native.fsReadText(String(path));
     },
@@ -1033,6 +1042,15 @@
           },
           setHostObject(ref) {
             return __native.jniSetHostObject(emuId, toAddr(ref));
+          },
+          takeDirtyArrays() {
+            return __native.jniTakeDirtyArrays(emuId);
+          },
+          setArrayBytes(ref, elem, bytes) {
+            if (!(bytes instanceof Uint8Array)) {
+              throw new TypeError("jni.setArrayBytes expects a Uint8Array");
+            }
+            return __native.jniSetArrayBytes(emuId, toAddr(ref), String(elem), bytes);
           },
           registeredNatives() {
             return __native.jniRegisteredNatives(emuId);

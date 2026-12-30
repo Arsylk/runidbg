@@ -565,6 +565,47 @@ pub trait JniHandler {
     ) {
     }
 
+    /// Whether the embedding host (e.g. a co-emulating DEX VM) is the single source of truth for
+    /// Java object state, static/instance fields, `AllocObject`, and class hierarchy queries.
+    fn host_owns_state(&self) -> bool {
+        false
+    }
+
+    /// Optional host override for `JNIEnv->GetSuperclass`.
+    /// `None` leaves the query to `runidbg`; `Some(None)` means no superclass; `Some(Some(s))`
+    /// gives the internal slash-separated superclass name.
+    fn get_superclass(
+        &mut self,
+        _ctx: &mut JniContext<'_>,
+        _class_name: &str,
+    ) -> Option<Option<String>> {
+        None
+    }
+
+    /// Optional host override for `JNIEnv->IsAssignableFrom(sub, sup)`.
+    fn is_assignable_from(
+        &mut self,
+        _ctx: &mut JniContext<'_>,
+        _sub: &str,
+        _sub_ref: JObjectRef,
+        _sup: &str,
+        _sup_ref: JObjectRef,
+    ) -> Option<bool> {
+        None
+    }
+
+    /// Optional host override for `JNIEnv->IsInstanceOf(obj, target_cls)`.
+    fn is_instance_of(
+        &mut self,
+        _ctx: &mut JniContext<'_>,
+        _obj: JObjectRef,
+        _obj_cls: &str,
+        _target_cls: &str,
+        _target_ref: JObjectRef,
+    ) -> Option<bool> {
+        None
+    }
+
     /// 静态字段读取在 `setStaticField` / 专属 Hook / DEX `static_values` / 内置 `Build.*` 均未命中后的兜底回调。
     ///
     /// 返回 `Some(val)` 表示外部处理器（如 JS `onUnhandled`）提供了兜底值；返回 `None` 表示未处理。
@@ -1608,6 +1649,7 @@ pub fn try_default_call_void_method(
                             let count = slice.len().min(dst.len() - dst_begin);
                             if count > 0 {
                                 dst[dst_begin..dst_begin + count].copy_from_slice(&slice[..count]);
+                                ctx.objects.mark_dirty_array(dst_ref);
                             }
                         }
                     }
@@ -1634,6 +1676,7 @@ pub fn try_default_call_void_method(
                             let count = slice.len().min(dst.len() - dst_begin);
                             if count > 0 {
                                 dst[dst_begin..dst_begin + count].copy_from_slice(&slice[..count]);
+                                ctx.objects.mark_dirty_array(dst_ref);
                             }
                         }
                     }
@@ -1704,6 +1747,7 @@ pub fn try_default_call_void_method(
                 }
                 if let Some(JObject::ByteArray(b)) = ctx.objects.get_mut(arr_ref) {
                     *b = filled;
+                    ctx.objects.mark_dirty_array(arr_ref);
                 }
             }
             true
@@ -2323,17 +2367,45 @@ pub fn try_default_call_static_void_method(
                 }
             }
         }
+        let mut dirty_prim = false;
         match (src_obj, dst_obj) {
-            (JObject::BooleanArray(s), JObject::BooleanArray(d)) => blit(&s, sp, d, dp, len),
-            (JObject::ByteArray(s), JObject::ByteArray(d)) => blit(&s, sp, d, dp, len),
-            (JObject::CharArray(s), JObject::CharArray(d)) => blit(&s, sp, d, dp, len),
-            (JObject::ShortArray(s), JObject::ShortArray(d)) => blit(&s, sp, d, dp, len),
-            (JObject::IntArray(s), JObject::IntArray(d)) => blit(&s, sp, d, dp, len),
-            (JObject::LongArray(s), JObject::LongArray(d)) => blit(&s, sp, d, dp, len),
-            (JObject::FloatArray(s), JObject::FloatArray(d)) => blit(&s, sp, d, dp, len),
-            (JObject::DoubleArray(s), JObject::DoubleArray(d)) => blit(&s, sp, d, dp, len),
+            (JObject::BooleanArray(s), JObject::BooleanArray(d)) => {
+                blit(&s, sp, d, dp, len);
+                dirty_prim = true;
+            }
+            (JObject::ByteArray(s), JObject::ByteArray(d)) => {
+                blit(&s, sp, d, dp, len);
+                dirty_prim = true;
+            }
+            (JObject::CharArray(s), JObject::CharArray(d)) => {
+                blit(&s, sp, d, dp, len);
+                dirty_prim = true;
+            }
+            (JObject::ShortArray(s), JObject::ShortArray(d)) => {
+                blit(&s, sp, d, dp, len);
+                dirty_prim = true;
+            }
+            (JObject::IntArray(s), JObject::IntArray(d)) => {
+                blit(&s, sp, d, dp, len);
+                dirty_prim = true;
+            }
+            (JObject::LongArray(s), JObject::LongArray(d)) => {
+                blit(&s, sp, d, dp, len);
+                dirty_prim = true;
+            }
+            (JObject::FloatArray(s), JObject::FloatArray(d)) => {
+                blit(&s, sp, d, dp, len);
+                dirty_prim = true;
+            }
+            (JObject::DoubleArray(s), JObject::DoubleArray(d)) => {
+                blit(&s, sp, d, dp, len);
+                dirty_prim = true;
+            }
             (JObject::ObjectArray(s), JObject::ObjectArray(d)) => blit(&s, sp, d, dp, len),
             _ => {}
+        }
+        if dirty_prim {
+            ctx.objects.mark_dirty_array(dst_ref);
         }
         return true;
     }
@@ -2357,6 +2429,7 @@ pub fn try_default_call_static_void_method(
                 Some(_) => return true,
                 None => (0, total),
             };
+            let mut dirty_prim = true;
             match arr {
                 JObject::BooleanArray(v) => {
                     let b = u8::from(val.as_boolean_coerced().unwrap_or(false));
@@ -2393,8 +2466,14 @@ pub fn try_default_call_static_void_method(
                 JObject::ObjectArray(v) => {
                     let r = val.as_object().unwrap_or(JObjectRef::NULL);
                     v[from..to].fill(r);
+                    dirty_prim = false;
                 }
-                _ => {}
+                _ => {
+                    dirty_prim = false;
+                }
+            }
+            if dirty_prim {
+                ctx.objects.mark_dirty_array(arr_ref);
             }
         }
         return true;
