@@ -104,7 +104,7 @@ impl AndroidEmulator {
         self.take_fork().map(|fork| self.run_forked_child(fork)).transpose()
     }
 
-    pub(super) fn in_forked_child(&self) -> bool {
+    pub fn in_forked_child(&self) -> bool {
         self.engine.get_data().vfs.process.child.is_some()
     }
 }

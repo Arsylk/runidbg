@@ -6675,6 +6675,25 @@ pub(super) fn register_native_bridge<'js>(
     {
         let host = Rc::clone(host);
         native.set(
+            "emuInForkedChild",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, emu_id: usize| -> rquickjs::Result<bool> {
+                    let h = host
+                        .try_borrow()
+                        .map_err(|_| throw_err(&ctx, "ScriptHost 借用冲突"))?;
+                    let entry = h
+                        .emus
+                        .get(emu_id)
+                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                    Ok(entry.emu.in_forked_child())
+                },
+            )?,
+        )?;
+    }
+    {
+        let host = Rc::clone(host);
+        native.set(
             "emuThreadStatus",
             Function::new(
                 ctx.clone(),
@@ -9432,6 +9451,23 @@ pub(super) fn register_native_bridge<'js>(
         Function::new(ctx.clone(), move |path: String| -> bool {
             Path::new(&path).exists()
         })?,
+    )?;
+
+    native.set(
+        "hexEncode",
+        Function::new(
+            ctx.clone(),
+            move |_ctx: Ctx<'_>, bytes: TypedArray<'_, u8>| -> rquickjs::Result<String> {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let slice = bytes.as_bytes().unwrap_or(&[]);
+                let mut out = vec![0u8; slice.len().saturating_mul(2)];
+                for (i, &b) in slice.iter().enumerate() {
+                    out[i * 2] = HEX[(b >> 4) as usize];
+                    out[i * 2 + 1] = HEX[(b & 0x0f) as usize];
+                }
+                Ok(unsafe { String::from_utf8_unchecked(out) })
+            },
+        )?,
     )?;
 
     // ---- V2: CommonJS require(specifier) ----

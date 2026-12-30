@@ -1805,6 +1805,8 @@ interface ThreadsNamespace {
   /** Let the caller advance virtual time and step workers between host calls. */
   setExternalCoSched(enabled: boolean): void;
   currentTid(): number;
+  /** True while executing inside a forked child process copy. */
+  inForkedChild(): boolean;
   status(): { activeTid: number; runnableTids: number[]; liveWorkers: number; blockedCount: number; earliestDeadlineNs: string | null };
   dump(): string;
   /** Execute one worker slice at top level. Absolute deadlines use the unixNs clock. */

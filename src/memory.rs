@@ -1664,6 +1664,9 @@ impl MemoryManager {
         self.shared = image.shared;
         self.restore_heap_snapshot(&image.heap);
         self.active_heap_allocs = image.active_heap_allocs;
+        // `restore_image` unmapped pages grown after the image was captured, so do not keep
+        // the elevated `host_scratch_mapped_end` retained by `restore_heap_snapshot`.
+        self.host_scratch_mapped_end = image.heap.host_scratch_mapped_end;
         Ok(())
     }
 
@@ -2010,5 +2013,37 @@ pub fn read_guest_i32<B: CpuBackend + ?Sized>(uc: &B, addr: u64) -> i32 {
         i32::from_le_bytes(buf)
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unicorn_engine::unicorn_const::{Arch, Mode};
+    use unicorn_engine::Unicorn;
+
+    #[test]
+    fn fork_scratch_restore_image_resets_mapped_end() {
+        let mut uc = Unicorn::new(Arch::ARM64, Mode::LITTLE_ENDIAN).unwrap();
+        let mut mem = MemoryManager::new(0x0071_8001_0000, 0x0010_0000);
+        let first = mem.alloc_host_scratch(&mut uc, 64).unwrap();
+        let image = mem.capture_image(&uc).unwrap();
+        let saved_end = mem.host_scratch_mapped_end;
+
+        // Simulate a forked child growing `[host-scratch]` past the initial 64 KiB mapping.
+        let child_ptr = mem.alloc_host_scratch(&mut uc, 128 * 1024).unwrap();
+        assert!(mem.host_scratch_mapped_end > saved_end);
+        mem.write(&mut uc, child_ptr, b"child").unwrap();
+
+        // Restoring the parent image unmaps the child's new pages and must reset mapped_end.
+        mem.restore_image(&mut uc, image).unwrap();
+        assert_eq!(mem.host_scratch_mapped_end, saved_end);
+        assert!(mem.is_page_mapped(first));
+
+        // A later parent allocation must re-map the pages and accept writes without error.
+        let parent_ptr = mem.alloc_host_scratch(&mut uc, 128 * 1024).unwrap();
+        assert!(mem.host_scratch_mapped_end > saved_end);
+        mem.write(&mut uc, parent_ptr, b"parent").unwrap();
+        assert_eq!(mem.read(&uc, parent_ptr, 6).unwrap(), b"parent");
     }
 }

@@ -26,12 +26,8 @@
     if (!(bytes instanceof Uint8Array)) {
       throw new TypeError("hex() expects a Uint8Array");
     }
-    let out = "";
-    for (let i = 0; i < bytes.length; i++) {
-      const b = bytes[i];
-      out += (b < 16 ? "0" : "") + b.toString(16);
-    }
-    return out;
+    if (bytes.length === 0) return "";
+    return __native.hexEncode(bytes);
   };
 
   global.console = {
@@ -801,6 +797,9 @@
           },
           currentTid() {
             return __native.emuThreadCurrentTid(emuId);
+          },
+          inForkedChild() {
+            return __native.emuInForkedChild(emuId);
           },
           status() {
             return __native.emuThreadStatus(emuId);
