@@ -1963,6 +1963,22 @@ impl VirtualFs {
         }
     }
 
+    /// Reads bytes at `offset` from Overlay or shared `rw_root` by path (for `MAP_SHARED` reload).
+    pub fn read_at_path(&self, raw_path: &str, offset: usize, len: usize) -> Option<Vec<u8>> {
+        let path = self.normalize_path(raw_path);
+        if let Some(hp) = self.resolve_rw_host(&path) {
+            if hp.exists() {
+                return Self::rw_read_at_file(&hp, offset, len).ok();
+            }
+        }
+        let data = self.overlay_files.get(&path)?;
+        if offset >= data.len() {
+            return Some(Vec::new());
+        }
+        let end = offset.saturating_add(len).min(data.len());
+        Some(data[offset..end].to_vec())
+    }
+
     /// 关闭 FD
     pub fn close(&mut self, fd: i32) -> i64 {
         if fd <= 2 {

@@ -4212,6 +4212,42 @@ pub(super) fn register_native_bridge<'js>(
     {
         let host = Rc::clone(host);
         native.set(
+            "memFlushSharedFiles",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, emu_id: usize| -> rquickjs::Result<()> {
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        crate::os::syscall::flush_shared_mmap_backings(uc, &mut |d| {
+                            (&mut d.mem, &mut d.vfs)
+                        });
+                        Ok(())
+                    })
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "memReloadSharedFiles",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, emu_id: usize| -> rquickjs::Result<()> {
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        crate::os::syscall::reload_shared_mmap_backings(uc, &mut |d| {
+                            (&mut d.mem, &mut d.vfs)
+                        });
+                        Ok(())
+                    })
+                },
+            )?,
+        )?;
+    }
+
+    {
+        let host = Rc::clone(host);
+        native.set(
             "memReadCString",
             Function::new(
                 ctx.clone(),

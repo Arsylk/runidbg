@@ -507,6 +507,12 @@
           }
           __native.memWriteBytes(emuId, toAddr(addr), bytes);
         },
+        flushSharedFiles() {
+          __native.memFlushSharedFiles(emuId);
+        },
+        reloadSharedFiles() {
+          __native.memReloadSharedFiles(emuId);
+        },
         readCString(addr, maxLen = 4096) {
           return __native.memReadCString(emuId, toAddr(addr), Number(maxLen));
         },

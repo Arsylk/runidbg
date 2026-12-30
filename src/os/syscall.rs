@@ -579,6 +579,62 @@ where
     }
 }
 
+/// Flushes all writable `MAP_SHARED` file mappings back to the VFS / shared `rw_root`.
+/// O(1) no-op when no shared file mappings are active.
+pub fn flush_shared_mmap_backings<B, D, F>(uc: &mut B, get_state: &mut F)
+where
+    B: BackendWithData<D> + ?Sized,
+    F: FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs),
+{
+    if get_state(uc.get_data_mut()).1.process.mmap_backings.is_empty() {
+        return;
+    }
+    let writable: Vec<(u64, MmapFileBacking)> = {
+        let (mem, vfs) = get_state(uc.get_data_mut());
+        vfs.process
+            .mmap_backings
+            .iter()
+            .filter(|(&addr, _)| {
+                mem.region_at(addr)
+                    .is_some_and(|r| r.perms.0 & Prot::WRITE.0 != 0)
+            })
+            .map(|(&addr, b)| (addr, b.clone()))
+            .collect()
+    };
+    for (addr, b) in writable {
+        write_back(uc, get_state, addr, &b, b.len);
+    }
+}
+
+/// Reloads all `MAP_SHARED` file mappings from the VFS / shared `rw_root` into guest memory.
+/// O(1) no-op when no shared file mappings are active.
+pub fn reload_shared_mmap_backings<B, D, F>(uc: &mut B, get_state: &mut F)
+where
+    B: BackendWithData<D> + ?Sized,
+    F: FnMut(&mut D) -> (&mut MemoryManager, &mut VirtualFs),
+{
+    if get_state(uc.get_data_mut()).1.process.mmap_backings.is_empty() {
+        return;
+    }
+    let entries: Vec<(u64, MmapFileBacking)> = get_state(uc.get_data_mut())
+        .1
+        .process
+        .mmap_backings
+        .iter()
+        .map(|(&addr, b)| (addr, b.clone()))
+        .collect();
+    for (addr, b) in entries {
+        let bytes = get_state(uc.get_data_mut())
+            .1
+            .read_at_path(&b.path, b.offset, b.len);
+        if let Some(bytes) = bytes {
+            if !bytes.is_empty() {
+                let _ = uc.mem_write(addr, &bytes);
+            }
+        }
+    }
+}
+
 /// Why the kernel does not map the generated files of procfs and sysfs. Files of a process, of
 /// `/proc/sys` and of sysfs have no `mmap` operation; the other files of `/proc` share one that
 /// fails. `path` is the opened file, so `/proc/self/exe` is already the program.
@@ -1829,5 +1885,62 @@ where
             tracing::warn!(target: "runidbg::syscall", nr, x0 = format_args!("0x{:x}", args[0]), "未实现的 ARM64 Syscall");
             ENOSYS
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emulator::AndroidEmulator;
+
+    #[test]
+    fn shared_mmap_flush_and_reload_respect_write_prot() {
+        let mut emu = AndroidEmulator::builder()
+            .package_name("com.example.test")
+            .build()
+            .unwrap();
+        let cpu = emu.cpu_mut();
+        let path_rw = "/data/data/com.example.test/rw.bin".to_string();
+        let path_ro = "/data/data/com.example.test/ro.bin".to_string();
+        cpu.get_data_mut().vfs.add_overlay_file(&path_rw, b"AAAA".to_vec());
+        cpu.get_data_mut().vfs.add_overlay_file(&path_ro, b"BBBB".to_vec());
+        let (addr_rw, addr_ro) = {
+            let mut mem = std::mem::replace(&mut cpu.get_data_mut().mem, MemoryManager::new(0, 0));
+            let (addr_rw, _) = mem
+                .map_labeled(cpu, 0x0072_b000_0000, 4096, Prot::READ | Prot::WRITE, "[rw]", 0)
+                .unwrap();
+            let (addr_ro, _) = mem
+                .map_labeled(cpu, 0x0072_b000_1000, 4096, Prot::READ, "[ro]", 0)
+                .unwrap();
+            cpu.get_data_mut().mem = mem;
+            (addr_rw, addr_ro)
+        };
+        cpu.mem_write(addr_rw, b"WXYZ").unwrap();
+        cpu.mem_write(addr_ro, b"NOPE").unwrap();
+        cpu.get_data_mut().vfs.process.mmap_backings.insert(
+            addr_rw,
+            MmapFileBacking { path: path_rw.clone(), offset: 0, len: 4 },
+        );
+        cpu.get_data_mut().vfs.process.mmap_backings.insert(
+            addr_ro,
+            MmapFileBacking { path: path_ro.clone(), offset: 0, len: 4 },
+        );
+
+        flush_shared_mmap_backings(cpu, &mut |d| (&mut d.mem, &mut d.vfs));
+        assert_eq!(
+            cpu.get_data().vfs.read_at_path(&path_rw, 0, 4).as_deref(),
+            Some(b"WXYZ".as_slice())
+        );
+        // Read-only mapping must NOT overwrite the backing file.
+        assert_eq!(
+            cpu.get_data().vfs.read_at_path(&path_ro, 0, 4).as_deref(),
+            Some(b"BBBB".as_slice())
+        );
+
+        cpu.get_data_mut().vfs.write_at_path(&path_rw, 0, b"1234");
+        reload_shared_mmap_backings(cpu, &mut |d| (&mut d.mem, &mut d.vfs));
+        let mut out = [0u8; 4];
+        cpu.mem_read(addr_rw, &mut out).unwrap();
+        assert_eq!(&out, b"1234");
     }
 }

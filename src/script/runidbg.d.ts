@@ -594,6 +594,10 @@ interface MemNamespace {
   heapUsed(): number;
   readBytes(addr: number | bigint, len: number): Uint8Array;
   writeBytes(addr: number | bigint, bytes: Uint8Array): void;
+  /** Flush writable `MAP_SHARED` file mappings back to the VFS/shared `rw_root`. */
+  flushSharedFiles(): void;
+  /** Reload `MAP_SHARED` file mappings from the VFS/shared `rw_root`. */
+  reloadSharedFiles(): void;
   readCString(addr: number | bigint, maxLen?: number): string;
   writeCString(addr: number | bigint, str: string): number;
   readU8(addr: number | bigint): number;
