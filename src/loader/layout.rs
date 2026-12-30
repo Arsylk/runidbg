@@ -78,6 +78,11 @@ pub const MAIN_TLS_BASE: u64 = 0x0077_09f4_0000;
 pub const STACK_BASE: u64 = 0x007f_e4d5_a000;
 pub const STACK_SIZE: u64 = 0x0080_0000;
 
+/// Guest virtual address pool for host-owned direct buffers (non-`MAP_SHARED`, outside `[heap]`
+/// and `[host-scratch]`).
+pub const BRIDGE_REGION_BASE: u64 = 0x0072_c000_0000;
+pub const BRIDGE_REGION_SIZE: u64 = 0x0800_0000;
+
 /// Where the central directory of the app's `base.apk` is mapped, as `libandroidfw` does.
 pub const APK_BASE: u64 = 0x0072_d100_0000;
 pub const APK_LIMIT: u64 = 0x0072_e000_0000;

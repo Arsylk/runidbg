@@ -216,7 +216,11 @@ pub enum JObject {
     /// `[D` (`jdoubleArray`)
     DoubleArray(Vec<f64>),
     /// `java/nio/DirectByteBuffer`
-    DirectBuffer { addr: u64, capacity: usize },
+    DirectBuffer {
+        addr: u64,
+        capacity: usize,
+        region_id: Option<u32>,
+    },
     /// `java/lang/reflect/Method`
     ReflectedMethod { method_id: u64 },
     /// `java/lang/reflect/Field`

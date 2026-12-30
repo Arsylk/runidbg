@@ -2505,7 +2505,7 @@ fn encode_jobject(w: &mut BinWriter<'_>, obj: &JObject) -> EmuResult<()> {
                 w.f64(x);
             }
         }
-        JObject::DirectBuffer { addr, capacity } => {
+        JObject::DirectBuffer { addr, capacity, .. } => {
             w.u8(9);
             w.u64(*addr);
             w.u64(*capacity as u64);
@@ -2657,6 +2657,7 @@ fn decode_jobject(r: &mut BinReader<'_>) -> EmuResult<JObject> {
         9 => Ok(JObject::DirectBuffer {
             addr: r.u64()?,
             capacity: r.usize_from_u64()?,
+            region_id: None,
         }),
         10 => Ok(JObject::ReflectedMethod { method_id: r.u64()? }),
         11 => Ok(JObject::ReflectedField { field_id: r.u64()? }),

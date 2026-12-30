@@ -2747,25 +2747,34 @@ pub(super) fn register_native_bridge<'js>(
                 move |ctx: Ctx<'js>, emu_id: usize, r: f64| -> rquickjs::Result<Value<'js>> {
                     let jref = JObjectRef(r as u64);
                     let info = if let Some(res) = with_active_objects(|objs| match objs.get(jref) {
-                        Some(JObject::DirectBuffer { addr, capacity }) => Some((*addr, *capacity)),
+                        Some(JObject::DirectBuffer {
+                            addr,
+                            capacity,
+                            region_id,
+                        }) => Some((*addr, *capacity, *region_id)),
                         _ => None,
                     }) {
                         res
                     } else {
                         with_uc(&ctx, &host, emu_id, |uc| {
                             Ok(match uc.get_data().jni.objects.get(jref) {
-                                Some(JObject::DirectBuffer { addr, capacity }) => {
-                                    Some((*addr, *capacity))
-                                }
+                                Some(JObject::DirectBuffer {
+                                    addr,
+                                    capacity,
+                                    region_id,
+                                }) => Some((*addr, *capacity, *region_id)),
                                 _ => None,
                             })
                         })?
                     };
                     match info {
-                        Some((addr, capacity)) => {
+                        Some((addr, capacity, region_id)) => {
                             let obj = Object::new(ctx.clone())?;
                             obj.set("addr", addr as f64)?;
                             obj.set("capacity", capacity as f64)?;
+                            if let Some(rid) = region_id {
+                                obj.set("regionId", rid as f64)?;
+                            }
                             Ok(obj.into_value())
                         }
                         None => Ok(Value::new_null(ctx.clone())),
@@ -2793,6 +2802,7 @@ pub(super) fn register_native_bridge<'js>(
                         objs.add_local(JObject::DirectBuffer {
                             addr: a,
                             capacity: cap,
+                            region_id: None,
                         })
                         .0 as f64
                     }) {
@@ -2806,6 +2816,7 @@ pub(super) fn register_native_bridge<'js>(
                             .add_local(JObject::DirectBuffer {
                                 addr: a,
                                 capacity: cap,
+                                region_id: None,
                             })
                             .0 as f64)
                     })
@@ -2814,7 +2825,362 @@ pub(super) fn register_native_bridge<'js>(
         )?;
     }
 
-    // jniThrowNew(emuId, className, message) -> void
+    // jniNewDirectByteBufferForRegion(emuId, regionId, offset, capacity) -> handle
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "jniNewDirectByteBufferForRegion",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>,
+                      emu_id: usize,
+                      region_id: f64,
+                      offset: f64,
+                      capacity: f64|
+                      -> rquickjs::Result<f64> {
+                    let rid = region_id as u32;
+                    let off = if offset > 0.0 { offset as usize } else { 0 };
+                    let cap = if capacity > 0.0 { capacity as usize } else { 0 };
+                    with_uc(&ctx, &host, emu_id, |uc| {
+                        let data = uc.get_data_mut();
+                        let Some((base, len)) = data.jni.regions.region_addr(rid) else {
+                            return Err(throw_err(
+                                &ctx,
+                                format!("unknown or detached bridge region {rid}"),
+                            ));
+                        };
+                        if off.checked_add(cap).is_none_or(|e| e > len) {
+                            return Err(throw_err(
+                                &ctx,
+                                format!("direct buffer slice out of bounds for region {rid}"),
+                            ));
+                        }
+                        Ok(data
+                            .jni
+                            .objects
+                            .add_local(JObject::DirectBuffer {
+                                addr: base + off as u64,
+                                capacity: cap,
+                                region_id: Some(rid),
+                            })
+                            .0 as f64)
+                    })
+                },
+            )?,
+        )?;
+    }
+
+    // regionBindFromSlab(emuId, id, len, readOnly, slabPath, slabOff) -> addr
+    // regionBindFromSlab(emuId, { id, len, readOnly, slabPath, slabOff, initLen }) -> addr
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "regionBindFromSlab",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, emu_id: usize, opts: Object<'_>| -> rquickjs::Result<f64> {
+                    let id: f64 = opts.get("id").unwrap_or(0.0);
+                    let len: f64 = opts.get("len").unwrap_or(0.0);
+                    let read_only: bool = opts.get("readOnly").unwrap_or(false);
+                    let slab_path: String = opts.get("slabPath").unwrap_or_default();
+                    let slab_off: f64 = opts.get("slabOff").unwrap_or(0.0);
+                    let init_len: f64 = opts.get("initLen").unwrap_or(0.0);
+                    let rid = id as u32;
+                    let total_len = if len > 0.0 { len as usize } else { 0 };
+                    let count = if init_len > 0.0 { init_len as usize } else { 0 };
+                    let initial = if count > 0 && !slab_path.is_empty() {
+                        read_slab_exact(&slab_path, slab_off as u64, count)
+                            .map_err(|e| throw_err(&ctx, format!("region slab read failed: {e}")))?
+                    } else {
+                        Vec::new()
+                    };
+                    let mut h = host
+                        .try_borrow_mut()
+                        .map_err(|_| throw_err(&ctx, "ScriptHost 借用冲突"))?;
+                    let entry = h
+                        .emus
+                        .get_mut(emu_id)
+                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                    let cpu = entry.emu.cpu_mut();
+                    let (mut mem, mut regions) = {
+                        let d = cpu.get_data_mut();
+                        (
+                            std::mem::replace(&mut d.mem, crate::memory::MemoryManager::new(0, 0)),
+                            std::mem::take(&mut d.jni.regions),
+                        )
+                    };
+                    let res = regions.bind_vm_region(cpu, &mut mem, rid, total_len, read_only, &initial);
+                    {
+                        let d = cpu.get_data_mut();
+                        d.mem = mem;
+                        d.jni.regions = regions;
+                    }
+                    let addr = res.map_err(|e| throw_err(&ctx, e))?;
+                    Ok(addr as f64)
+                },
+            )?,
+        )?;
+    }
+
+    // regionWriteFromSlab(emuId, id, offset, slabPath, slabOff, len) -> void
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "regionWriteFromSlab",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>,
+                      emu_id: usize,
+                      id: f64,
+                      offset: f64,
+                      slab_path: String,
+                      slab_off: f64,
+                      len: f64|
+                      -> rquickjs::Result<()> {
+                    let rid = id as u32;
+                    let off = if offset > 0.0 { offset as usize } else { 0 };
+                    let count = if len > 0.0 { len as usize } else { 0 };
+                    if count == 0 {
+                        return Ok(());
+                    }
+                    let bytes = read_slab_exact(&slab_path, slab_off as u64, count)
+                        .map_err(|e| throw_err(&ctx, format!("region slab read failed: {e}")))?;
+                    let mut h = host
+                        .try_borrow_mut()
+                        .map_err(|_| throw_err(&ctx, "ScriptHost 借用冲突"))?;
+                    let entry = h
+                        .emus
+                        .get_mut(emu_id)
+                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                    let cpu = entry.emu.cpu_mut();
+                    let (mem, mut regions) = {
+                        let d = cpu.get_data_mut();
+                        (
+                            std::mem::replace(&mut d.mem, crate::memory::MemoryManager::new(0, 0)),
+                            std::mem::take(&mut d.jni.regions),
+                        )
+                    };
+                    let res = regions.write_region(cpu, &mem, rid, off, &bytes);
+                    {
+                        let d = cpu.get_data_mut();
+                        d.mem = mem;
+                        d.jni.regions = regions;
+                    }
+                    res.map_err(|e| throw_err(&ctx, e))
+                },
+            )?,
+        )?;
+    }
+
+    // regionBindNative(emuId, jobjectRef, slabPath, slabOff) -> { id, owner, offset, len, isNew, slabOff, nextSlabOff } | null
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "regionBindNative",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      emu_id: usize,
+                      jref_raw: f64,
+                      slab_path: String,
+                      slab_off: f64|
+                      -> rquickjs::Result<Value<'js>> {
+                    let jref = JObjectRef(jref_raw as u64);
+                    let mut h = host
+                        .try_borrow_mut()
+                        .map_err(|_| throw_err(&ctx, "ScriptHost 借用冲突"))?;
+                    let entry = h
+                        .emus
+                        .get_mut(emu_id)
+                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                    let cpu = entry.emu.cpu_mut();
+                    let (addr, cap, existing_rid) = match cpu.get_data().jni.objects.get(jref) {
+                        Some(JObject::DirectBuffer {
+                            addr,
+                            capacity,
+                            region_id,
+                        }) => (*addr, *capacity, *region_id),
+                        _ => return Ok(Value::new_null(ctx.clone())),
+                    };
+                    if let Some(rid) = existing_rid {
+                        if let Some((base, len)) = cpu.get_data().jni.regions.region_addr(rid) {
+                            if addr >= base
+                                && addr.saturating_add(cap as u64) <= base.saturating_add(len as u64)
+                            {
+                                let obj = Object::new(ctx.clone())?;
+                                obj.set("id", rid as f64)?;
+                                obj.set(
+                                    "owner",
+                                    cpu.get_data()
+                                        .jni
+                                        .regions
+                                        .get(rid)
+                                        .map(|r| r.owner.as_str())
+                                        .unwrap_or("vm"),
+                                )?;
+                                obj.set("offset", (addr - base) as f64)?;
+                                obj.set("len", cap as f64)?;
+                                obj.set("isNew", false)?;
+                                obj.set("nextSlabOff", slab_off)?;
+                                return Ok(obj.into_value());
+                            }
+                        }
+                    }
+                    if addr == 0 {
+                        return Ok(Value::new_null(ctx.clone()));
+                    }
+                    let (mem, mut regions) = {
+                        let d = cpu.get_data_mut();
+                        (
+                            std::mem::replace(&mut d.mem, crate::memory::MemoryManager::new(0, 0)),
+                            std::mem::take(&mut d.jni.regions),
+                        )
+                    };
+                    let bind_res = regions.bind_or_lookup_native_region(cpu, &mem, addr, cap);
+                    {
+                        let d = cpu.get_data_mut();
+                        d.mem = mem;
+                        d.jni.regions = regions;
+                    }
+                    let Ok(bind) = bind_res else {
+                        return Ok(Value::new_null(ctx.clone()));
+                    };
+                    if let Some(JObject::DirectBuffer { region_id, .. }) =
+                        cpu.get_data_mut().jni.objects.get_mut(jref)
+                    {
+                        *region_id = Some(bind.id);
+                    }
+                    let mut next_off = slab_off as u64;
+                    let start_off = next_off;
+                    if bind.is_new && !bind.bytes.is_empty() && !slab_path.is_empty() {
+                        write_slab_exact(&slab_path, next_off, &bind.bytes).map_err(|e| {
+                            throw_err(&ctx, format!("region slab write failed: {e}"))
+                        })?;
+                        next_off += bind.bytes.len() as u64;
+                    }
+                    let obj = Object::new(ctx.clone())?;
+                    obj.set("id", bind.id as f64)?;
+                    obj.set("owner", bind.owner.as_str())?;
+                    obj.set("offset", bind.offset as f64)?;
+                    obj.set("len", bind.len as f64)?;
+                    obj.set("isNew", bind.is_new)?;
+                    if bind.is_new {
+                        obj.set("slabOff", start_off as f64)?;
+                    }
+                    obj.set("nextSlabOff", next_off as f64)?;
+                    Ok(obj.into_value())
+                },
+            )?,
+        )?;
+    }
+
+    // regionCollectDeltas(emuId, slabPath, slabOff) -> { updates: [...], nextSlabOff }
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "regionCollectDeltas",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'js>,
+                      emu_id: usize,
+                      slab_path: String,
+                      slab_off: f64|
+                      -> rquickjs::Result<Object<'js>> {
+                    let deltas = {
+                        let mut h = host
+                            .try_borrow_mut()
+                            .map_err(|_| throw_err(&ctx, "ScriptHost 借用冲突"))?;
+                        let entry = h
+                            .emus
+                            .get_mut(emu_id)
+                            .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                        let cpu = entry.emu.cpu_mut();
+                        let (mem, mut regions) = {
+                            let d = cpu.get_data_mut();
+                            (
+                                std::mem::replace(
+                                    &mut d.mem,
+                                    crate::memory::MemoryManager::new(0, 0),
+                                ),
+                                std::mem::take(&mut d.jni.regions),
+                            )
+                        };
+                        let d = regions.collect_dirty_pages(cpu, &mem);
+                        {
+                            let data = cpu.get_data_mut();
+                            data.mem = mem;
+                            data.jni.regions = regions;
+                        }
+                        d
+                    };
+                    let mut next_off = slab_off.max(0.0) as u64;
+                    let updates = Array::new(ctx.clone())?;
+                    for (idx, delta) in deltas.into_iter().enumerate() {
+                        let u = Object::new(ctx.clone())?;
+                        u.set("id", delta.id as f64)?;
+                        if delta.detached {
+                            u.set("detached", true)?;
+                        } else {
+                            let spans = Array::new(ctx.clone())?;
+                            for (si, (off, bytes)) in delta.spans.into_iter().enumerate() {
+                                let so = next_off;
+                                if !bytes.is_empty() && !slab_path.is_empty() {
+                                    write_slab_exact(&slab_path, so, &bytes).map_err(|e| {
+                                        throw_err(&ctx, format!("region slab write failed: {e}"))
+                                    })?;
+                                    next_off += bytes.len() as u64;
+                                }
+                                let sp = Object::new(ctx.clone())?;
+                                sp.set("off", off as f64)?;
+                                sp.set("len", bytes.len() as f64)?;
+                                sp.set("slabOff", so as f64)?;
+                                spans.set(si, sp)?;
+                            }
+                            u.set("spans", spans)?;
+                        }
+                        updates.set(idx, u)?;
+                    }
+                    let res = Object::new(ctx.clone())?;
+                    res.set("updates", updates)?;
+                    res.set("nextSlabOff", next_off as f64)?;
+                    Ok(res)
+                },
+            )?,
+        )?;
+    }
+
+    // regionReset(emuId) -> void
+    {
+        let host = Rc::clone(host);
+        native.set(
+            "regionReset",
+            Function::new(
+                ctx.clone(),
+                move |ctx: Ctx<'_>, emu_id: usize| -> rquickjs::Result<()> {
+                    let mut h = host
+                        .try_borrow_mut()
+                        .map_err(|_| throw_err(&ctx, "ScriptHost 借用冲突"))?;
+                    let entry = h
+                        .emus
+                        .get_mut(emu_id)
+                        .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
+                    let cpu = entry.emu.cpu_mut();
+                    let (mut mem, mut regions) = {
+                        let d = cpu.get_data_mut();
+                        (
+                            std::mem::replace(&mut d.mem, crate::memory::MemoryManager::new(0, 0)),
+                            std::mem::take(&mut d.jni.regions),
+                        )
+                    };
+                    regions.reset_vm_regions(cpu, &mut mem);
+                    let d = cpu.get_data_mut();
+                    d.mem = mem;
+                    d.jni.regions = regions;
+                    Ok(())
+                },
+            )?,
+        )?;
+    }
     {
         let host = Rc::clone(host);
         native.set(
@@ -6974,13 +7340,16 @@ pub(super) fn register_native_bridge<'js>(
             Function::new(
                 ctx.clone(),
                 move |ctx: Ctx<'js>, emu_id: usize| -> rquickjs::Result<Object<'js>> {
-                    let snap = {
+                    let (snap, region_scan_ns) = {
                         let h = host.borrow();
                         let entry = h
                             .emus
                             .get(emu_id)
                             .ok_or_else(|| throw_err(&ctx, "无效的 emuId"))?;
-                        entry.emu.diag().snapshot()
+                        (
+                            entry.emu.diag().snapshot(),
+                            entry.emu.jni().regions.total_scan_ns,
+                        )
                     };
                     let out = Object::new(ctx.clone())?;
                     let files = Object::new(ctx.clone())?;
@@ -7023,6 +7392,7 @@ pub(super) fn register_native_bridge<'js>(
                     out.set("missingJniFields", jni_fields)?;
                     out.set("missingAuxv", auxv)?;
                     out.set("unmodelledMemory", memory)?;
+                    out.set("regionScanMs", (region_scan_ns as f64) / 1_000_000.0)?;
                     Ok(out)
                 },
             )?,
@@ -9502,46 +9872,8 @@ pub(super) fn register_native_bridge<'js>(
                 if !offset.is_finite() || offset < 0.0 || !len.is_finite() || len < 0.0 {
                     return Err(throw_err(&ctx, "fs.readBytesAt: invalid offset or length"));
                 }
-                let off = offset as u64;
-                let count = len as usize;
-                let mut buf = vec![0u8; count];
-                if count > 0 {
-                    let file = fs::File::open(&path)
-                        .map_err(|e| throw_err(&ctx, format!("打开文件失败 {path}: {e}")))?;
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::FileExt as _;
-                        let mut done = 0usize;
-                        while done < count {
-                            let n = file
-                                .read_at(&mut buf[done..], off + done as u64)
-                                .map_err(|e| throw_err(&ctx, format!("读取文件失败 {path}: {e}")))?;
-                            if n == 0 {
-                                break;
-                            }
-                            done += n;
-                        }
-                        buf.truncate(done);
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        use std::io::{Read as _, Seek as _, SeekFrom};
-                        let mut file = file;
-                        file.seek(SeekFrom::Start(off))
-                            .map_err(|e| throw_err(&ctx, format!("定位文件失败 {path}: {e}")))?;
-                        let mut done = 0usize;
-                        while done < count {
-                            let n = file
-                                .read(&mut buf[done..])
-                                .map_err(|e| throw_err(&ctx, format!("读取文件失败 {path}: {e}")))?;
-                            if n == 0 {
-                                break;
-                            }
-                            done += n;
-                        }
-                        buf.truncate(done);
-                    }
-                }
+                let buf = read_slab_exact(&path, offset as u64, len as usize)
+                    .map_err(|e| throw_err(&ctx, format!("读取文件失败 {path}: {e}")))?;
                 TypedArray::new(ctx.clone(), buf)
             },
         )?,
@@ -9559,38 +9891,9 @@ pub(super) fn register_native_bridge<'js>(
                 if !offset.is_finite() || offset < 0.0 {
                     return Err(throw_err(&ctx, "fs.writeBytesAt: invalid offset"));
                 }
-                let off = offset as u64;
                 let slice = bytes.as_bytes().unwrap_or(&[]);
-                let file = fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .open(&path)
-                    .map_err(|e| throw_err(&ctx, format!("打开文件失败 {path}: {e}")))?;
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::FileExt as _;
-                    let mut done = 0usize;
-                    while done < slice.len() {
-                        let n = file
-                            .write_at(&slice[done..], off + done as u64)
-                            .map_err(|e| throw_err(&ctx, format!("写入文件失败 {path}: {e}")))?;
-                        if n == 0 {
-                            return Err(throw_err(&ctx, format!("写入文件返回 0: {path}")));
-                        }
-                        done += n;
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    use std::io::{Seek as _, SeekFrom, Write as _};
-                    let mut file = file;
-                    file.seek(SeekFrom::Start(off))
-                        .map_err(|e| throw_err(&ctx, format!("定位文件失败 {path}: {e}")))?;
-                    file.write_all(slice)
-                        .map_err(|e| throw_err(&ctx, format!("写入文件失败 {path}: {e}")))?;
-                }
-                Ok(())
+                write_slab_exact(&path, offset as u64, slice)
+                    .map_err(|e| throw_err(&ctx, format!("写入文件失败 {path}: {e}")))
             },
         )?,
     )?;
@@ -9768,4 +10071,52 @@ fn apply_nic_js_obj(nic: &mut crate::os::net::VirtualNic, obj: &Object<'_>) {
             nic.ipv6 = ipv6;
         }
     }
+}
+
+fn read_slab_exact(path: &str, off: u64, count: usize) -> std::io::Result<Vec<u8>> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let file = std::fs::OpenOptions::new().read(true).open(path)?;
+    let mut buf = vec![0u8; count];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(&mut buf, off)?;
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = file;
+        f.seek(SeekFrom::Start(off))?;
+        f.read_exact(&mut buf)?;
+    }
+    Ok(buf)
+}
+
+fn write_slab_exact(path: &str, off: u64, slice: &[u8]) -> std::io::Result<()> {
+    if slice.is_empty() {
+        return Ok(());
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.write_all_at(slice, off)?;
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = file;
+        f.seek(SeekFrom::Start(off))?;
+        f.write_all(slice)?;
+    }
+    Ok(())
 }

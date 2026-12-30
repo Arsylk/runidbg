@@ -496,7 +496,8 @@ interface JniNamespace {
   getFloats(ref: number | bigint): Float32Array | null;
   getDoubles(ref: number | bigint): Float64Array | null;
   newDirectByteBuffer(addr: number | bigint, capacity: number): number;
-  getDirectBuffer(ref: number | bigint): { addr: number; capacity: number } | null;
+  newDirectByteBufferForRegion(regionId: number, offset: number, capacity: number): number;
+  getDirectBuffer(ref: number | bigint): { addr: number; capacity: number; regionId?: number } | null;
   throwNew(className: string, message?: string): void;
   getException(): { className: string; message: string } | null;
   clearException(): void;
@@ -839,6 +840,7 @@ interface DiagReport {
   missingFiles: Record<string, number>;
   missingProperties: Record<string, number>;
   missingSyscalls: Record<string, number>;
+  regionScanMs?: number;
   missingJni: Record<string, number>;
   missingHle: Record<string, number>;
   missingJniFields: Record<string, number>;
@@ -1072,6 +1074,7 @@ interface EmuHandle {
   lastCrash(): CrashReport | null;
   setLimits(limits?: { timeoutMs?: number; maxInstructions?: number }): void;
   readonly threads: ThreadsNamespace;
+  readonly regions: RegionsNamespace;
   readonly diag: DiagNamespace;
   readonly regs: RegsNamespace;
   readonly hook: HookNamespace;
@@ -1820,4 +1823,28 @@ interface ThreadsNamespace {
     | { kind: "yielded"; activeTid: number; runnableCount: number; liveWorkers: number; earliestDeadlineNs: string | null }
     | { kind: "idle"; blockedCount: number; liveWorkers: number; earliestDeadlineNs: string | null; deadlockReport: string | null }
     | { kind: "returned"; x0: string; d0: string };
+}
+
+interface RegionBindInfo {
+  id: number;
+  owner: "vm" | "native";
+  offset: number;
+  len: number;
+  isNew: boolean;
+  slabOff?: number;
+  nextSlabOff: number;
+}
+
+interface RegionDeltaEntry {
+  id: number;
+  detached?: boolean;
+  spans?: Array<{ off: number; len: number; slabOff: number }>;
+}
+
+interface RegionsNamespace {
+  bindFromSlab(id: number, len: number, readOnly: boolean, slabPath: string, slabOff: number, initLen: number): number;
+  writeFromSlab(id: number, offset: number, slabPath: string, slabOff: number, len: number): void;
+  bindNative(ref: number | bigint, slabPath: string, slabOff: number): RegionBindInfo | null;
+  collectDeltas(slabPath: string, slabOff?: number): { updates: RegionDeltaEntry[]; nextSlabOff: number };
+  reset(): void;
 }

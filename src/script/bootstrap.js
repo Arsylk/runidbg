@@ -820,6 +820,46 @@
             return __native.emuThreadStep(emuId, Number(maxInsns));
           },
         },
+        regions: {
+          bindFromSlab(id, len, readOnly, slabPath, slabOff, initLen) {
+            return __native.regionBindFromSlab(emuId, {
+              id: Number(id),
+              len: Number(len),
+              readOnly: Boolean(readOnly),
+              slabPath: String(slabPath || ""),
+              slabOff: Number(slabOff || 0),
+              initLen: Number(initLen || 0),
+            });
+          },
+          writeFromSlab(id, offset, slabPath, slabOff, len) {
+            __native.regionWriteFromSlab(
+              emuId,
+              Number(id),
+              Number(offset),
+              String(slabPath || ""),
+              Number(slabOff || 0),
+              Number(len || 0)
+            );
+          },
+          bindNative(ref, slabPath, slabOff) {
+            return __native.regionBindNative(
+              emuId,
+              toAddr(ref),
+              String(slabPath || ""),
+              Number(slabOff || 0)
+            ) ?? null;
+          },
+          collectDeltas(slabPath, slabOff = 0) {
+            return __native.regionCollectDeltas(
+              emuId,
+              String(slabPath || ""),
+              Number(slabOff || 0)
+            );
+          },
+          reset() {
+            __native.regionReset(emuId);
+          },
+        },
         regs: {
           get(name) {
             return __native.regGet(emuId, String(name));
@@ -1109,6 +1149,9 @@
           },
           newDirectByteBuffer(addr, capacity) {
             return __native.jniNewDirectByteBuffer(emuId, toAddr(addr), Number(capacity));
+          },
+          newDirectByteBufferForRegion(regionId, offset, capacity) {
+            return __native.jniNewDirectByteBufferForRegion(emuId, Number(regionId), Number(offset), Number(capacity));
           },
           getDirectBuffer(ref) {
             return __native.jniGetDirectBuffer(emuId, toAddr(ref)) ?? null;
@@ -2002,7 +2045,7 @@
   global.Emu = {
     // The contract with programs that drive runidbg through a script of their own, such as dexrs.
     // Raise it when something such a bridge uses is added, removed or behaves differently.
-    bridgeApi: 4,
+    bridgeApi: 5,
     backends() {
       return __native.emuCompiledBackends();
     },

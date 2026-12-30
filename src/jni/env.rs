@@ -316,6 +316,7 @@ pub struct JniSnapshot {
     pub fields: HashMap<u64, FieldDesc>,
     pub field_lookup: HashMap<(String, String, String, bool), u64>,
     pub next_field_id: u64,
+    pub regions: crate::jni::region::RegionRegistry,
 }
 
 /// 纯 Rust 伪造的 Dalvik/ART JNI 虚拟机桥接层
@@ -349,6 +350,8 @@ pub struct JniVm {
     utf_buffers: HashMap<u64, JObjectRef>,
     /// 记录 `GetByteArrayElements` 分配的 `(jbyteArray, len)`，供 `ReleaseByteArrayElements` 回写
     array_buffers: HashMap<u64, (JObjectRef, usize)>,
+    /// Session-scoped direct-buffer memory regions shared with an embedding host.
+    pub regions: crate::jni::region::RegionRegistry,
 
     handler: Box<dyn JniHandler>,
     initialized: bool,
@@ -382,6 +385,7 @@ impl JniVm {
             pending_exception: JObjectRef::NULL,
             utf_buffers: HashMap::new(),
             array_buffers: HashMap::new(),
+            regions: crate::jni::region::RegionRegistry::new(),
             handler,
             initialized: false,
         }
@@ -501,6 +505,7 @@ impl JniVm {
             fields: self.fields.clone(),
             field_lookup: self.field_lookup.clone(),
             next_field_id: self.next_field_id,
+            regions: self.regions.clone(),
         }
     }
 
@@ -518,6 +523,7 @@ impl JniVm {
         self.fields = snap.fields.clone();
         self.field_lookup = snap.field_lookup.clone();
         self.next_field_id = snap.next_field_id;
+        self.regions = snap.regions.clone();
     }
 
     /// 弹出 JNI 局部引用帧，并顺带回收帧内已销毁 `jstring`/`jarray` 遗留的未释放 guest 缓冲区
@@ -2987,6 +2993,7 @@ where
                 .add_local(JObject::DirectBuffer {
                     addr: x1,
                     capacity: cap,
+                    region_id: None,
                 })
                 .0
         }
