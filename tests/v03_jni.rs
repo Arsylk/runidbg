@@ -374,6 +374,7 @@ fn test_jni_1_6_primitive_arrays_direct_buffer_and_ref_types() {
     let dbuf = jni.objects.add_local(JObject::DirectBuffer {
         addr: 0x5000_1000,
         capacity: 4096,
+        region_id: None,
     });
     assert_eq!(
         jni.objects.get(dbuf).map(JObject::class_name),
